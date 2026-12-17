@@ -577,6 +577,58 @@ function testAttrValueEncodeHexForm() {
   check("atv encode: odd-length hex rejected", encCode("#050") === "path/bad-atv");
   check("atv encode: hex that is not one whole DER TLV rejected", encCode("#00") === "path/bad-atv");
   check("atv encode: empty hex rejected", encCode("#") === "path/bad-atv");
+  // The writer holds a #hex value to the same DER rule the reader does, so it cannot emit a value
+  // the reader refuses.
+  check("atv encode: #hex of a BOOLEAN 01 rejected", encCode("#010101") === "path/bad-atv");
+  check("atv encode: #hex of a non-minimal INTEGER rejected", encCode("#02020001") === "path/bad-atv");
+  check("atv decode: a BOOLEAN 01 value rejected", code(function () { schema.walk(ATV, asn1.decode(Buffer.from("010101", "hex")), NS); }) === "path/bad-atv");
+  check("atv encode: CONTROL #hex of a BOOLEAN ff emits the raw TLV", enc("#0101ff").equals(Buffer.from([0x01, 0x01, 0xff])));
+  // A GeneralizedTime fraction is DER when it carries no trailing zero (X.690 sec. 11.7), so the writer
+  // and the reader both accept one and both refuse a trailing zero.
+  var fracHex = Buffer.concat([Buffer.from([0x18, 0x11]), Buffer.from("20260101000000.5Z", "latin1")]).toString("hex");
+  var zeroHex = Buffer.concat([Buffer.from([0x18, 0x12]), Buffer.from("20260101000000.50Z", "latin1")]).toString("hex");
+  var fracEnc = encCode("#" + fracHex);
+  check("atv encode: #hex of a GeneralizedTime with a DER fraction emits the raw TLV (" + fracEnc + ")",
+    fracEnc === "NO-THROW" && enc("#" + fracHex).toString("hex") === fracHex);
+  check("atv encode: #hex of a GeneralizedTime fraction with a trailing zero rejected", encCode("#" + zeroHex) === "path/bad-atv");
+  // A universal type with no content rule, and a GeneralString, GraphicString or ObjectDescriptor
+  // holding an octet outside 0x20 to 0x7E, is refused by the reader and by the writer alike.
+  [["TIME", "0e00"], ["OID-IRI", "1f2300"], ["RELATIVE-OID-IRI", "1f2400"], ["VideotexString", "150161"],
+    ["GeneralString holding an escape", "1b031b2842"], ["GraphicString holding 8-bit octets", "1902e9ff"],
+    ["ObjectDescriptor holding DELETE", "0702617f"]].forEach(function (u) {
+    var got = encCode("#" + u[1]);
+    check("atv encode: #hex of " + u[0] + " rejected (got " + got + ")", got === "path/bad-atv");
+    var read = code(function () { schema.walk(ATV, asn1.decode(Buffer.from(u[1], "hex")), NS); });
+    check("atv decode: a " + u[0] + " value rejected (got " + read + ")", read === "path/bad-atv");
+  });
+  // An ASCII GeneralString, GraphicString or ObjectDescriptor is read as #hex and written as given.
+  [["GeneralString", "1b03616263"], ["GraphicString", "1903616263"], ["ObjectDescriptor", "0703616263"]]
+    .forEach(function (u) {
+      var read = code(function () { schema.walk(ATV, asn1.decode(Buffer.from(u[1], "hex")), NS); });
+      check("atv decode: CONTROL an ASCII " + u[0] + " value is read as #hex (got " + read + ")", read === "NO-THROW");
+      check("atv encode: CONTROL #hex of an ASCII " + u[0] + " emits the raw TLV", enc("#" + u[1]).toString("hex") === u[1]);
+    });
+  // DATE, TIME-OF-DAY, DATE-TIME and DURATION carry a content rule (X.690 sec. 8.26.2 to 8.26.5,
+  // 11.9): a value that breaks it is refused in both directions, and one that meets it is read as
+  // #hex and written as given.
+  [["DATE", "1f1f00", "1f1f083230323631323134"], ["TIME-OF-DAY", "1f2000", "1f2006303933303030"],
+    ["DATE-TIME", "1f2100", "1f210e3230323631323134303933303030"], ["DURATION", "1f2200", "1f2203543148"],
+    ["a DATE inside a SEQUENCE", "30031f1f00", "300b1f1f083230323631323134"]].forEach(function (u) {
+    var badEnc = encCode("#" + u[1]);
+    check("atv encode: #hex of an empty " + u[0] + " rejected (got " + badEnc + ")", badEnc === "path/bad-atv");
+    var badRead = code(function () { schema.walk(ATV, asn1.decode(Buffer.from(u[1], "hex")), NS); });
+    check("atv decode: an empty " + u[0] + " value rejected (got " + badRead + ")", badRead === "path/bad-atv");
+    check("atv encode: CONTROL #hex of a valid " + u[0] + " emits the raw TLV",
+      enc("#" + u[2]).toString("hex") === u[2]);
+    check("atv decode: CONTROL a valid " + u[0] + " value is read as #hex",
+      schema.walk(ATV, asn1.decode(Buffer.from(u[2], "hex")), NS) === "#" + u[2]);
+  });
+  check("atv encode: CONTROL #hex of a REAL plus zero emits the raw TLV", enc("#0900").equals(Buffer.from([0x09, 0x00])));
+  var fracDec = code(function () { schema.walk(ATV, asn1.decode(Buffer.from(fracHex, "hex")), NS); });
+  check("atv decode: a GeneralizedTime value with a DER fraction takes the # hex form (" + fracDec + ")",
+    fracDec === "NO-THROW" && schema.walk(ATV, asn1.decode(Buffer.from(fracHex, "hex")), NS) === "#" + fracHex);
+  check("atv decode: a GeneralizedTime fraction with a trailing zero rejected",
+    code(function () { schema.walk(ATV, asn1.decode(Buffer.from(zeroHex, "hex")), NS); }) === "path/bad-atv");
 
   var literal = schema.walk(ATV, asn1.decode(b.utf8("#0500")), NS);
   check("atv decode: literal '#'-leading string surfaced escaped", literal === "\\#0500");
@@ -770,9 +822,66 @@ function testNameLabelDerivation() {
   var rUnreg = nm(unreg, "Val");
   check("name: unregistered ATV type surfaces name null", rUnreg.rdns[0][0].name === null && rUnreg.rdns[0][0].type === unreg);
   check("name: unregistered type renders as the dotted OID", rUnreg.dn === unreg + "=Val");
-  // basicConstraints (2.5.29.19) has a registered name but no DN short label.
+  // basicConstraints (2.5.29.19) has a registered name but no DN short label. It is not an attribute
+  // type, so its value reads as #hex, the form the builder writes under it.
   var rLong = nm("2.5.29.19", "V2");
-  check("name: registered non-DN-short type renders under its long name", rLong.rdns[0][0].name === "basicConstraints" && rLong.dn === "basicConstraints=V2");
+  var v2Hex = "#" + b.utf8("V2").toString("hex");
+  check("name: registered non-DN-short type renders under its long name", rLong.rdns[0][0].name === "basicConstraints" &&
+    rLong.rdns[0][0].value === v2Hex && rLong.dn === "basicConstraints=" + v2Hex);
+}
+
+// The reader gives a string value as text only where the builder writes that text back as the
+// string type it was read from. The builder writes the text of an attribute type whose syntax the
+// toolkit does not know as UTF8String, so the reader gives that type's other string types as #hex.
+// Both sides decide through dnValueSyntax, and it decides on the OID.
+function testDnValueSyntax() {
+  var NAME = pkix.name(NS);
+  var T = pki.asn1.TAGS;
+  function tlv(tag, content) {
+    return pki.asn1.encodeTLV(0, false, tag, typeof content === "string" ? Buffer.from(content, "latin1") : Buffer.from(content));
+  }
+  function first(oidStr, valueTlv) {
+    return schema.walk(NAME, asn1.decode(b.sequence([b.set([b.sequence([b.oid(oidStr), valueTlv])])])), NS).result.rdns[0][0];
+  }
+  var unreg = "1.3.6.1.4.1.99999.4517";
+  [["NumericString", tlv(T.NUMERIC_STRING, "123")], ["PrintableString", tlv(T.PRINTABLE_STRING, "abc")],
+    ["IA5String", tlv(T.IA5_STRING, "abc")], ["TeletexString", tlv(T.TELETEX_STRING, "abc")],
+    ["VisibleString", tlv(T.VISIBLE_STRING, "abc")], ["BMPString", tlv(T.BMP_STRING, [0x00, 0x61])],
+    ["UniversalString", tlv(T.UNIVERSAL_STRING, [0x00, 0x00, 0x00, 0x61])]].forEach(function (row) {
+    check("an attribute of unknown syntax gives a " + row[0] + " value as #hex",
+      first(unreg, row[1]).value === "#" + row[1].toString("hex"));
+  });
+  check("CONTROL: an attribute of unknown syntax gives a UTF8String value as text",
+    first(unreg, b.utf8("abc")).value === "abc");
+  check("CONTROL: x121Address gives its NumericString value as text",
+    first(oid.byName("x121Address"), tlv(T.NUMERIC_STRING, "123")).value === "123");
+  check("CONTROL: commonName gives a PrintableString value as text",
+    first(oid.byName("commonName"), tlv(T.PRINTABLE_STRING, "abc")).value === "abc");
+
+  check("x121Address is typed NumericString",
+    pkix.dnValueSyntax(oid, oid.byName("x121Address")).syntax === "typed" &&
+    pkix.dnValueSyntax(oid, oid.byName("x121Address")).tag === T.NUMERIC_STRING);
+  check("commonName is a DirectoryString written as UTF8String",
+    pkix.dnValueSyntax(oid, oid.byName("commonName")).syntax === "directoryString" &&
+    pkix.dnValueSyntax(oid, oid.byName("commonName")).tag === T.UTF8_STRING);
+  check("clearance, a toolkit attribute with no published short name, is opaque",
+    pkix.dnValueSyntax(oid, oid.byName("clearance")).syntax === "opaque");
+  check("friendlyName and basicConstraints, toolkit OIDs that are not attribute types, are foreign",
+    pkix.dnValueSyntax(oid, oid.byName("friendlyName")).syntax === "foreign" &&
+    pkix.dnValueSyntax(oid, oid.byName("basicConstraints")).syntax === "foreign");
+  check("CONTROL emailAddress and userId, attribute types outside 2.5.4, are not foreign",
+    pkix.dnValueSyntax(oid, oid.byName("emailAddress")).syntax === "typed" &&
+    pkix.dnValueSyntax(oid, oid.byName("userId")).syntax === "directoryString");
+  // A registry whose name for a private OID is a toolkit attribute name, while the name itself
+  // still resolves to the toolkit's OID. The private OID does not take that attribute's rules.
+  var aliasing = {
+    byName: function (n) { return oid.byName(n); },
+    name: function (d) { return d === unreg ? "countryName" : oid.name(d); },
+  };
+  check("a name registered for another OID does not lend that OID the attribute's string type",
+    pkix.dnValueSyntax(aliasing, unreg).syntax === "opaque");
+  check("CONTROL: the attribute's own OID keeps its string type under the same registry",
+    pkix.dnValueSyntax(aliasing, oid.byName("countryName")).tag === T.PRINTABLE_STRING);
 }
 
 // ---------------------------------------------------------------------------
@@ -1114,6 +1223,7 @@ function run() {
   testCoerceAndDecodeRoot();
   testAttrValueMalformedString();
   testNameLabelDerivation();
+  testDnValueSyntax();
   testGeneralizedTimeUtf8RawSeqDefaults();
   testGeneralNameArms();
   testExtensionDecoderReaderCatches();
@@ -1180,9 +1290,9 @@ function testPemScannerWalksForward() {
     // writing. The gap between those is wide enough that a loaded machine cannot close it, which
     // a ratio between two small timings cannot say.
     var text = new Array(200001).join("-----BEGIN CERTIFICATE-----\n") + "x";
-    var t0 = Date.now();
+    var t0 = helpers.monotonicNow();
     var verdict = code(function () { pkix.pemDecode(text, "CERTIFICATE", errors.PathError); });
-    return Date.now() - t0 < 10000 && verdict === "pem/no-block";
+    return helpers.monotonicNow() - t0 < 10000 && verdict === "pem/no-block";
   })());
 
   // A block closed under a label it was not opened under. The body must not run on to the next

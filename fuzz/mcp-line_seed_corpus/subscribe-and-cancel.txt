@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","id":"s","method":"subscriptions/listen","params":{"notifications":{"toolsListChanged":true},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"lint_rules","arguments":{"profile":"rfc5280"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":8}}
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"convert","arguments":{"der":"MAMCAQE=","to":"pem","label":"X509 CRL"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}

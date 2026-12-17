@@ -931,7 +931,7 @@ async function testConsumersFailClosed() {
 // of those keys the value carries by construction rather than because a caller assigned it. The
 // callable arm is derived from the engine, because which names a function makes OWN is the engine's
 // choice: on Node 24.22.1 every non-strict function carried own `arguments` and `caller`, and on
-// Node 26.13.1, the version engines.node floors at, no function does. These mint the shape rather
+// Node 26.15.0, the version engines.node floors at, no function does. These mint the shape rather
 // than declaring a function, so they answer the same on either engine.
 function testOwnMachineryName() {
   function withOwn(names) {

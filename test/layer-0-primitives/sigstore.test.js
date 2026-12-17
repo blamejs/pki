@@ -463,6 +463,21 @@ function synChainCert(subject, issuer) {
 async function run() {
   var TM = trustMaterial();
 
+  // --- every pinned trust list is counted before it is walked: a `map` over a sparse array of length
+  // 2^32-1 visits four billion indices ---
+  var H = helpers.hugeSparseList;
+  var capCases = [
+    ["opts.fulcioRoots", { fulcioRoots: H(), rekorKeys: TM.rekorKeys }],
+    ["opts.rekorKeys", { fulcioRoots: TM.fulcioRoots, rekorKeys: H() }],
+    ["opts.ctLogs", { fulcioRoots: TM.fulcioRoots, rekorKeys: TM.rekorKeys, ctLogs: H() }],
+    ["opts.tsaRoots", { fulcioRoots: TM.fulcioRoots, rekorKeys: TM.rekorKeys, tsaRoots: H() }],
+  ];
+  for (var cci = 0; cci < capCases.length; cci++) {
+    var capOpts = capCases[cci][1];
+    await helpers.checkRefusedOnCount("LC" + (cci + 1) + ". pki.sigstore.verifyBundle " + capCases[cci][0],
+      function () { return pki.sigstore.verifyBundle(BUNDLE, capOpts); }, "sigstore/bad-input");
+  }
+
   // --- PAE exactness (the highest-value unit; a LEN-over-base64 or missing-SP
   // bug is a silent verify bypass). Hand-computed against the DSSE spec example. ---
   var pae = pki.sigstore.pae("http://example.com/HelloWorld", Buffer.from("hello world"));
@@ -597,10 +612,10 @@ async function run() {
   // ahead of the real one. A bundle a rotated CA produced is not required to list its certificates in any
   // helpful order, so the verdict must not depend on it.
   var cyc = await buildSctChainBundle({ cyclicDecoys: 8 });
-  var tCyc = Date.now();
+  var tCyc = helpers.monotonicNow();
   var vCyc = await pki.sigstore.verifyBundle(cyc.bundle, Object.assign({}, cyc.trust, { ctLogs: cyc.ctLogs }));
   check("SCT-4e eight same-subject intermediates ahead of the real one do not exhaust the search (" +
-    (Date.now() - tCyc) + "ms)", vCyc.verified === true && vCyc.validScts === 1);
+    (helpers.monotonicNow() - tCyc) + "ms)", vCyc.verified === true && vCyc.validScts === 1);
 
   // The cap itself must not be spent by certificate ORDER. Eight intermediates sharing the real one's
   // subject and each issued directly by the anchor all COMPLETE a path, so the completion ordering above
@@ -717,6 +732,18 @@ async function run() {
   check("a caller Date cannot answer the instant the Fulcio chain is checked at",
     (await codeOf(pki.sigstore.verifyBundle(BUNDLE,
       Object.assign({}, TM, { time: answersItsOwnQuestion })))).indexOf("sigstore/") === 0);
+
+  // A `time` that is not a valid Date is the caller's input fault. An Invalid Date compares false
+  // against every bound, and a string or a number was skipped as if no time had been passed, so the
+  // bundle was checked at the log time rather than the instant the caller asked for.
+  var badTimes = [["an Invalid Date", new Date(NaN)], ["a date string", "2030-01-01T00:00:00Z"],
+    ["a millisecond count", Date.parse("2030-01-01T00:00:00Z")]];
+  for (var bt = 0; bt < badTimes.length; bt++) {
+    check("opts.time as " + badTimes[bt][0] + " is refused with sigstore/bad-input",
+      (await codeOf(pki.sigstore.verifyBundle(BUNDLE, Object.assign({}, TM, { time: badTimes[bt][1] })))) === "sigstore/bad-input");
+  }
+  check("CONTROL: opts.time null is the default, the log time",
+    (await pki.sigstore.verifyBundle(BUNDLE, Object.assign({}, TM, { time: null }))).verified === true);
 
   // --- Identity: the SAN + Fulcio issuer/source surface; a policy match accepts,
   // a mismatch rejects (the core of Sigstore identity verification). ---
@@ -1483,11 +1510,36 @@ async function run() {
   var manyDecoys = [];
   for (var dd = 0; dd < 40; dd += 1) manyDecoys.push(synChainCert("fan-ca", "fan-ca"));
   var fanOut = buildSynBundle({ leafIssuer: "fan-ca", extraChain: manyDecoys });
-  var t0 = Date.now();
+  var t0 = helpers.monotonicNow();
   var fanCode = await codeOf(pki.sigstore.verifyBundle(fanOut.bundle, fanOut.trust));
-  var elapsed = Date.now() - t0;
+  var elapsed = helpers.monotonicNow() - t0;
   check("PATH-BACKTRACK 40 same-subject decoys are abandoned, not explored (" + fanCode + ", " +
     elapsed + "ms)", fanCode === "sigstore/chain-incomplete" && elapsed < 5000);
+
+  // The candidate ceiling is charged BEFORE the bundle's chain certificates are decoded and parsed. A
+  // bundle naming more certificates than the path search will consider is refused on its count. Timed
+  // against the cost the refusal avoids: the largest such bundle the size limit admits is refused in
+  // well under the time `pki.schema.x509.parse` takes over its certificates, which the verb spent
+  // before the count was checked.
+  var capLimits = require("../../lib/constants.js").LIMITS;
+  var capDecoy = synChainCert("cap-ca", "cap-ca");
+  function overCap(n) { var list = []; for (var ci = 0; ci < n; ci += 1) list.push(capDecoy); return buildSynBundle({ leafIssuer: "cap-ca", extraChain: list }); }
+  var capFit = Math.floor((capLimits.JSON_MAX_BYTES - 32768) / (capDecoy.toString("base64").length + 16));
+  check("CONTROL the size limit admits a bundle past the candidate ceiling (" + capFit + " certificates)",
+    capFit > capLimits.PATH_BUILD_MAX_CANDIDATES);
+  var justOver = overCap(capLimits.PATH_BUILD_MAX_CANDIDATES + 1);
+  check("a bundle one certificate past the candidate ceiling -> sigstore/chain-incomplete",
+    await codeOf(pki.sigstore.verifyBundle(justOver.bundle, justOver.trust)) === "sigstore/chain-incomplete");
+  var farOver = overCap(capFit);
+  var tParse = helpers.monotonicNow();
+  for (var pi = 0; pi < capFit; pi += 1) pki.schema.x509.parse(capDecoy);
+  var parseMs = helpers.monotonicNow() - tParse;
+  var tFar = helpers.monotonicNow();
+  var farCode = await codeOf(pki.sigstore.verifyBundle(farOver.bundle, farOver.trust));
+  var farMs = helpers.monotonicNow() - tFar;
+  check("a bundle past the candidate ceiling is refused before its certificates are parsed (" + farCode + " in " +
+    farMs + "ms; parsing its " + capFit + " certificates takes " + parseMs + "ms)",
+    farCode === "sigstore/chain-incomplete" && farMs * 2 < parseMs);
 
   await runMessageSignature(TM);
   await runRekorV2();
@@ -2754,41 +2806,41 @@ async function runMessageSignature(TM) {
   var shared = { x: 1 };
   for (var bz = 0; bz < 28; bz++) shared = { a: shared, b: shared };
   bomb.bomb = shared;
-  var bombStart = Date.now();
+  var bombStart = helpers.monotonicNow();
   var bombErr = null;
   try { await pki.sigstore.verifyBundle(bomb, withArtifact); } catch (e) { bombErr = e; }
   check("a bundle sharing sub-objects to expand exponentially is refused on its size",
     bombErr !== null && bombErr.code === "sigstore/bad-bundle" &&
     bombErr.message.indexOf("larger than") !== -1);
   check("and that refusal is bounded rather than proportional to what the structure expands to",
-    (Date.now() - bombStart) < 10000);
+    (helpers.monotonicNow() - bombStart) < 10000);
 
   // The other shape the same bound covers: a handful of values holding tens of megabytes. The size
   // is charged as the copy is built, so the refusal comes before the allocation rather than after.
   var fatStrings = clone(msBundle("v0.3"));
   fatStrings.fat = new Array(2048).fill("a".repeat(32768));
-  var fatStart = Date.now();
+  var fatStart = helpers.monotonicNow();
   var fatErr = null;
   try { await pki.sigstore.verifyBundle(fatStrings, withArtifact); } catch (e) { fatErr = e; }
   check("a bundle whose values hold far more than the size limit is refused on its size",
     fatErr !== null && fatErr.code === "sigstore/bad-bundle" &&
     fatErr.message.indexOf("larger than") !== -1);
   check("and that refusal happens without building the whole of it",
-    (Date.now() - fatStart) < 10000);
+    (helpers.monotonicNow() - fatStart) < 10000);
 
   // A property is charged for by the name it is enumerated under, before its value is read, so a
   // structure made of properties the copy would skip is bounded like any other rather than walked
   // for free.
   var manyUndef = clone(msBundle("v0.3"));
   for (var mu = 0; mu < 40000; mu++) manyUndef["k".repeat(64) + mu] = undefined;
-  var muStart = Date.now();
+  var muStart = helpers.monotonicNow();
   // JSON omits a property whose value is not written, so the document these describe is the bundle
   // itself and it is judged as that. Charging the names would refuse a bundle the text form admits.
   // The walk they cost is bounded by its own count rather than by the size.
   var muOut = await pki.sigstore.verifyBundle(manyUndef, withArtifact);
   check("a bundle of many properties the copy skips is judged as the document they describe",
     muOut.verified === true && muOut.artifactDigest === ARTIFACT_SHA256);
-  check("and walking them is bounded", (Date.now() - muStart) < 10000);
+  check("and walking them is bounded", (helpers.monotonicNow() - muStart) < 10000);
   check("the same document as text is judged the same way",
     (await pki.sigstore.verifyBundle(JSON.stringify(manyUndef), withArtifact)).verified === true);
 

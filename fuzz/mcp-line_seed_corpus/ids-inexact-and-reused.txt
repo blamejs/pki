@@ -1,0 +1,8 @@
+{"jsonrpc":"2.0","id":1.0000000000000001,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":1e0,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2.5,"reason":"x"}}
+{"jsonrpc":"2.0","id":"i","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"seed","version":"1"}}}
+{"jsonrpc":"2.0","id":7,"method":"ping"}
+{"jsonrpc":"2.0","id":7,"method":"ping"}
+{"jsonrpc":"2.0","id":6,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":"i","method":"tools/list","params":{}}

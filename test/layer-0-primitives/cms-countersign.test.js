@@ -361,6 +361,20 @@ async function testConfigTime() {
   await rejects("#cfg empty signers", function () { return pki.cms.countersign(base.cms, [], {}); }, "cms/bad-input");
   await rejects("#cfg signerIndex out of range", function () { return pki.cms.countersign(base.cms, { cert: cs.cert, key: cs.key }, { signerIndex: 9 }); }, "cms/bad-input");
   await rejects("#cfg signer without a cert", function () { return pki.cms.countersign(base.cms, { key: cs.key }, {}); }, "cms/bad-input");
+  // A list is counted before it is walked: a sparse array whose length is 2^32-1 holds no element.
+  function hugeSparse() { var a = []; a.length = 4294967295; return a; }
+  var capCases = [
+    ["the countersigner list", function () { return pki.cms.countersign(base.cms, hugeSparse(), {}); }],
+    ["signerIndex", function () { return pki.cms.countersign(base.cms, { cert: cs.cert, key: cs.key }, { signerIndex: hugeSparse() }); }],
+    ["additionalSignedAttributes", function () { return pki.cms.countersign(base.cms, { cert: cs.cert, key: cs.key }, { additionalSignedAttributes: hugeSparse() }); }],
+  ];
+  for (var i = 0; i < capCases.length; i++) {
+    var t0 = helpers.monotonicNow(), c;
+    try { await capCases[i][1](); c = "NO-THROW"; } catch (e) { c = e.code || e.name; }
+    var ms = helpers.monotonicNow() - t0;
+    check("#cfg cap " + capCases[i][0] + " of length 2^32-1 is refused on its count in under a second (" + c + ", " + ms + " ms)",
+      c === "cms/bad-input" && ms < 1000);
+  }
 }
 
 // ---- signerIndex modes + edge branches -------------------------------------

@@ -217,6 +217,18 @@ async function run() {
   var c15 = ctCheckOf(r15);
   check("VL15. path.validate with a valid embedded SCT -> a ct check ok:true, path valid", c15 !== null && c15.ok === true && r15.valid === true);
 
+  /* VL15h. The log list is copied with every own member of byLogId, enumerable or not, and the copy the
+     SCT check reads holds them all. Measured before the fix: a log filed non-enumerable was dropped from
+     the copy and the embedded SCT failed as signed by an unknown log. */
+  var hiddenLogs = Object.create(null);
+  var ctLogIdHex = Object.keys(ctLogList.byLogId)[0];
+  Object.defineProperty(hiddenLogs, ctLogIdHex, { value: ctLogList.byLogId[ctLogIdHex], enumerable: false });
+  var r15h = await pki.path.validate([certB], { trustAnchors: caCert, time: atTime, ctLogList: { byLogId: hiddenLogs },
+    ctPolicy: { minScts: 1, minOperators: 1 } });
+  var c15h = ctCheckOf(r15h);
+  check("VL15h. a log filed non-enumerable in ctLogList.byLogId still verifies the embedded SCT (" +
+    (c15h && c15h.code) + ")", c15h !== null && c15h.ok === true && r15h.valid === true);
+
   var r16 = await pki.path.validate([certA], { trustAnchors: caCert, time: atTime, ctLogList: ctLogList, ctPolicy: { minScts: 1, minOperators: 1 } });
   var c16 = ctCheckOf(r16);
   check("VL16. path.validate on a leaf with no SCT extension + ctPolicy -> ct ok:false code path/ct-required, valid:false",
@@ -243,6 +255,52 @@ async function run() {
   } finally { delete Object.prototype.then; }
   check("VL18b. an accessor named then cannot flip the CT gate; the validation is refused",
     ctGateCode === "path/bad-input" || ctGateCode === "REFUSED-VERDICT");
+  // The policy is checked at the door and applied after the signatures are verified. A verifier the
+  // caller supplied runs in between and lowers minScts on the caller's own policy object; the gate
+  // applies the figure that was checked.
+  var lowered = { minScts: 2, minOperators: 1 };
+  var r18c = await pki.path.validate([certB], { trustAnchors: caCert, time: atTime, ctLogList: ctLogList, ctPolicy: lowered,
+    verifier: { verify: async function () { lowered.minScts = 1; return true; } } });
+  var c18c = ctCheckOf(r18c);
+  check("VL18c. the CT gate applies the minScts that passed the door, not one a verifier wrote afterwards",
+    lowered.minScts === 1 && c18c !== null && c18c.ok === false && c18c.code === "path/ct-policy-not-met" && r18c.valid === false);
+  // build validates once per matching anchor. A decoy anchor carries the CA's name and another key; the
+  // caller's verifier refuses the first attempt and writes to the caller's objects, and the attempt
+  // that follows applies the values build was handed.
+  var caParsed = pki.schema.x509.parse(caCert);
+  var decoyAnchor = { name: caParsed.subject, algorithm: caParsed.subjectPublicKeyInfo.algorithm.oid,
+    publicKey: await pki.key.export((await pki.key.generate("Ed25519")).publicKey) };
+  function firstRefused(onFirst) {
+    var st = { calls: 0 };
+    st.verifier = { verify: async function () { st.calls += 1; if (st.calls === 1) { onFirst(); return false; } return true; } };
+    return st;
+  }
+  var lowered18d = { minScts: 2, minOperators: 1 };
+  var v18d = firstRefused(function () { lowered18d.minScts = 1; });
+  var b18d = await pki.path.build(certB, { trustAnchors: [decoyAnchor, caCert], time: atTime, ctLogList: ctLogList,
+    ctPolicy: lowered18d, verifier: v18d.verifier });
+  check("VL18d. build applies the minScts it was handed to every candidate (valid=" + b18d.valid + ", " + v18d.calls + " verifier calls)",
+    v18d.calls > 1 && b18d.valid !== true);
+  // The log list is the caller's object as well. One that holds no log for the SCT is completed by the
+  // verifier after the call; the gate applies the list as it was passed.
+  function listWithoutLog() {
+    var l = pki.ct.parseLogList(logListJson([{ name: "CT Operator", logs: [ctLog] }]));
+    var hex = l.logs[0].logIdHex, rec = l.byLogId[hex];
+    delete l.byLogId[hex];
+    return { list: l, restore: function () { l.byLogId[hex] = rec; } };
+  }
+  var e18e = listWithoutLog();
+  var r18e = await pki.path.validate([certB], { trustAnchors: caCert, time: atTime, ctLogList: e18e.list, ctPolicy: { minScts: 1, minOperators: 1 },
+    verifier: { verify: async function () { e18e.restore(); return true; } } });
+  var c18e = ctCheckOf(r18e);
+  check("VL18e. the CT gate applies the log list as it was passed, not one a verifier completed afterwards",
+    c18e !== null && c18e.ok === false && r18e.valid === false);
+  var e18f = listWithoutLog();
+  var v18f = firstRefused(e18f.restore);
+  var b18f = await pki.path.build(certB, { trustAnchors: [decoyAnchor, caCert], time: atTime, ctLogList: e18f.list,
+    ctPolicy: { minScts: 1, minOperators: 1 }, verifier: v18f.verifier });
+  check("VL18f. build applies the log list it was handed to every candidate (valid=" + b18f.valid + ", " + v18f.calls + " verifier calls)",
+    v18f.calls > 1 && b18f.valid !== true);
 
   // VL19 (P1): an SCT from a trusted log whose declared hash algorithm is unsupported makes verifySct
   // THROW (ct/unsupported-algorithm), not return false. The aggregate records it per-SCT and continues,

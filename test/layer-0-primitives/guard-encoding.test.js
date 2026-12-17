@@ -60,11 +60,32 @@ function testAuthoringBounds() {
   check("negative maxBytes throws TypeError", typeErr(function () { encoding.hex("00ff", -1, E, "x/enc", "v"); }) === "TYPE");
 }
 
+// A decoded value is the caller's own allocation. Node places a short Buffer.from decode in its
+// shared Buffer pool, where the bytes of a decoded private key stay after the caller drops them.
+function testDecodedIsOwnAllocation() {
+  function own(buf) { return buf.byteOffset === 0 && buf.buffer.byteLength === buf.length; }
+  var cases = [
+    ["base64url", function () { return encoding.base64url("AQIDBAUGBwgJCgsMDQ4PEA", null, E, "x/enc", "v"); }, 16],
+    ["base64 padded", function () { return encoding.base64("AQIDBAUGBwgJCgsMDQ4PEA==", null, E, "x/enc", "v"); }, 16],
+    ["base64 one pad", function () { return encoding.base64("AQIDBAUGBwgJCgsMDQ4PEBE=", null, E, "x/enc", "v"); }, 17],
+    ["base64 unpadded", function () { return encoding.base64("AQIDBAUGBwgJCgsMDQ4PEBES", null, E, "x/enc", "v"); }, 18],
+    ["base64url two trailing chars", function () { return encoding.base64url("AQIDBAUGBwgJCgsMDQ4PEBE", null, E, "x/enc", "v"); }, 17],
+    ["hex", function () { return encoding.hex("000102030405060708090a0b0c0d0e0f", null, E, "x/enc", "v"); }, 16],
+  ];
+  for (var i = 0; i < cases.length; i++) {
+    var out = cases[i][1]();
+    check("a " + cases[i][0] + " decode of " + cases[i][2] + " bytes is its own allocation, outside the shared pool",
+      out.length === cases[i][2] && own(out) && out[0] === 0 + (cases[i][0] === "hex" ? 0 : 1));
+  }
+  check("an empty base64 decode is an empty value", encoding.base64("", null, E, "x/enc", "v").length === 0);
+}
+
 function run() {
   testBase64url();
   testBase64();
   testHex();
   testAuthoringBounds();
+  testDecodedIsOwnAllocation();
   testPercentEncode();
 }
 

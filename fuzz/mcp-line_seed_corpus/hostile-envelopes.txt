@@ -1,0 +1,7 @@
+{"jsonrpc":
+[{"jsonrpc":"2.0","id":1,"method":"ping"}]
+{"jsonrpc":"2.0","id":12345678901234567890,"method":"ping"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"oid","arguments":{"__proto__":{"polluted":1}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-11-25","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"oid","arguments":{"a":{"b":1,"b":2}}}}
+{"jsonrpc":"2.0","id":6,"result":{}}

@@ -136,6 +136,10 @@ function run() {
     seen.length === 2 && seen.indexOf(out) === -1 && !allZero(out));
   check("cipherFinish clears both intermediates on the success path",
     seen.every(allZero));
+  // Buffer.concat places a short result in node's shared Buffer pool, where a recovered plaintext
+  // stays after the caller clears or drops its own value.
+  check("cipherFinish returns an allocation of its own, outside the shared Buffer pool",
+    out.byteOffset === 0 && out.buffer.byteLength === out.length && out.length === 48);
 
   // The failing exit: a CBC decrypt of bytes whose padding cannot be valid. update() has already
   // produced the full candidate plaintext by the time final() rejects it, which is the buffer

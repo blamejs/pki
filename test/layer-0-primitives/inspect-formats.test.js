@@ -222,8 +222,31 @@ async function run() {
   check("a partial pre-parsed EnvelopedData object (type/name/version but no structural fields) -> inspect/bad-input",
     await codeOf(Promise.resolve().then(function () { return pki.inspect.cms({ contentType: oid.byName("envelopedData"), contentTypeName: "envelopedData", version: 0 }); })) === "inspect/bad-input");
   await runEveryDetectedFormat();
+  await runListsCountedBeforeWalk();
 
   console.log("CHECKS " + helpers.getChecks());
+}
+
+// A report over a caller's pre-parsed object walks the lists it carries; each is counted first, since a
+// walk over a sparse array of length 2^32-1 visits four billion indices before a line is written.
+async function runListsCountedBeforeWalk() {
+  var f = await buildEveryFormat();
+  var H = helpers.hugeSparseList;
+  function withList(parsed, field) { var o = Object.assign({}, parsed); o[field] = H(); return o; }
+  var x509Obj = pki.schema.x509.parse(f.x509), crlObj = pki.schema.crl.parse(f.crl), csrObj = pki.schema.csr.parse(f.csr);
+  var cases = [
+    ["certificate extensions", function () { return pki.inspect.certificate(withList(x509Obj, "extensions")); }],
+    ["crl crlExtensions", function () { return pki.inspect.crl(withList(crlObj, "crlExtensions")); }],
+    ["crl revokedCertificates", function () { return pki.inspect.crl(withList(crlObj, "revokedCertificates")); }],
+    ["csr attributes", function () { return pki.inspect.csr(withList(csrObj, "attributes")); }],
+    ["crmf messages", function () { return pki.inspect.crmf(withList(pki.schema.crmf.parse(f.crmf), "messages")); }],
+    ["csrattrs items", function () { return pki.inspect.csrattrs(withList(pki.schema.csrattrs.parse(f.csrattrs), "items")); }],
+    ["trustanchor anchors", function () { return pki.inspect.trustanchor(withList(pki.schema.trustanchor.parse(f.trustanchor), "anchors")); }],
+    ["ocspRequest requestList", function () { return pki.inspect.ocspRequest(withList(pki.schema.ocsp.parseRequest(f["ocsp-request"]), "requestList")); }],
+  ];
+  for (var i = 0; i < cases.length; i++) {
+    await helpers.checkRefusedOnCount("LC" + (i + 1) + ". pki.inspect." + cases[i][0], cases[i][1], "inspect/bad-input");
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------

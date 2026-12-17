@@ -177,7 +177,43 @@ async function run() {
     fs.writeFileSync(pemPath, toPem.stdout);
     var back = cliBuf(["convert", pemPath, "--to", "der"]);
     check("pki convert round-trips DER->PEM->DER byte-identically", Buffer.compare(back.stdout, toDer.stdout) === 0);
-    check("pki convert honors an explicit --label", /-----BEGIN X509 CRL-----/.test(cli(["convert", derPath, "--to", "pem", "--label", "X509 CRL"]).stdout));
+    check("pki convert honors an explicit --label that names no checked structure",
+      /-----BEGIN TRUSTED CERTIFICATE-----/.test(cli(["convert", derPath, "--to", "pem", "--label", "TRUSTED CERTIFICATE"]).stdout));
+    // A certificate written under a label that names another structure is refused.
+    var mislabel = cli(["convert", derPath, "--to", "pem", "--label", "X509 CRL"]);
+    check("pki convert refuses a certificate under --label X509 CRL (" + mislabel.status + ", " + mislabel.stderr.trim().slice(0, 120) + ")",
+      mislabel.status !== 0 && /pem\/label-structure-mismatch/.test(mislabel.stderr));
+    var mislabelDer = cli(["convert", derPath, "--to", "der", "--label", "X509 CRL"]);
+    check("pki convert --to der refuses a certificate under --label X509 CRL too (" + mislabelDer.status + ", " +
+      mislabelDer.stderr.trim().slice(0, 120) + ")",
+      mislabelDer.status !== 0 && /pem\/label-structure-mismatch/.test(mislabelDer.stderr) && mislabelDer.stdout.length === 0);
+    // A structure its own parser refuses is not converted: here the notBefore is retagged as an
+    // IA5String, which the certificate shape still detects and the X.509 parser refuses.
+    var certDer = toDer.stdout;
+    var nbNode = asn1.decode(certDer).children[0].children[4].children[0];
+    var nbBytes = Buffer.from(nbNode.bytes);
+    var retagged = Buffer.from(nbBytes); retagged[0] = 0x16;
+    var badTime = Buffer.concat([certDer.subarray(0, certDer.indexOf(nbBytes)), retagged, certDer.subarray(certDer.indexOf(nbBytes) + nbBytes.length)]);
+    var badPath = path.join(tmp, "bad-time.der");
+    fs.writeFileSync(badPath, badTime);
+    var badCertPem = path.join(tmp, "bad-time.pem");
+    fs.writeFileSync(badCertPem, "-----BEGIN CERTIFICATE-----\n" + badTime.toString("base64") + "\n-----END CERTIFICATE-----\n");
+    var badFromPem = cliBuf(["convert", badCertPem, "--to", "der"]);
+    var badLabeled = cli(["convert", badPath, "--to", "pem", "--label", "CERTIFICATE"]);
+    var badBare = cli(["convert", badPath, "--to", "pem"]);
+    check("pki convert refuses a certificate its parser refuses, from a CERTIFICATE PEM and under --label CERTIFICATE (" +
+      badFromPem.status + ", " + badLabeled.status + ")",
+      badFromPem.status !== 0 && badLabeled.status !== 0 && /x509\//.test(badLabeled.stderr));
+    check("pki convert asks for --label to write PEM of a structure it does not recognize (" + badBare.status + ")",
+      badBare.status !== 0 && /--label/.test(badBare.stderr));
+    // A recognized structure with a standard label is written under it: an OCSP request and response.
+    var ocspDir = path.join(__dirname, "..", "..", "fuzz", "ocsp-parse_seed_corpus");
+    var ocspReq = cli(["convert", path.join(ocspDir, "ocsp-request.der"), "--to", "pem"]);
+    var ocspResp = cli(["convert", path.join(ocspDir, "ocsp-response.der"), "--to", "pem"]);
+    check("pki convert writes an OCSP request under OCSP REQUEST and a response under OCSP RESPONSE (" +
+      ocspReq.status + ", " + ocspResp.status + ")",
+      ocspReq.status === 0 && /-----BEGIN OCSP REQUEST-----/.test(ocspReq.stdout) &&
+      ocspResp.status === 0 && /-----BEGIN OCSP RESPONSE-----/.test(ocspResp.stdout));
     check("pki convert rejects an unknown --to target (non-zero exit)", cli(["convert", FIXTURE, "--to", "xml"]).status !== 0);
     // A raw DER value whose CONTENT contains the ASCII PEM marker must be treated as DER,
     // not misdetected as PEM (armor detection is anchored at the file boundary).
@@ -273,10 +309,11 @@ async function run() {
     var banner = cli([]).stdout;
     var verbs = (/usage: pki <([a-z|-]+)>/.exec(banner) || [])[1];
     check("the usage banner names the verb set this vector derives from", typeof verbs === "string");
-    // Every verb answers help; `version` alone requires no argument, so it is out of the vector
-    // below that asks what a missing one does.
+    // Every verb answers help; `version` and `mcp` require no argument, so they are out of the vector
+    // below that asks what a missing one does. `mcp` with no argument serves on stdin, which this
+    // spawn closes, so it exits 0; mcp.test.js holds that exit to its own vector.
     var verbList = String(verbs).split("|");
-    var argTakingVerbs = verbList.filter(function (v) { return v !== "version"; });
+    var argTakingVerbs = verbList.filter(function (v) { return v !== "version" && v !== "mcp"; });
     var helpGaps = [];
     verbList.forEach(function (verb) {
       var h = cli([verb, "--help"]);

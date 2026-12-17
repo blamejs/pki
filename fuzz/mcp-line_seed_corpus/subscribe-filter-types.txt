@@ -1,0 +1,5 @@
+{"jsonrpc":"2.0","id":"f1","method":"subscriptions/listen","params":{"notifications":{"toolsListChanged":"yes"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":"f2","method":"subscriptions/listen","params":{"notifications":{"resourceSubscriptions":["file:///a",1]},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":"f3","method":"subscriptions/listen","params":{"notifications":{"promptsListChanged":false,"resourceSubscriptions":[]},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":"f3","method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"f3","reason":42}}

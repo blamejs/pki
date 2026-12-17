@@ -282,6 +282,35 @@ async function run() {
     check("home quick-start example is highlighted", home.body.indexOf('class="language-js"') !== -1);
     check("home shows the feature pills", home.body.indexOf('class="pill"') !== -1);
     check("home lists the design tenets", home.body.indexOf('class="tenets"') !== -1);
+    var rootPkg = JSON.parse(require("node:fs").readFileSync(require("node:path").resolve(__dirname, "..", "..", "..", "package.json"), "utf8"));
+    check("home carries the MCP section", home.body.indexOf('id="mcp-server"') !== -1);
+    check("home's MCP command pins the documented release (" + rootPkg.version + ")",
+      home.body.indexOf("npx -y -p @blamejs/pki@" + rootPkg.version + " pki mcp") !== -1);
+    check("home links the MCP reference page", home.body.indexOf('href="/mcp"') !== -1 && !!built.pages["/mcp"]);
+    check("home features the MCP namespace card", home.body.indexOf('<a class="card" href="/mcp">') !== -1);
+    check("the Overview anchor the MCP tip links to exists",
+      !!built.pages["/overview"] && built.pages["/overview"].html.indexOf('id="mcp-server"') !== -1);
+    check("the Overview carries the README's MCP quickstart anchor",
+      built.pages["/overview"].html.indexOf('id="use-it-from-an-mcp-client"') !== -1);
+    // Every repository-root file the generator reads must be copied into the image, or the container
+    // exits at startup while a checkout run passes.
+    var wikiFs = require("node:fs"), wikiPath = require("node:path");
+    var wikiLibDir = wikiPath.resolve(__dirname, "..", "lib");
+    var dockerfile = wikiFs.readFileSync(wikiPath.resolve(__dirname, "..", "Dockerfile"), "utf8");
+    var rootReads = [];
+    wikiFs.readdirSync(wikiLibDir).filter(function (f) { return /\.js$/.test(f); }).forEach(function (f) {
+      var src = wikiFs.readFileSync(wikiPath.join(wikiLibDir, f), "utf8");
+      var re = /libDir,\s*"\.\.",\s*"([^"]+)"/g, m;
+      while ((m = re.exec(src)) !== null) rootReads.push(m[1]);
+    });
+    check("the generator reads repository-root files (" + rootReads.join(", ") + ")", rootReads.length >= 2);
+    rootReads.forEach(function (name) {
+      check("the wiki image copies " + name + ", which the generator reads at startup",
+        new RegExp("^COPY\\b[^\\n]*\\s" + name.replace(/\./g, "\\.") + "\\s+\\./" + name.replace(/\./g, "\\.") + "\\s*$", "m").test(dockerfile));
+    });
+    check("home's Requirements names the engines.node floor (" + rootPkg.engines.node + ")",
+      home.body.indexOf("<code>" + rootPkg.engines.node.replace(">", "&gt;") + "</code>") !== -1 &&
+      home.body.indexOf("Node.js " + rootPkg.engines.node.replace(/^>=\s*/, "") + " or later") !== -1);
 
     // ---- /symbols.json: the autocomplete manifest matches the site ----
     var sym = await _get(port, "/symbols.json");
@@ -436,6 +465,7 @@ async function run() {
       { ref: "TUF", linked: true },
       { ref: "ITU-T X.509 (2019) clause 9.8", linked: true },
       { ref: "ETSI EN 319 122-1 clause 5.3", linked: true },
+      { ref: "MCP 2026-07-28 (server/tools)", linked: true },
     ];
     SPEC_SAMPLES.forEach(function (s) {
       check("@spec '" + s.ref + "' is recognized by the validator", engine.isValidSpecRef(s.ref) === true);

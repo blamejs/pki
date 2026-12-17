@@ -296,6 +296,20 @@ async function testJws() {
       return pki.jose.verify(edJws, { profile: "acme-outer",
         key: { kty: "OKP", crv: "Ed448", x: edJwk.x } });
     })) !== "NO-THROW");
+  /* 28a-iii. opts.key is copied with every own member, enumerable or not, and the JWK that is imported
+     for verification is built from that copy, so a member defined non-enumerable still reaches the
+     import. Measured before the fix: a non-enumerable `x` was dropped and the verify failed jose/bad-key. */
+  var hiddenX = Object.assign({}, edJwk);
+  Object.defineProperty(hiddenX, "x", { value: edJwk.x, enumerable: false });
+  var hiddenCode = await acode(function () { return pki.jose.verify(edJws, { profile: "acme-outer", key: hiddenX }); });
+  check("28a-iii. an Ed25519 opts.key whose x is non-enumerable verifies (" + hiddenCode + ")", hiddenCode === "NO-THROW");
+  var hiddenOps = Object.assign({}, edJwk);
+  Object.defineProperty(hiddenOps, "key_ops", { value: ["sign"], enumerable: false });
+  Object.defineProperty(hiddenOps, "ext", { value: false, enumerable: false });
+  Object.defineProperty(hiddenOps, "x", { value: edJwk.x, enumerable: false });
+  var hiddenOpsCode = await acode(function () { return pki.jose.verify(edJws, { profile: "acme-outer", key: hiddenOps }); });
+  check("28a-iv. a non-enumerable key_ops naming only sign, and ext false, are still left out of the imported JWK (" +
+    hiddenOpsCode + ")", hiddenOpsCode === "NO-THROW");
   // 28b. an EdDSA kid-signed request (no embedded jwk) must still sign -- the curve
   // comes from the signing key, not the absent header jwk.
   var edKidJws = await pki.jose.sign({ protected: { alg: "EdDSA", nonce: "aGVsbG8", url: "https://ca.example/o", kid: "https://ca.example/acct/1" }, payload: Buffer.from("{}"), key: ed.privateKey });
@@ -623,6 +637,35 @@ async function testForeignCryptoKeys() {
     (await acode(function () { return pki.jose.sign({ protected: hdr, payload: Buffer.from("{}"), key: sealed.privateKey }); })) === "jose/bad-input");
 }
 
+// A key from another WebCrypto implementation is adopted for signing on one reading of its `usages`,
+// bounded at 32 members before any member is read. A sparse list of 2^32-1 members took 36 s.
+async function testAdoptedKeyUsagesReadOnce() {
+  var wc = require("../../lib/webcrypto");
+  function E(c, m) { var e = new Error(m); e.code = c; return e; }
+  function posing(usagesGetter) {
+    var o = { type: "private", extractable: true, algorithm: { name: "ECDSA", namedCurve: "P-256" } };
+    Object.defineProperty(o, "usages", { get: usagesGetter, enumerable: true });
+    return o;
+  }
+  var reads = 0;
+  var verdict = await acode(function () { return wc.adoptKey(posing(function () { reads++; return ["sign"]; }), null, ["sign"], E, "x/bad"); });
+  check("adoptKey reads a foreign key's usages once (" + reads + " reads, " + verdict + ")", reads === 1 && verdict === "x/bad");
+  var many = [];
+  for (var i = 0; i < 33; i++) many.push("sign");
+  var msg = null;
+  try { await wc.adoptKey(posing(function () { return many; }), null, ["sign"], E, "x/bad"); } catch (e) { msg = e.code + " " + e.message; }
+  check("adoptKey refuses a foreign usages list of 33 members (" + msg + ")", msg !== null && msg.indexOf("x/bad") === 0 && msg.indexOf("more than 32") !== -1);
+  var sparse = [];
+  sparse.length = 4294967295;
+  sparse[4294967294] = "sign";
+  var t0 = helpers.monotonicNow();
+  var sc = await acode(function () { return wc.adoptKey(posing(function () { return sparse; }), null, ["sign"], E, "x/bad"); });
+  var ms = helpers.monotonicNow() - t0;
+  check("adoptKey refuses a sparse usages list of 2^32-1 members before walking it (" + sc + ", " + ms + " ms)", sc === "x/bad" && ms < 1000);
+  var odd = await acode(function () { return wc.adoptKey(posing(function () { return ["sign", "frobnicate"]; }), null, ["sign"], E, "x/bad"); });
+  check("adoptKey refuses a foreign usages list naming something that is not a key usage", odd === "x/bad");
+}
+
 // ---- opts.key is read once -------------------------------------------------
 
 // verify compares opts.key's RFC 7638 thumbprint against the jwk the JWS embeds, and then uses
@@ -720,7 +763,76 @@ async function testPayloadIsTakenBeforeTheOptionsAreRead() {
     Buffer.from((await pki.jose.verify(jws, OUTER)).payload).equals(original));
 }
 
+// ---- the advisory JWK members do not decide a JWS verdict -----------------
+// RFC 7517 sec. 4.3 makes `key_ops` and `ext` statements about the key's intended use. A public JWK
+// taken from a private one by deleting `d` keeps `key_ops: ["sign"]`, and a public key imported with no
+// usages exports `key_ops: []`; ACME servers verify both. The JWS alg and the key material decide.
+async function testAdvisoryJwkMembers() {
+  var nodeCrypto = require("crypto");
+  var kp = nodeCrypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  var priv = kp.privateKey.export({ format: "jwk" });
+  function jwsWith(extra) {
+    var jwk = Object.assign({}, priv, extra); delete jwk.d;
+    var prot = Buffer.from(JSON.stringify(outerHeader({ jwk: jwk }))).toString("base64url");
+    var pay = Buffer.from("{}").toString("base64url");
+    var sig = nodeCrypto.sign("sha256", Buffer.from(prot + "." + pay), { key: kp.privateKey, dsaEncoding: "ieee-p1363" });
+    return { protected: prot, payload: pay, signature: sig.toString("base64url") };
+  }
+  check("AJ1. an embedded jwk whose key_ops is [\"sign\"] verifies",
+    (await acode(function () { return pki.jose.verify(jwsWith({ key_ops: ["sign"], ext: true }), OUTER); })) === "NO-THROW");
+  check("AJ2. an embedded jwk whose key_ops is [] verifies",
+    (await acode(function () { return pki.jose.verify(jwsWith({ key_ops: [] }), OUTER); })) === "NO-THROW");
+  check("AJ3. an embedded jwk whose ext is false verifies",
+    (await acode(function () { return pki.jose.verify(jwsWith({ ext: false }), OUTER); })) === "NO-THROW");
+  var bad = jwsWith({ key_ops: ["sign"] });
+  bad.signature = pki.jose.base64url.encode((function () { var b = Buffer.from(pki.jose.base64url.decode(bad.signature)); b[3] ^= 1; return b; })());
+  check("AJ4. CONTROL such a jwk still refuses a signature it did not make",
+    (await acode(function () { return pki.jose.verify(bad, OUTER); })) === "jose/verify-failed");
+  check("AJ5. an embedded jwk whose use is enc is still refused for a signature",
+    (await acode(function () { return pki.jose.verify(jwsWith({ use: "enc" }), OUTER); })) === "jose/bad-key");
+  // The same JWKs as the key supplied to verify, and as the embedded key `sign` checks against the signer.
+  var supplied = Object.assign({}, priv, { key_ops: ["sign"] }); delete supplied.d;
+  var kidJws = (function () {
+    var prot = Buffer.from(JSON.stringify({ alg: "ES256", kid: "https://ca.example/acct/1", nonce: "AAAA", url: "https://ca.example/o" })).toString("base64url");
+    var pay = Buffer.from("{}").toString("base64url");
+    var sig = nodeCrypto.sign("sha256", Buffer.from(prot + "." + pay), { key: kp.privateKey, dsaEncoding: "ieee-p1363" });
+    return { protected: prot, payload: pay, signature: sig.toString("base64url") };
+  })();
+  check("AJ6. a supplied key whose key_ops is [\"sign\"] verifies",
+    (await acode(function () { return pki.jose.verify(kidJws, { profile: "acme-outer", key: supplied }); })) === "NO-THROW");
+  var signer = await subtle.importKey("jwk", priv, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+  check("AJ7. sign embeds a jwk whose key_ops is [\"sign\"]",
+    (await acode(function () { return pki.jose.sign({ protected: outerHeader({ jwk: supplied }), payload: Buffer.from("{}"), key: signer }); })) === "NO-THROW");
+
+  // An ACME account registered with RS256 and later re-signed with PS256 (resignKeys) is identified by
+  // kid; the verifier holds the registration JWK, which still says alg RS256. The JWS alg and the key
+  // material decide the verification, as they did before JWK alg labels were checked on import.
+  var rsaKp = nodeCrypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  var rsaReg = Object.assign(rsaKp.publicKey.export({ format: "jwk" }), { alg: "RS256" });
+  function rsaKidJws(alg) {
+    var prot = Buffer.from(JSON.stringify({ alg: alg, kid: "https://ca.example/acct/2", nonce: "AAAA", url: "https://ca.example/o" })).toString("base64url");
+    var pay = Buffer.from("{}").toString("base64url");
+    var input = Buffer.from(prot + "." + pay);
+    var sig = alg === "PS256"
+      ? nodeCrypto.sign("sha256", input, { key: rsaKp.privateKey, padding: nodeCrypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: 32 })
+      : nodeCrypto.sign("sha256", input, rsaKp.privateKey);
+    return { protected: prot, payload: pay, signature: sig.toString("base64url") };
+  }
+  check("AJ8. a PS256 kid JWS verifies against the account's registration JWK labeled alg RS256",
+    (await acode(function () { return pki.jose.verify(rsaKidJws("PS256"), { profile: "acme-outer", key: rsaReg }); })) === "NO-THROW");
+  check("AJ9. CONTROL the RS256 JWS verifies against the same JWK",
+    (await acode(function () { return pki.jose.verify(rsaKidJws("RS256"), { profile: "acme-outer", key: rsaReg }); })) === "NO-THROW");
+  var badPss = rsaKidJws("PS256");
+  badPss.signature = pki.jose.base64url.encode((function () { var b = Buffer.from(pki.jose.base64url.decode(badPss.signature)); b[5] ^= 1; return b; })());
+  check("AJ10. CONTROL that JWK still refuses a PS256 signature it did not make",
+    (await acode(function () { return pki.jose.verify(badPss, { profile: "acme-outer", key: rsaReg }); })) === "jose/verify-failed");
+  var ecReg = Object.assign({}, priv, { alg: "ES384" }); delete ecReg.d;
+  check("AJ11. an ES256 kid JWS verifies against a P-256 JWK whose alg label says ES384",
+    (await acode(function () { return pki.jose.verify(kidJws, { profile: "acme-outer", key: ecReg }); })) === "NO-THROW");
+}
+
 async function run() {
+  await testAdvisoryJwkMembers();
   testBase64url();
   testJsonReader();
   await testOptionsReadOnce();
@@ -730,6 +842,7 @@ async function run() {
   await testProfileAndErrorBranches();
   await testInnerProfilesAndRsaVariants();
   await testForeignCryptoKeys();
+  await testAdoptedKeyUsagesReadOnce();
   await testPayloadIsTakenBeforeTheOptionsAreRead();
   console.log("CHECKS " + helpers.getChecks());
 }

@@ -70,6 +70,71 @@ async function run() {
   check("1c. exactly two request legs crossed the seam (ir + certConf)", s1.transport.calls.length === 2);
   check("1d. the transcript records both directions of both legs", r1.transcript.length === 4 && r1.transcript[0].direction === "out" && r1.transcript[1].direction === "in");
 
+  // ===== 1e. the anchor list is copied once, at construction, each certificate's bytes before the next slot is read =====
+  var anchorSlotZero = Buffer.from(H.caCert);
+  var anchorAccessorList = [anchorSlotZero];
+  Object.defineProperty(anchorAccessorList, 1, { enumerable: true, configurable: true,
+    get: function () { anchorSlotZero.fill(0); return H.intCaCert; } });
+  var r1eCode, r1e = null;
+  try {
+    r1e = await mk([H.ip(0, 0, certDer), H.pkiconf()], { trustAnchors: anchorAccessorList }).session.enroll(H.irRequest(CLIENT.spki));
+    r1eCode = "NO-THROW";
+  } catch (e) { r1eCode = (e && e.code) || ("RAW:" + (e && e.message)); }
+  check("1e. an accessor at trustAnchors[1] that zeroes the bytes of trustAnchors[0] leaves [0] anchoring the session (" + r1eCode + ")",
+    r1eCode === "NO-THROW" && r1e.outcome === "issued");
+  // 1e2-1e4: each trustAnchors / intermediates entry is size-checked, copied and parsed before the
+  // next slot is read, so a malformed or oversized first entry is refused before a later one is copied.
+  function cmpCountingList(first) {
+    var reads = { n: 0 }, list = [first];
+    for (var si = 1; si <= 4; si++) {
+      Object.defineProperty(list, si, { enumerable: true, configurable: true,
+        get: function () { reads.n += 1; return Buffer.alloc(1024 * 1024); } });
+    }
+    return { list: list, reads: reads };
+  }
+  function cmpBuildOutcome(extra) {
+    try { mk([H.pkiconf()], extra); return { code: "NO-THROW", message: "" }; }
+    catch (e) { return { code: (e && e.code) || ("RAW:" + (e && e.message)), message: String(e && e.message) }; }
+  }
+  var malformedDer = Buffer.from([0x30, 0x03, 0x02, 0x01, 0x00]);
+  var caMal = cmpCountingList(malformedDer);
+  var caMalRes = cmpBuildOutcome({ trustAnchors: caMal.list });
+  check("1e2. a malformed trustAnchors[0] is refused before trustAnchors[1] is read (" + caMalRes.code + ", " + caMal.reads.n + " later reads)",
+    caMalRes.code === "cmp/bad-input" && caMal.reads.n === 0);
+  var imMal = cmpCountingList(malformedDer);
+  var imMalRes = cmpBuildOutcome({ trustAnchors: [H.caCert], intermediates: imMal.list });
+  check("1e3. a malformed intermediates[0] is refused before intermediates[1] is read (" + imMalRes.code + ", " + imMal.reads.n + " later reads)",
+    imMalRes.code === "cmp/bad-input" && imMal.reads.n === 0);
+  var caBig = cmpCountingList(new Uint8Array(pki.C.LIMITS.DER_MAX_BYTES + 1));
+  var caBigRes = cmpBuildOutcome({ trustAnchors: caBig.list });
+  check("1e4. an oversized trustAnchors[0] is refused on its size before trustAnchors[1] is read (" + caBigRes.code + ", " + caBig.reads.n + " later reads)",
+    caBigRes.code === "cmp/bad-input" && caBigRes.message.indexOf("byte cap") !== -1 && caBig.reads.n === 0);
+  var anchorLater = Buffer.from(H.caCert);
+  var s1f = mk([H.ip(0, 0, certDer), H.pkiconf()], { trustAnchors: [anchorLater] });
+  anchorLater.fill(0);
+  var r1fCode = await codeOf(s1f.session.enroll(H.irRequest(CLIENT.spki)));
+  check("1f. anchor bytes overwritten after the session was built still anchor it (" + r1fCode + ")", r1fCode === "NO-THROW");
+  var caParsedForTuple = pki.schema.x509.parse(H.caCert);
+  function caTuple() {
+    return { name: caParsedForTuple.subject, publicKey: Buffer.from(caParsedForTuple.subjectPublicKeyInfo.bytes),
+      algorithm: caParsedForTuple.subjectPublicKeyInfo.algorithm.oid };
+  }
+  var tupleLater = caTuple();
+  var s1g = mk([H.ip(0, 0, certDer), H.pkiconf()], { trustAnchors: [tupleLater] });
+  tupleLater.publicKey.fill(0);
+  var r1gCode = await codeOf(s1g.session.enroll(H.irRequest(CLIENT.spki)));
+  check("1g. an anchor tuple's publicKey overwritten after the session was built still anchors it (" + r1gCode + ")", r1gCode === "NO-THROW");
+  var otherAnchorKey = signing.makeSigner("ec-p256", { cn: "not the CA" });
+  var tupleSwapped = caTuple();
+  var caKeyBytes = Buffer.from(tupleSwapped.publicKey);
+  tupleSwapped.publicKey = Buffer.alloc(caKeyBytes.length);
+  Buffer.from(otherAnchorKey.spki).copy(tupleSwapped.publicKey);
+  var s1h = mk([H.ip(0, 0, certDer), H.pkiconf()], { trustAnchors: tupleSwapped });
+  caKeyBytes.copy(tupleSwapped.publicKey);
+  var r1hCode = await codeOf(s1h.session.enroll(H.irRequest(CLIENT.spki)));
+  check("1h. a lone anchor tuple built with another key and given the CA's key afterwards does not anchor the CA (" + r1hCode + ")",
+    r1hCode === "cmp/untrusted-signer");
+
   // ===== 1p. a session forwards opts.proxy to the transport on every leg =====
   var sP = mk([H.ip(0, 0, certDer), H.pkiconf()], { proxy: { url: "https://p.example", tls: { useSystemStore: true } } });
   await sP.session.enroll(H.irRequest(CLIENT.spki));
@@ -1751,6 +1816,82 @@ async function run() {
 
   // ===== 104. opts.intermediates exceeding the candidate ceiling -> cmp/bad-input at construction =====
   check("104. opts.intermediates with more distinct certificates than the candidate ceiling -> cmp/bad-input at construction (not path/bad-input after the request is sent)", await codeOf(Promise.resolve().then(function () { return pki.cmp.session({ url: URL, key: CLIENT.key, cert: CLIENT.cert, trustAnchors: [H.caCert], intermediates: DISTINCT.concat([certDer]) }); })) === "cmp/bad-input");
+  // The distinct limit is applied as each entry is admitted: the entry one past it is refused, and no
+  // later slot is read or copied. A getter on the slot after it records whether the walk reached it.
+  var over104b = DISTINCT.concat([certDer]), read104b = false;
+  Object.defineProperty(over104b, over104b.length, { enumerable: true, configurable: true,
+    get: function () { read104b = true; return H.caCert; } });
+  var code104b = await codeOf(Promise.resolve().then(function () { return pki.cmp.session({ url: URL, key: CLIENT.key, cert: CLIENT.cert, trustAnchors: [H.caCert], intermediates: over104b }); }));
+  check("104b. opts.intermediates one distinct certificate past the limit -> cmp/bad-input at that entry, and the slot after it is never read (" + code104b + ", read=" + read104b + ")",
+    code104b === "cmp/bad-input" && read104b === false);
+  // A list repeating one certificate keeps one copy for the session's lifetime, not one per entry. The
+  // probe runs in a child with --expose-gc and measures the buffers the session holds after collection.
+  var dupScript104c = [
+    "var pki = require(process.argv[1]);",
+    "var der = Buffer.from(process.argv[2], 'base64'), n = 4000, list = [];",
+    "for (var i = 0; i < n; i++) list.push(der);",
+    "function settled() { global.gc(); global.gc(); return process.memoryUsage().arrayBuffers; }",
+    "pki.cmp.session({ url: 'https://ca.example/cmp', mac: { secret: 's3cr3t-104c' }, trustAnchors: [der], intermediates: [der] });",
+    "var before = settled();",
+    "var anchors = list.slice();",
+    "var s = pki.cmp.session({ url: 'https://ca.example/cmp', mac: { secret: 's3cr3t-104c' }, trustAnchors: anchors, intermediates: list });",
+    "list = null; anchors = null; var after = settled();",
+    "process.stdout.write(JSON.stringify({ n: n, size: der.length, retained: after - before, built: typeof s.enroll === 'function' }));",
+    "process.exit(0);",
+  ].join("\n");
+  var dup104c = require("node:child_process").spawnSync(process.execPath,
+    ["--expose-gc", "-e", dupScript104c, require("node:path").join(__dirname, "..", "..", "index.js"), Buffer.from(H.intCaCert).toString("base64")],
+    { encoding: "utf8", timeout: 120000 });
+  var res104c;
+  try { res104c = JSON.parse(dup104c.stdout); } catch (_e) { res104c = null; }
+  check("104c. 4000 copies of one certificate as opts.intermediates and opts.trustAnchors keep about one copy each, not one per entry (" +
+    dup104c.stdout + " " + (dup104c.stderr || "").slice(0, 300) + ")",
+    res104c !== null && res104c.built === true && res104c.retained < (res104c.n * res104c.size) / 8);
+  // The same holds for an anchor given as a { name, publicKey, algorithm } tuple: the path engine builds
+  // a new anchor with its own copy of the key from each entry, so a list naming one tuple 20000 times
+  // (half by reference, half as new objects holding an equal copy of the key) keeps about one anchor.
+  var dupScript104d = [
+    "var pki = require(process.argv[1]);",
+    "var c = pki.schema.x509.parse(Buffer.from(process.argv[2], 'base64'));",
+    "var spki = c.subjectPublicKeyInfo.bytes, alg = c.subjectPublicKeyInfo.algorithm.oid, n = 20000, list = [];",
+    "var t = { name: c.subject, publicKey: spki, algorithm: alg };",
+    "for (var i = 0; i < n; i++) list.push(i % 2 ? t : { name: c.subject, publicKey: Buffer.from(spki), algorithm: alg });",
+    "function settled() { global.gc(); global.gc(); return process.memoryUsage().arrayBuffers; }",
+    "pki.cmp.session({ url: 'https://ca.example/cmp', mac: { secret: 's3cr3t-104d' }, trustAnchors: [t] });",
+    "var before = settled();",
+    "var s = pki.cmp.session({ url: 'https://ca.example/cmp', mac: { secret: 's3cr3t-104d' }, trustAnchors: list });",
+    "list = null; var after = settled();",
+    "process.stdout.write(JSON.stringify({ n: n, size: spki.length, retained: after - before, built: typeof s.enroll === 'function' }));",
+    "process.exit(0);",
+  ].join("\n");
+  var dup104d = require("node:child_process").spawnSync(process.execPath,
+    ["--expose-gc", "-e", dupScript104d, require("node:path").join(__dirname, "..", "..", "index.js"), Buffer.from(H.caCert).toString("base64")],
+    { encoding: "utf8", timeout: 120000 });
+  var res104d;
+  try { res104d = JSON.parse(dup104d.stdout); } catch (_e) { res104d = null; }
+  check("104d. 20000 entries naming one anchor tuple as opts.trustAnchors keep about one anchor, not one per entry (" +
+    dup104d.stdout + " " + (dup104d.stderr || "").slice(0, 300) + ")",
+    res104d !== null && res104d.built === true && res104d.retained < (res104d.n * res104d.size) / 8);
+  // Tuples that differ only in their constraints stay separate anchors: an anchor whose name constraints
+  // exclude the response signer, listed first, does not displace an equal-key anchor without them.
+  var ca104e = pki.schema.x509.parse(H.caCert);
+  function tuple104e(excludedRdns) {
+    var t = { name: ca104e.subject, publicKey: ca104e.subjectPublicKeyInfo.bytes, algorithm: ca104e.subjectPublicKeyInfo.algorithm.oid };
+    if (excludedRdns) t.nameConstraints = { excluded: [{ tag: 4, base: { rdns: excludedRdns } }] };
+    return t;
+  }
+  var signerRdns104e = pki.schema.x509.parse(H.signerCert).subject.rdns;
+  var otherRdns104e = [[{ type: signerRdns104e[0][0].type, value: "not-the-signer.example" }]];
+  function enroll104e(anchors) {
+    return mk([H.ip(0, 0, certDer), H.pkiconf()], { trustAnchors: anchors }).session.enroll(H.irRequest(CLIENT.spki))
+      .then(function (r) { return r.outcome; }, function (e) { return e.code; });
+  }
+  var excl104e = await enroll104e([tuple104e(signerRdns104e)]);
+  var both104e = await enroll104e([tuple104e(signerRdns104e), tuple104e()]);
+  var deep104e = await enroll104e([tuple104e(signerRdns104e), tuple104e(otherRdns104e)]);
+  check("104e. equal-key anchor tuples with different name constraints stay separate: the constrained one alone refuses the signer (" + excl104e +
+    "), and an unconstrained or differently constrained one after it still authenticates it (" + both104e + ", " + deep104e + ")",
+    excl104e === "cmp/untrusted-signer" && both104e === "issued" && deep104e === "issued");
 
   // ===== 105. a same-identity certificate rotation (same subject, rotated key) is ALLOWED across the CA-identity pin =====
   var s105 = mk([H.ip(0, 0, certDer), { body: H.pkiconf(), rotateSigner: true }]);   // signer2: same subject, a different key

@@ -199,6 +199,27 @@ async function testOcspDelegate() {
   var base = { time: AT, trustAnchors: [w.issuerCertDer], revocationChecker: pki.path.ocspChecker([resp]) };
   var ok = await pki.path.validate([w.targetCertDer], base);
   check("CONTROL the delegated responder answers good", ok.valid === true && ok.revocationChecked === "determined");
+  // Each response's bytes are copied before the next slot is read, and before the checker returns:
+  // an accessor at responses[1] that zeroes responses[0], and a caller that overwrites the bytes
+  // after the checker was built, leave the checker holding the response as passed.
+  var respSlotZero = Buffer.from(resp);
+  var respAccessorList = [respSlotZero];
+  Object.defineProperty(respAccessorList, 1, { enumerable: true, configurable: true,
+    get: function () { respSlotZero.fill(0); return resp; } });
+  var respAccessorRes;
+  try {
+    respAccessorRes = await pki.path.validate([w.targetCertDer], Object.assign({}, base,
+      { revocationChecker: pki.path.ocspChecker(respAccessorList) }));
+  } catch (e) { respAccessorRes = { valid: e.code || e.constructor.name }; }
+  check("an accessor at responses[1] that zeroes responses[0] leaves the checker holding responses[0] as passed (" +
+    respAccessorRes.valid + ")", respAccessorRes.valid === true && respAccessorRes.revocationChecked === "determined");
+  var respLater = Buffer.from(resp);
+  var respLaterChecker = pki.path.ocspChecker([respLater]);
+  respLater.fill(0);
+  var respLaterRes = await pki.path.validate([w.targetCertDer], Object.assign({}, base, { revocationChecker: respLaterChecker }));
+  check("a response whose bytes are overwritten after ocspChecker returned still answers good (" +
+    respLaterRes.valid + "/" + respLaterRes.revocationChecked + ")",
+    respLaterRes.valid === true && respLaterRes.revocationChecked === "determined");
   var refused = await pki.path.validate([w.targetCertDer], Object.assign({}, base, { distrustedKeys: [delegateKey] }));
   check("a delegated responder whose key is distrusted is not an authorized responder",
     refused.valid === false && refused.revocationChecked === "undetermined");
@@ -358,7 +379,36 @@ function testSpkiDigestInput() {
   check("pki.trust.spkiDigest refuses a number", codeOfSync(function () { pki.trust.spkiDigest(5); }) === "trust/bad-input");
 }
 
+/* A target certificate carrying a listed P-256 key as a hybrid or a compressed point under explicit
+ * curve parameters, the encodings node imports and the toolkit's own key import does not settle the
+ * same way. The entry is the digest of the named-curve uncompressed key. */
+async function testExplicitParameterTarget() {
+  var b = pki.asn1.build;
+  var root = signing.makeSigner("ed25519");
+  var rootDer = signing.rawSignedCert({ subject: "Explicit Root", spki: root.spki, issuerKey: root.keyObject, serial: 1, ca: true, notBefore: NB, notAfter: NA });
+  var plain = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey.export({ type: "spki", format: "der" });
+  var point = pki.asn1.read.bitString(pki.asn1.decode(plain).children[1]).bytes;
+  var params = pki.asn1.decode(crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1", paramEncoding: "explicit",
+    publicKeyEncoding: { type: "spki", format: "der" }, privateKeyEncoding: { type: "pkcs8", format: "der" } }).publicKey).children[0].children[1].bytes;
+  var forms = ["hybrid", "compressed"];
+  for (var i = 0; i < forms.length; i++) {
+    var spki = b.sequence([b.sequence([b.oid(pki.oid.byName("ecPublicKey")), b.raw(params)]),
+      b.bitString(crypto.ECDH.convertKey(point, "prime256v1", undefined, undefined, forms[i]), 0)]);
+    var leafDer = signing.rawSignedCert({ subject: "explicit-" + forms[i] + ".example", issuerName: "Explicit Root", spki: spki,
+      issuerKey: root.keyObject, serial: 10 + i, notBefore: NB, notAfter: NA });
+    var ok = await pki.path.validate([leafDer], { time: AT, trustAnchors: [rootDer] });
+    check("CONTROL a target with a " + forms[i] + " P-256 point under explicit parameters validates with no list", ok.valid === true);
+    var res = await pki.path.validate([leafDer], { time: AT, trustAnchors: [rootDer], distrustedKeys: [sha(plain)] });
+    var row = rowAt(res, 0, "distrustedKey");
+    check("a target with a listed P-256 key as a " + forms[i] + " point under explicit parameters fails with path/distrusted-key",
+      res.valid === false && row !== null && row.ok === false && row.code === "path/distrusted-key");
+    check("pki.trust.spkiDigest of that target is the digest of the named uncompressed key (" + forms[i] + ")",
+      pki.trust.spkiDigest(leafDer) === sha(plain));
+  }
+}
+
 async function run() {
+  await testExplicitParameterTarget();
   var algs = ["ec-p384", "ed25519", "rsa"];
   for (var i = 0; i < algs.length; i++) {
     var w = await mintChain(algs[i]);

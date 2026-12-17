@@ -745,6 +745,13 @@ function testCoverageBranches() {
   // 64d. an unparseable certificate in the list is skipped, not fatal.
   var f64d = pki.est.findIssuedCert([Buffer.from([0x30, 0x00]), REAL_CERT], spkiBytes);
   check("64d. findIssuedCert skips unparseable cert", Buffer.isBuffer(f64d) && f64d.equals(REAL_CERT));
+  // 64e. A CSR may carry its EC point compressed (RFC 5480 sec. 2.2) while the CA writes it uncompressed
+  // into the certificate; the certificate still certifies that key, so it is the issued one.
+  var realPoint = spkiBytes.subarray(spkiBytes.length - 65);
+  var realCompressed = require("crypto").ECDH.convertKey(realPoint, "prime256v1", undefined, undefined, "compressed");
+  var compressedSpki = b.sequence([b.sequence([b.oid(pki.oid.byName("ecPublicKey")), b.oid(pki.oid.byName("prime256v1"))]), b.bitString(realCompressed, 0)]);
+  var f64e = pki.est.findIssuedCert([REAL_CERT], compressedSpki);
+  check("64e. findIssuedCert matches the key when the target SPKI carries the point compressed", Buffer.isBuffer(f64e) && f64e.equals(REAL_CERT));
 
   // ---- serverkeygen recipient collection + coherence ----
   // 65. a KEKRecipientInfo key id (kekid.keyIdentifier) is collected and matched.
@@ -817,6 +824,50 @@ function testCoverageBranches() {
   check("68g. smimeCapabilities Buffer parameters", pki.asn1.read.oid(pki.asn1.decode(capBuf).children[0]) === "1.2.840.113549.1.9.15");
   var capOid = pki.est.smimeCapabilitiesAttr([{ capabilityID: AES256_WRAP, parameters: AES256_CBC }]);
   check("68h. smimeCapabilities OID parameters", pki.asn1.read.oid(pki.asn1.decode(capOid).children[0]) === "1.2.840.113549.1.9.15");
+  // 68i-m. Buffer parameters are written only when they are exactly one canonical DER value, so
+  //        every attribute the builder returns is one pki.schema.smime.parseSmimeCapabilities reads.
+  function capValue(attr) { return pki.asn1.decode(attr).children[1].children[0].bytes; }
+  var capRead = pki.schema.smime.parseSmimeCapabilities(capValue(capBuf)).capabilities[0];
+  check("68i. CONTROL Buffer parameters 05 00 round-trip through parseSmimeCapabilities",
+    capRead.capabilityID === AES256_WRAP && Buffer.compare(capRead.parameters, Buffer.from([0x05, 0x00])) === 0);
+  [["a BOOLEAN whose TRUE is 0x01, not the DER 0xFF", [0x01, 0x01, 0x01]],
+    ["a NULL followed by trailing bytes", [0x05, 0x00, 0x05, 0x00]],
+    ["an INTEGER with a non-minimal encoding", [0x02, 0x02, 0x00, 0x01]],
+    ["a SET whose members are out of DER order", [0x31, 0x06, 0x02, 0x01, 0x02, 0x02, 0x01, 0x01]],
+    ["a GeneralString holding an escape, whose content the toolkit cannot prove canonical", [0x1b, 0x01, 0x1b]],
+    ["bytes that are not a DER element", [0xff]]].forEach(function (pc, n) {
+    var tag = "68" + "jklmno"[n];
+    var built = null, refused = code(function () {
+      built = pki.est.smimeCapabilitiesAttr([{ capabilityID: AES256_WRAP, parameters: Buffer.from(pc[1]) }]);
+    });
+    var readBack = built === null ? "NOT-BUILT" : code(function () { pki.schema.smime.parseSmimeCapabilities(capValue(built)); });
+    check(tag + ". smimeCapabilities refuses Buffer parameters holding " + pc[0] + " with est/bad-input (" + refused +
+      ", read back: " + readBack + ")", refused === "est/bad-input");
+  });
+  // 68p-q. The nesting depth of Buffer parameters is counted where they sit in the attribute: for
+  //        every depth, the builder either refuses with est/bad-input or returns an attribute that
+  //        pki.asn1.decode and parseSmimeCapabilities read with their default caps.
+  function nestedParams(n) {
+    var v = Buffer.from([0x05, 0x00]);
+    for (var k = 0; k < n; k++) v = b.sequence([v]);
+    return v;
+  }
+  var shallow = null, shallowErr = code(function () {
+    shallow = pki.est.smimeCapabilitiesAttr([{ capabilityID: AES256_WRAP, parameters: nestedParams(8) }]);
+  });
+  check("68p. CONTROL parameters nested 8 deep build and read back (" + shallowErr + ")",
+    shallow !== null && pki.schema.smime.parseSmimeCapabilities(capValue(shallow)).capabilities.length === 1);
+  var unreadable = [];
+  for (var depth = 40; depth <= 66; depth++) {
+    var deep = null, deepErr = code(function () {
+      deep = pki.est.smimeCapabilitiesAttr([{ capabilityID: AES256_WRAP, parameters: nestedParams(depth) }]);
+    });
+    if (deep === null) { if (deepErr !== "est/bad-input") unreadable.push(depth + ":" + deepErr); continue; }
+    var back = code(function () { pki.schema.smime.parseSmimeCapabilities(capValue(deep)); });
+    if (back !== "NO-THROW") unreadable.push(depth + ":built, read back " + back);
+  }
+  check("68q. no parameters depth from 40 to 66 builds an attribute the toolkit cannot read back (" +
+    unreadable.join(", ") + ")", unreadable.length === 0);
 
   // ---- buildEnrollAttributes ----
   // 69. a null / empty CsrAttrs yields an empty (non-template) plan, never a throw.
@@ -1069,7 +1120,16 @@ async function testOptionSurface() {
     code(function () { pki.est.parseServerKeygenResponse(Buffer.alloc(0), "multipart/mixed; boundary=b", { expectedRecipientKeyid: Buffer.alloc(1) }); }) === "est/bad-input");
 }
 
+// The capability list is counted before it is walked: a `map` over a sparse array of length 2^32-1
+// visits four billion indices.
+async function testCapabilityListCappedBeforeWalk() {
+  await helpers.checkRefusedOnCount("LC1. pki.est.smimeCapabilitiesAttr capabilities", function () {
+    return pki.est.smimeCapabilitiesAttr(helpers.hugeSparseList());
+  }, "est/bad-input");
+}
+
 async function run() {
+  await testCapabilityListCappedBeforeWalk();
   testTransferCodec();
   testCertsOnly();
   testServerKeygen();

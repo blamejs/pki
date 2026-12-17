@@ -103,6 +103,29 @@ async function run() {
   var s = await signer();
   var csrDer = await csrFor(s);
 
+  // ---- every caller list is counted before it is walked -----------------
+  // A walk over a sparse array of length 2^32-1 visits four billion indices; the control list and the
+  // signer list are refused on their count before the first is read.
+  await helpers.checkRefusedOnCount("LC1. pki.cmc.build spec.controls", function () {
+    return pki.cmc.build({ requests: [{ tcr: csrDer }], controls: helpers.hugeSparseList() }, { cert: s.cert, key: s.key });
+  }, "cmc/bad-input");
+  await helpers.checkRefusedOnCount("LC2. pki.cmc.build a renewal's spec.controls", function () {
+    return pki.cmc.build({ requests: [{ tcr: csrDer }], renewal: true, controls: helpers.hugeSparseList() }, { cert: s.cert, key: s.key });
+  }, "cmc/bad-input");
+  await helpers.checkRefusedOnCount("LC3. pki.cmc.build the signer list", function () {
+    return pki.cmc.build({ requests: [{ tcr: csrDer }] }, helpers.hugeSparseList());
+  }, "cmc/bad-input");
+  // A hole in spec.controls is a missing control: it is refused, never skipped, and a control
+  // installed at that index on Array.prototype is not read in its place.
+  var holedControls = [{ type: "id-cmc-transactionId", value: b.integer(7n) }, null]; delete holedControls[1];
+  var holeCode;
+  Array.prototype[1] = { type: "id-cmc-transactionId", value: b.integer(8n) };
+  try {
+    holeCode = await pki.cmc.build({ requests: [{ tcr: csrDer }], controls: holedControls }, { cert: s.cert, key: s.key })
+      .then(function () { return "built"; }, function (e) { return e.code; });
+  } finally { delete Array.prototype[1]; }
+  check("H1. pki.cmc.build refuses a hole in spec.controls (" + holeCode + ")", holeCode === "cmc/bad-input");
+
   // ---- PD1 / PD2: the envelope and the four sequences -------------------
   var basic = await pki.cmc.build({ requests: [{ tcr: csrDer }] }, { cert: s.cert, key: s.key });
   var parsed = pki.schema.cmc.parse(basic);
@@ -1414,7 +1437,7 @@ async function run() {
 
   // The other-message arm binds the same way, on the type together with the value: a value alone
   // could belong to a different request type.
-  var ormType = "1.3.6.1.5.5.7.7.9";
+  var ormType = "1.3.6.1.4.1.99999.7.9";
   var ormValue = b.octetString(Buffer.from("an out-of-band request"));
   var ormTagged = b.contextConstructed(2, Buffer.concat([b.integer(11n), b.oid(ormType), ormValue]));
   var ormChallenge = await popChallengeFor(proof, { tagged: ormTagged });
@@ -1426,7 +1449,7 @@ async function run() {
     decryptedPopOf(ormAnswered).thePOP.equals(expectedPop(proof, ormTagged)));
   check("EP19i. an other-message request of a different type is not the request the challenge quoted",
     (await acode(function () {
-      return pki.cmc.build({ requests: [{ orm: { type: "1.3.6.1.5.5.7.7.10",
+      return pki.cmc.build({ requests: [{ orm: { type: "1.3.6.1.4.1.99999.7.10",
         value: ormValue }, bodyPartID: 11 }],
       popChallenge: { challenge: ormChallenge, recipient: { key: popKey.key } } },
       { cert: s.cert, key: s.key });
@@ -1649,7 +1672,118 @@ async function run() {
   check("EP11. the decrypted proof value and the key derived from it are both cleared",
     proofWipes >= 2);
 
+  await testPreEncodedNameControls(s, csrDer);
   console.log("CHECKS " + helpers.getChecks());
+}
+
+/** CVE-2009-2408: a pre-encoded control, request or other message is held to the rule the object form
+ *  applies to the names in it. A registered control type is read by its syntax, so a dNSName is checked
+ *  as well as a Name; another type has its universal strings scanned. */
+async function testPreEncodedNameControls(s, csrDer) {
+  var F = require("../helpers/name-control-fixtures");
+  var O = pki.oid.byName;
+  var nulName = F.nameOf(b.utf8("a" + F.NUL + "b"));
+  var kp = nodeCrypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  var spki = kp.publicKey.export({ format: "der", type: "spki" });
+  // A PKCS#10 request signed by its own key, so its proof of possession verifies.
+  function rawCsr(nameDer, attrs) {
+    var cri = b.sequence([b.integer(0n), nameDer, b.raw(spki), b.contextConstructed(0, Buffer.concat(attrs || []))]);
+    return b.sequence([cri, b.sequence([b.oid(O("ecdsaWithSHA256"))]), b.bitString(nodeCrypto.sign("sha256", cri, kp.privateKey), 0)]);
+  }
+  function extReq(gn) { return b.sequence([b.oid(O("extensionRequest")), b.set([b.sequence([F.ext("subjectAltName", b.sequence([gn]))])])]); }
+  function crm(subjectName) {
+    return b.sequence([b.sequence([b.integer(5n), b.sequence([b.explicit(5, subjectName), b.implicit(6, spki)])])]);
+  }
+  function getCert(gn) { return b.sequence([gn, b.integer(1n)]); }
+  function getCrl(issuerName, crlName) { return b.sequence(crlName ? [issuerName, crlName] : [issuerName]); }
+  function otherMsg(value) { return b.sequence([b.integer(40n), b.oid("1.3.6.1.4.1.99999.3"), value]); }
+  var rows = [
+    ["controls: an id-cmc-getCert whose directoryName holds NUL", { controls: [{ type: "id-cmc-getCert", value: getCert(F.gn.dirNul) }] }],
+    ["controls: an id-cmc-getCert whose dNSName holds NUL", { controls: [{ type: "id-cmc-getCert", value: getCert(F.gn.dnsNul) }] }],
+    ["controls: an id-cmc-getCRL whose issuerName holds NUL", { controls: [{ type: "id-cmc-getCRL", value: getCrl(nulName) }] }],
+    ["controls: an id-cmc-getCRL whose cRLName URI holds NUL", { controls: [{ type: "id-cmc-getCRL", value: getCrl(F.nameOf(b.utf8("CA")), F.gn.uriNul) }] }],
+    ["controls: an id-cmc-revokeRequest whose issuerName holds NUL", { controls: [{ type: "id-cmc-revokeRequest",
+      value: b.sequence([nulName, b.integer(1n), b.enumerated(0n)]) }] }],
+    ["controls: an id-cmc-addExtensions whose subjectAltName dNSName holds NUL", { controls: [{ type: "id-cmc-addExtensions",
+      value: b.sequence([b.integer(0n), b.sequence([]), b.sequence([F.ext("subjectAltName", b.sequence([F.gn.dnsNul]))])]) }] }],
+    ["requests: a crm whose template subject holds NUL", { requests: [{ crm: crm(nulName) }] }],
+    ["requests: an orm whose value is a Name holding NUL", { requests: [{ orm: { type: "1.2.3.4.5", value: nulName } }] }],
+    ["requests: a tcr whose subject holds NUL", { requests: [{ tcr: rawCsr(nulName) }] }],
+    ["requests: a tcr whose extensionRequest dNSName holds NUL", { requests: [{ tcr: rawCsr(F.nameOf(b.utf8("ok")), [extReq(F.gn.dnsNul)]) }] }],
+    ["otherMsgSequence: a value that is a Name holding NUL", { otherMsgSequence: [otherMsg(nulName)] }],
+  ];
+  for (var i = 0; i < rows.length; i++) {
+    var spec = Object.assign({ requests: [{ tcr: csrDer }] }, rows[i][1]);
+    var got = await acode(function () { return pki.cmc.build(spec, { cert: s.cert, key: s.key }); });
+    check("NC" + (i + 1) + ". cmc.build " + rows[i][0] + " -> cmc/bad-input (got " + got + ")", got === "cmc/bad-input");
+  }
+  var ok = await acode(function () {
+    return pki.cmc.build({
+      requests: [{ tcr: rawCsr(F.nameOf(b.utf8("ok")), [extReq(F.gn.dnsOk)]) }, { crm: crm(F.nameOf(b.utf8("ok"))) }],
+      controls: [{ type: "id-cmc-getCert", value: getCert(F.gn.dnsOk) }, { type: "id-cmc-getCRL", value: getCrl(F.nameOf(b.utf8("CA")), F.gn.uriOk) }],
+      otherMsgSequence: [otherMsg(F.nameOf(b.utf8("ok")))],
+    }, { cert: s.cert, key: s.key });
+  });
+  check("NC" + (rows.length + 1) + ". CONTROL the same structures holding plain text build (got " + ok + ")", ok === "NO-THROW");
+  await testRegisteredControlSyntaxes(s, csrDer, F, spki);
+}
+
+/** CVE-2009-2408: each registered CMC control type whose syntax carries a Name or a GeneralName is read
+ *  by that syntax, so a dNSName under its context tag and a Name attribute value encoded as an OCTET
+ *  STRING are refused as the object form refuses them. */
+async function testRegisteredControlSyntaxes(s, csrDer, F, spki) {
+  var O = pki.oid.byName;
+  var octetNulName = F.nameOf(b.octetString(Buffer.from("a" + F.NUL + "b", "latin1")));
+  var okName = F.nameOf(b.utf8("ok"));
+  function publishCert(gn) {
+    return b.sequence([b.sequence([b.oid(O("sha256"))]), b.sequence([b.octetString(Buffer.alloc(32, 1))]),
+      b.sequence([b.integer(1n), b.sequence([b.sequence([b.integer(2n), gn])])])]);
+  }
+  function certReqOf(templateParts) { return b.sequence([b.integer(7n), b.sequence(templateParts)]); }
+  // A CertReqMsg whose template names a public key alone and whose POPOSigningKey carries poposkInput
+  // with authInfo sender [0] GeneralName (RFC 4211 sec. 4.1).
+  function crmWithSender(gn) {
+    var popo = b.contextConstructed(1, Buffer.concat([
+      b.contextConstructed(0, Buffer.concat([b.explicit(0, gn), b.raw(spki)])),
+      b.sequence([b.oid(O("ecdsaWithSHA256"))]), b.bitString(Buffer.alloc(64, 1), 0)]));
+    return b.sequence([certReqOf([b.implicit(6, spki)]), popo]);
+  }
+  var rows = [
+    ["id-cmc-revokeRequest whose issuerName holds NUL in an OCTET STRING value",
+      { controls: [{ type: "id-cmc-revokeRequest", value: b.sequence([octetNulName, b.integer(1n), b.enumerated(0n)]) }] }],
+    ["id-cmc-confirmCertAcceptance whose IssuerAndSerialNumber issuer holds NUL in an OCTET STRING value",
+      { controls: [{ type: "id-cmc-confirmCertAcceptance", value: b.sequence([octetNulName, b.integer(1n)]) }] }],
+    ["id-cmc-confirmCertAcceptance whose issuer is a GeneralNames dNSName holding NUL",
+      { controls: [{ type: "id-cmc-confirmCertAcceptance", value: b.sequence([b.sequence([F.gn.dnsNul]), b.integer(1n)]) }] }],
+    ["id-cmc-publishCert whose pubLocation dNSName holds NUL",
+      { controls: [{ type: "id-cmc-publishCert", value: publishCert(F.gn.dnsNul) }] }],
+    ["id-cmc-changeSubjectName whose subjectAlt dNSName holds NUL",
+      { controls: [{ type: "id-cmc-changeSubjectName", value: b.sequence([b.sequence([F.gn.dnsNul])]) }] }],
+    ["id-cmc-changeSubjectName whose subject holds NUL in an OCTET STRING value",
+      { controls: [{ type: "id-cmc-changeSubjectName", value: b.sequence([octetNulName]) }] }],
+    ["a crm whose POPOSigningKey sender dNSName holds NUL", { requests: [{ crm: crmWithSender(F.gn.dnsNul) }] }],
+    ["id-cmc-revokeRequest whose comment holds NUL", { controls: [{ type: "id-cmc-revokeRequest",
+      value: b.sequence([okName, b.integer(1n), b.enumerated(0n), b.utf8("a" + F.NUL + "b")]) }] }],
+  ];
+  for (var i = 0; i < rows.length; i++) {
+    var spec = Object.assign({ requests: [{ tcr: csrDer }] }, rows[i][1]);
+    var got = await acode(function () { return pki.cmc.build(spec, { cert: s.cert, key: s.key }); });
+    check("RS" + (i + 1) + ". cmc.build " + rows[i][0] + " -> cmc/bad-input (got " + got + ")", got === "cmc/bad-input");
+  }
+  var ok = await acode(function () {
+    return pki.cmc.build({
+      requests: [{ tcr: csrDer }, { crm: crmWithSender(F.gn.dnsOk) }],
+      controls: [
+        { type: "id-cmc-revokeRequest", value: b.sequence([F.nameOf(b.octetString(Buffer.from("ok"))), b.integer(1n), b.enumerated(0n),
+          b.generalizedTime(new Date(Date.UTC(2026, 0, 1))), b.octetString(Buffer.from([0, 1, 2])), b.utf8("plain comment")]) },
+        { type: "id-cmc-confirmCertAcceptance", value: b.sequence([okName, b.integer(1n)]) },
+        { type: "id-cmc-publishCert", value: publishCert(F.gn.dnsOk) },
+        { type: "id-cmc-changeSubjectName", value: b.sequence([okName, b.sequence([F.gn.dnsOk])]) },
+      ],
+    }, { cert: s.cert, key: s.key });
+  });
+  check("RS" + (rows.length + 1) + ". CONTROL the same controls holding plain text, a binary sharedSecret included, build (got " + ok + ")",
+    ok === "NO-THROW");
 }
 
 module.exports = { run: run };

@@ -26,6 +26,19 @@ function run() {
   var lower = new Date("2025-01-01T00:00:00Z");
   var upper = new Date("2027-01-01T00:00:00Z");
 
+  // ==== snapshotValid ====
+  // A new Date holding the instant that passed, so moving the caller's Date afterwards moves nothing
+  // the verb holds; every value assertValid refuses, it refuses with the caller's code.
+  var held = new Date(valid.getTime());
+  var snap = guard.snapshotValid(held, E, "x/bad", "t");
+  held.setTime(0);
+  check("0a. snapshotValid returns a new Date at the instant that passed, unmoved by a later setTime on the caller's",
+    snap !== held && snap instanceof Date && snap.getTime() === valid.getTime());
+  check("0b. snapshotValid refuses an Invalid Date, a string, a number, null and undefined with the caller's code",
+    [invalid, "2026-01-01", 1735689600000, null, undefined].every(function (v) {
+      return threw(function () { guard.snapshotValid(v, E, "x/bad-time", "t"); }) === "x/bad-time";
+    }));
+
   // ==== assertValid ====
   check("1. assertValid returns the same Date for a valid Date", guard.assertValid(valid, E, "x/bad", "t") === valid);
   check("2. assertValid rejects an Invalid Date via the factory (not a silent pass)", threw(function () { guard.assertValid(invalid, E, "x/bad-time", "t"); }) === "x/bad-time");

@@ -349,6 +349,36 @@ async function testProducerCheckUnderIndexAccessor() {
 
 // ---- fail-closed -----------------------------------------------------------
 
+// A list in the spec is counted before it is walked: a sparse array whose length is 2^32-1 holds no
+// element, and a walk over it visits four billion indices. Each extension refuses it on its count.
+async function testSpecListsCappedBeforeWalk() {
+  var s = makeSigner("ed25519");
+  function hugeSparse() { var a = []; a.length = 4294967295; return a; }
+  var fields = ["subjectAltName", "issuerAltName", "extendedKeyUsage", "keyUsage", "certificatePolicies"];
+  for (var i = 0; i < fields.length; i++) {
+    var exts = {};
+    exts[fields[i]] = hugeSparse();
+    var t0 = helpers.monotonicNow();
+    var c = await codeOf(pki.x509.sign({ subject: "x", subjectPublicKey: s.spki, notBefore: NB, notAfter: NA, extensions: exts }, { key: s.key }));
+    var ms = helpers.monotonicNow() - t0;
+    check("SC" + (i + 1) + ". extensions." + fields[i] + " of length 2^32-1 is refused on its count in under a second (" + c + ", " + ms + " ms)",
+      c === "x509/bad-input" && ms < 1000);
+  }
+  // keyUsage is read once: an own accessor at index 0 answers digitalSignature to its first read and
+  // keyCertSign to every later one, and the keyCertSign-requires-cA check is decided on the value that
+  // is encoded.
+  var reads = 0, ku = [];
+  Object.defineProperty(ku, 0, { enumerable: true, configurable: true,
+    get: function () { reads += 1; return reads === 1 ? "digitalSignature" : "keyCertSign"; } });
+  var der = null, code = null;
+  try { der = await pki.x509.sign({ subject: "x", subjectPublicKey: s.spki, notBefore: NB, notAfter: NA, extensions: { keyUsage: ku } }, { key: s.key }); }
+  catch (e) { code = e.code; }
+  // BIT STRING { digitalSignature } is 03 02 07 80; keyCertSign would set bit 5.
+  var kuExt = der === null ? [] : pki.schema.x509.parse(der).extensions.filter(function (e) { return e.name === "keyUsage"; });
+  check("SC6. keyUsage is read once, and the bit the cA check passed is the bit encoded (code=" + code + ", reads=" + reads + ")",
+    reads === 1 && (der === null || (kuExt.length === 1 && Buffer.compare(kuExt[0].value, Buffer.from([3, 2, 7, 0x80])) === 0)));
+}
+
 async function testFailClosed() {
   var s = makeSigner("ed25519");
   var base = { subject: "x", subjectPublicKey: s.spki, notBefore: NB, notAfter: NA };
@@ -846,7 +876,7 @@ async function testInputForms() {
   check("a key object carrying no usages is refused", await (async function () {
     try { await pki.x509.sign({ subject: caName, subjectPublicKey: foreignSpki, notBefore: NB, notAfter: NA },
       { key: { type: "private", extractable: true, algorithm: { name: "ECDSA", namedCurve: "P-256" } } }); return false; }
-    catch (e) { return e.code === "x509/bad-input" && /carrying its permitted usages/.test(e.message); }
+    catch (e) { return e.code === "x509/bad-input" && /usages is not an array of key-usage strings/.test(e.message); }
   })());
   // A key object shaped like a CryptoKey but belonging to neither implementation -- what a userland
   // WebCrypto polyfill hands back -- reaches the export step and cannot be exported; it is refused
@@ -1430,6 +1460,13 @@ async function testSiaSdaNoCheckSpec() {
     await codeOf(pki.x509.sign(leaf({ subjectDirectoryAttributes: [{ type: "1.2.3", values: nulls(maxVals + 1) }] }), { key: s.key })) === "x509/bad-input");
   check("an unknown key on an attribute -> x509/bad-input",
     await codeOf(pki.x509.sign(leaf({ subjectDirectoryAttributes: [{ type: "1.3.6.1.4.1.99999.1", values: [asn1.build.utf8("x")], oid: "1.2.3" }] }), { key: s.key })) === "x509/bad-input");
+  var sdaSlotZero = Buffer.from(asn1.build.utf8("DE"));
+  var sdaAccessorValues = [sdaSlotZero];
+  Object.defineProperty(sdaAccessorValues, 1, { enumerable: true, configurable: true,
+    get: function () { sdaSlotZero.fill(0); return asn1.build.utf8("FR"); } });
+  var sdaAccessorCode = await codeOf(pki.x509.sign(leaf({ subjectDirectoryAttributes: [{ type: "1.3.6.1.4.1.99999.1", values: sdaAccessorValues }] }), { key: s.key }));
+  check("an accessor at values[1] that zeroes the bytes of values[0] leaves [0] in the attribute (" + sdaAccessorCode + ")",
+    sdaAccessorCode === null);
 
   // RFC 6960 sec. 4.2.2.2.1: the responder-certificate marker, whose value SHALL be NULL.
   var nc = await pki.x509.sign(leaf({ ocspNoCheck: true }), { key: s.key });
@@ -2002,8 +2039,11 @@ async function testAccessAndDistributionSpec() {
   // CRL and leaves revocation undetermined exactly as a missing directoryName would.
   check("a cRLIssuer whose only directoryName is empty -> x509/bad-input",
     await codeOf(pki.x509.sign(leaf({ cRLDistributionPoints: [{ cRLIssuer: [{ directoryName: [] }] }] }), { key: s.key })) === "x509/bad-input");
-  check("a cRLIssuer whose directoryName cannot encode as a Name -> x509/bad-input",
-    await codeOf(pki.x509.sign(leaf({ cRLDistributionPoints: [{ cRLIssuer: [{ directoryName: 42 }] }] }), { key: s.key })) === "x509/bad-input");
+  // A directoryName that cannot be written is refused with the name encoder's own code, as it is in a
+  // subjectAltName.
+  check("a cRLIssuer whose directoryName cannot encode as a Name -> x509/bad-name, as in a subjectAltName",
+    await codeOf(pki.x509.sign(leaf({ cRLDistributionPoints: [{ cRLIssuer: [{ directoryName: 42 }] }] }), { key: s.key })) === "x509/bad-name" &&
+    await codeOf(pki.x509.sign(leaf({ subjectAltName: [{ directoryName: 42 }] }), { key: s.key })) === "x509/bad-name");
   check("a cRLIssuer pairing an empty directoryName with a real one is accepted",
     !!extOf(await pki.x509.sign(leaf({ cRLDistributionPoints: [{ cRLIssuer: [{ directoryName: [{ commonName: "CRL Issuer" }] }] }] }), { key: s.key }), "cRLDistributionPoints"));
   check("a cRLIssuer mixing a URI with a directoryName is accepted",
@@ -2237,7 +2277,539 @@ async function testFixedCriticality() {
   check("a certificate the signer accepts carries no error-severity criticality finding", errs.length === 0);
 }
 
+// X.520 gives x121Address and internationalISDNNumber NumericString syntax, so the string form of a
+// name writes them as NumericString and refuses a value outside the digits and space.
+async function testParseDnNumericString() {
+  var n = pki.x509.parseDn("x121Address=123, internationalISDNNumber=4 5");
+  var tags = asn1.decode(n.bytes).children.map(function (rdn) { return rdn.children[0].children[1].tagNumber; });
+  check("parseDn writes x121Address and internationalISDNNumber as NumericString (got " + tags.join(",") + ")",
+    tags[0] === asn1.TAGS.NUMERIC_STRING && tags[1] === asn1.TAGS.NUMERIC_STRING);
+  check("and reads them back as their text", n.dn === "x121Address=123, internationalISDNNumber=4 5");
+  check("a non-numeric x121Address in a DN string is refused x509/bad-dn",
+    (await codeOf(Promise.resolve().then(function () { return pki.x509.parseDn("x121Address=12a"); }))) === "x509/bad-dn");
+  check("an x121Address given by its OID is written as NumericString too",
+    asn1.decode(pki.x509.parseDn("2.5.4.24=7").bytes).children[0].children[0].children[1].tagNumber === asn1.TAGS.NUMERIC_STRING);
+  var s = makeSigner("ec-p256");
+  var cert = pki.schema.x509.parse(await pki.x509.sign({ subject: [{ x121Address: "99" }], subjectPublicKey: s.spki,
+    notBefore: NB, notAfter: NA }, { key: s.key }));
+  check("x509.sign writes a built x121Address as NumericString",
+    asn1.decode(cert.subject.bytes).children[0].children[0].children[1].tagNumber === asn1.TAGS.NUMERIC_STRING);
+  check("x509.sign refuses a non-numeric x121Address x509/bad-name",
+    (await codeOf(pki.x509.sign({ subject: [{ x121Address: "x" }], subjectPublicKey: s.spki, notBefore: NB, notAfter: NA }, { key: s.key }))) === "x509/bad-name");
+  function dnCode(text) { try { pki.x509.parseDn(text); return null; } catch (e) { return e.code; } }
+  check("parseDn holds x121Address to 15 digits and internationalISDNNumber to 16 (X.520 UpperBounds)",
+    dnCode("x121Address=123456789012345") === null && dnCode("x121Address=1234567890123456") === "x509/bad-dn" &&
+    dnCode("internationalISDNNumber=1234567890123456") === null && dnCode("internationalISDNNumber=12345678901234567") === "x509/bad-dn");
+  check("parseDn refuses a #hex x121Address NumericString holding a letter", dnCode("x121Address=#1203313241") === "x509/bad-dn");
+}
+
+// ---- a value the reader accepts is one the writer accepts --------------------------------------
+//
+// GeneralString, GraphicString and ObjectDescriptor start with ISO-IR 6 (ASCII) designated as G0
+// (X.690 sec. 8.23.5.2 Table 3), so a value holding only octets 0x20 to 0x7E designates nothing and
+// is canonical under X.690 sec. 11.4. Such a value is read as `#hex` by `pki.schema.x509.parse`,
+// and the same `#hex` goes back through `pki.x509.parseDn` and `pki.x509.sign` byte for byte. A
+// value holding an escape sequence or an octet of 0x80 or above, a control character or DELETE in
+// any of the three (a control byte in a name is the CVE-2009-2408 class), every universal type the
+// toolkit has no DER content check for (VideotexString, TIME, OID-IRI, RELATIVE-OID-IRI), and a
+// value nesting more than 48 levels below itself, is refused by the reader and by the writer alike.
+function nestedUtf8(levels) {
+  var v = uniTlv(0x0c, [0x61]);
+  for (var k = 0; k < levels; k++) v = asn1.build.sequence([asn1.build.raw(v)]);
+  return v;
+}
+function uniTlv(tag, content) {
+  var t = Array.isArray(tag) ? tag : [tag];
+  return Buffer.concat([Buffer.from(t), Buffer.from([content.length]), Buffer.from(content)]);
+}
+function asciiOctets(s) { return Buffer.from(s, "latin1"); }
+var ESC = 0x1b;
+var READ_WRITE_ACCEPTED = [
+  ["GeneralString of ASCII letters", function () { return uniTlv(0x1b, asciiOctets("abc")); }],
+  ["GeneralString of a Kerberos realm with a space and a tilde",
+    function () { return uniTlv(0x1b, asciiOctets("EXAMPLE.COM ~x")); }],
+  ["empty GeneralString", function () { return uniTlv(0x1b, []); }],
+  ["GraphicString of ASCII letters", function () { return uniTlv(0x19, asciiOctets("abc")); }],
+  ["ObjectDescriptor of ASCII letters", function () { return uniTlv(0x07, asciiOctets("abc")); }],
+  ["SEQUENCE holding an ASCII GeneralString",
+    function () { return asn1.build.sequence([asn1.build.raw(uniTlv(0x1b, asciiOctets("abc")))]); }],
+  ["UTF8String nested 47 levels", function () { return nestedUtf8(47); }],
+  ["UTF8String nested 48 levels", function () { return nestedUtf8(48); }],
+];
+var READ_WRITE_REFUSED = [
+  ["GeneralString holding an escape sequence",
+    function () { return uniTlv(0x1b, [ESC, 0x06, ESC, 0x28, 0x42, 0x61, 0x62, 0x63]); }],
+  ["GeneralString holding octets of 0x80 and above", function () { return uniTlv(0x1b, [0xe9, 0xff]); }],
+  ["GraphicString holding a line feed", function () { return uniTlv(0x19, [0x61, 0x0a]); }],
+  ["GraphicString holding an escape", function () { return uniTlv(0x19, [ESC, 0x28, 0x42]); }],
+  ["ObjectDescriptor holding DELETE", function () { return uniTlv(0x07, [0x61, 0x7f]); }],
+  ["VideotexString", function () { return uniTlv(0x15, asciiOctets("abc")); }],
+  ["TIME", function () { return uniTlv(0x0e, asciiOctets("2026")); }],
+  ["OID-IRI", function () { return uniTlv([0x1f, 0x23], asciiOctets("/a")); }],
+  ["RELATIVE-OID-IRI", function () { return uniTlv([0x1f, 0x24], asciiOctets("a")); }],
+  ["SEQUENCE holding a GeneralString with an escape",
+    function () { return asn1.build.sequence([asn1.build.raw(uniTlv(0x1b, [ESC, 0x28, 0x42]))]); }],
+  ["UTF8String nested 49 levels", function () { return nestedUtf8(49); }],
+  ["UTF8String nested 52 levels", function () { return nestedUtf8(52); }],
+  ["UTF8String nested 57 levels", function () { return nestedUtf8(57); }],
+];
+
+async function testOpaqueUniversalReadWriteAgree() {
+  var s = makeSigner("ec-p256");
+  var ATTR = "1.3.6.1.4.1.99999.4516";
+  pki.oid.register(ATTR, "acmeReadWriteAttribute");
+  var b = asn1.build;
+  var base = asn1.decode(await pki.x509.sign({ serialNumber: 7n, subject: "rw", subjectPublicKey: s.spki,
+    notBefore: NB, notAfter: NA }, { key: s.key }));
+  var tbsKids = base.children[0].children.map(function (c) { return Buffer.from(c.bytes); });
+  function certWithSubjectValue(valueTlv) {
+    var kids = tbsKids.slice();
+    kids[5] = b.sequence([b.set([b.sequence([b.oid(ATTR), valueTlv])])]);
+    return b.sequence([b.sequence(kids), Buffer.from(base.children[1].bytes), Buffer.from(base.children[2].bytes)]);
+  }
+  function syncCode(fn) { try { fn(); return null; } catch (e) { return e.code; } }
+  for (var i = 0; i < READ_WRITE_ACCEPTED.length; i++) {
+    var a = READ_WRITE_ACCEPTED[i], tlv = a[1](), hex = tlv.toString("hex");
+    var parsed = null, readCode = syncCode(function () { parsed = pki.schema.x509.parse(certWithSubjectValue(tlv)); });
+    var value = parsed ? parsed.subject.rdns[0][0].value : null;
+    check("RW1. schema.x509.parse reads a subject value of " + a[0] + " as #hex (got " + readCode + ", " + value + ")",
+      readCode === null && value === "#" + hex);
+    var dnString = ATTR + "=#" + hex;
+    var dn = null, dnCode = syncCode(function () { dn = pki.x509.parseDn(dnString); });
+    check("RW2. x509.parseDn accepts the #hex of " + a[0] + " the reader returned (got " + dnCode + ")", dnCode === null);
+    var der = null, signCode = null;
+    try { der = await pki.x509.sign({ serialNumber: 8n, subject: dn.bytes, subjectPublicKey: s.spki, notBefore: NB,
+      notAfter: NA }, { key: s.key }); }
+    catch (e) { signCode = e.code; }
+    var back = der ? pki.schema.x509.parse(der).subject.rdns[0][0].value : null;
+    check("RW3. x509.sign writes " + a[0] + " and the reader returns the same #hex (got " + signCode + ", " + back + ")",
+      signCode === null && back === "#" + hex);
+  }
+  for (var j = 0; j < READ_WRITE_REFUSED.length; j++) {
+    var r = READ_WRITE_REFUSED[j], rtlv = r[1](), rhex = rtlv.toString("hex");
+    var rc = syncCode(function () { pki.schema.x509.parse(certWithSubjectValue(rtlv)); });
+    check("RW4. schema.x509.parse refuses a subject value of " + r[0] + " x509/bad-atv (got " + rc + ")", rc === "x509/bad-atv");
+    var dc = syncCode(function () { pki.x509.parseDn(ATTR + "=#" + rhex); });
+    check("RW5. x509.parseDn refuses the #hex of " + r[0] + " x509/bad-dn (got " + dc + ")", dc === "x509/bad-dn");
+  }
+}
+
+// A GeneralString AttributeValue holding a control character is a control byte in an issued name
+// (CVE-2009-2408). `pki.x509.parseDn` reads the `#hex` of one, as it reads a control character in any
+// string type, and `pki.x509.sign` refuses that name and DER subject bytes that carry one; the same
+// attribute holding ASCII letters is written.
+async function testGeneralStringControlByteInSubjectRefused() {
+  var s = makeSigner("ec-p256");
+  var ATTR = "1.3.6.1.4.1.99999.4517";
+  pki.oid.register(ATTR, "acmeGeneralStringControlAttribute");
+  var b = asn1.build;
+  function signSubject(nameDer) {
+    return codeOf(pki.x509.sign({ serialNumber: 9n, subject: nameDer, subjectPublicKey: s.spki,
+      notBefore: NB, notAfter: NA }, { key: s.key }));
+  }
+  function nameOf(hex) { return b.sequence([b.set([b.sequence([b.oid(ATTR), Buffer.from(hex, "hex")])])]); }
+  check("GS0. CONTROL x509.parseDn and x509.sign accept a GeneralString of ASCII letters",
+    pki.x509.parseDn(ATTR + "=#1b03616263").bytes.length > 0 && (await signSubject(nameOf("1b03616263"))) === null);
+  var rows = [["NUL", "1b03610062"], ["a line feed", "1b03610a62"], ["DELETE", "1b02617f"],
+    ["a carriage return", "1b03610d62"], ["SHIFT OUT", "1b020e61"]];
+  for (var i = 0; i < rows.length; i++) {
+    var hex = rows[i][1];
+    // A GeneralString carries the C0 set and DELETE (X.690 sec. 8.23.5.2 Table 3). parseDn writes
+    // nothing and reads a control character in any string type, as RFC 4514 sec. 4 does; a builder
+    // refuses it when the name reaches a certificate.
+    var parsed;
+    try { parsed = pki.x509.parseDn(ATTR + "=#" + hex); } catch (e) { parsed = e.code; }
+    check("GS1. x509.parseDn reads the #hex of a GeneralString holding " + rows[i][0] + " (got " +
+      (parsed && parsed.bytes ? "bytes" : parsed) + ")", parsed !== null && typeof parsed === "object");
+    var viaDn = parsed && parsed.bytes ? await signSubject(parsed.bytes) : "NOT-PARSED";
+    check("GS1b. x509.sign refuses that parsed name x509/bad-name (got " + viaDn + ")", viaDn === "x509/bad-name");
+    var viaBytes = await signSubject(nameOf(hex));
+    check("GS2. x509.sign refuses DER subject bytes whose GeneralString value holds " + rows[i][0] +
+      " x509/bad-name, as a name holding a control character in any string type is (got " + viaBytes + ")",
+      viaBytes === "x509/bad-name");
+  }
+}
+
+// A registered private attribute type has no syntax the toolkit knows, so a binary value of it, such
+// as an OCTET STRING holding 0x00 and 0x0A, is not text: `pki.x509.parseDn` accepts its `#hex`, and
+// `pki.x509.sign` writes those bytes back unchanged. A character string inside such a value is still
+// scanned, and an attribute whose standard syntax is text (commonName) is refused for a control octet
+// whatever its encoding (CVE-2009-2408).
+async function testPrivateBinaryAttributeRoundTrips() {
+  var s = makeSigner("ec-p256");
+  var ATTR = "1.3.6.1.4.1.99999.4521";
+  pki.oid.register(ATTR, "acmeBinaryAttribute");
+  var b = asn1.build;
+  function signSubject(nameDer) {
+    return pki.x509.sign({ serialNumber: 10n, subject: nameDer, subjectPublicKey: s.spki, notBefore: NB, notAfter: NA },
+      { key: s.key });
+  }
+  function nameOfType(type, hex) { return b.sequence([b.set([b.sequence([b.oid(type), Buffer.from(hex, "hex")])])]); }
+  var rows = [["an OCTET STRING holding 0x00 and 0x0A", "040461000a62"],
+    ["a BIT STRING holding 0x00 and 0x0A", "030400000a62"],
+    ["a SEQUENCE of an OCTET STRING holding 0x00", "300504036100ff"]];
+  for (var i = 0; i < rows.length; i++) {
+    var hex = rows[i][1], dn = null, dnCode = null;
+    try { dn = pki.x509.parseDn("acmeBinaryAttribute=#" + hex); } catch (e) { dnCode = e.code; }
+    check("PB1. x509.parseDn accepts the #hex of a private-type " + rows[i][0] + " (got " + dnCode + ")", dnCode === null);
+    var der = null, signCode = null;
+    try { der = await signSubject(dn ? dn.bytes : nameOfType(ATTR, hex)); } catch (e) { signCode = e.code; }
+    var subjectBytes = der ? Buffer.from(asn1.decode(der).children[0].children[5].bytes) : null;
+    check("PB2. x509.sign writes the parseDn bytes of a private-type " + rows[i][0] + " byte for byte (got " + signCode + ")",
+      signCode === null && dn !== null && subjectBytes !== null && subjectBytes.equals(Buffer.from(dn.bytes)));
+  }
+  var refused = [["a commonName OCTET STRING holding NUL", nameOfType(pki.oid.byName("commonName"), "0403610062")],
+    ["a commonName [0] IMPLICIT value holding LF", nameOfType(pki.oid.byName("commonName"), "8003610a62")],
+    ["an emailAddress OCTET STRING holding NUL", nameOfType(pki.oid.byName("emailAddress"), "0403610062")],
+    ["a private-type UTF8String holding NUL", nameOfType(ATTR, "0c03610062")],
+    ["a private-type SEQUENCE of a UTF8String holding LF", nameOfType(ATTR, "30050c03610a62")],
+    ["a description (2.5.4.13, not registered) OCTET STRING holding NUL", nameOfType("2.5.4.13", "0403610062")],
+    ["a telephoneNumber (2.5.4.20, not registered) [0] IMPLICIT value holding LF", nameOfType("2.5.4.20", "8003610a62")],
+    ["an unstructuredName (PKCS #9, not registered) OCTET STRING holding NUL", nameOfType("1.2.840.113549.1.9.2", "0403610062")],
+    ["a mail (COSINE, not registered) OCTET STRING holding NUL", nameOfType("0.9.2342.19200300.100.1.3", "0403610062")]];
+  for (var j = 0; j < refused.length; j++) {
+    var rc = await codeOf(signSubject(refused[j][1]));
+    check("PB3. x509.sign refuses a subject with " + refused[j][0] + " x509/bad-name (got " + rc + ")", rc === "x509/bad-name");
+  }
+}
+
+// ---- CVE-2009-2408: a control character in any name the verb writes ----------------------------
+//
+// A relying party that compares names as C strings reads "a" where the certificate says "a<NUL>b".
+// Every Name the verb writes is refused when one of its character strings carries NUL, a C0 control
+// other than TAB, DELETE or a C1 control: the subject and issuer, and every directoryName inside a
+// GeneralName, in the object form and in a pre-encoded extension alike.
+async function testNameControlCharactersRefused() {
+  var s = makeSigner("ec-p256");
+  var b = asn1.build;
+  var NUL = String.fromCharCode(0), DEL = String.fromCharCode(0x7f), CSI = String.fromCharCode(0x9b);
+  function nameOf(valueTlv) { return b.sequence([b.set([b.sequence([b.oid(pki.oid.byName("commonName")), valueTlv])])]); }
+  function tlv(tag, hex) { return Buffer.concat([Buffer.from([tag, hex.length / 2]), Buffer.from(hex, "hex")]); }
+  var utf8Nul = nameOf(tlv(0x0c, "610062"));
+  function leaf(over) {
+    return Object.assign({ serialNumber: 9n, subject: "nc", subjectPublicKey: s.spki, notBefore: NB, notAfter: NA }, over);
+  }
+  async function signed(over, issuer) { return codeOf(pki.x509.sign(leaf(over), issuer || { key: s.key }, { profile: "none" })); }
+  var subjects = [["a commonName holding NUL", [{ commonName: "a" + NUL + "b" }]],
+    ["a commonName holding a line feed", [{ commonName: "a\nb" }]],
+    ["a commonName holding DELETE", [{ commonName: "a" + DEL + "b" }]],
+    ["a commonName holding U+009B", [{ commonName: "a" + CSI + "b" }]],
+    ["DER whose UTF8String holds NUL", utf8Nul],
+    ["DER whose TeletexString holds 0x9B", nameOf(tlv(0x14, "619b62"))],
+    ["DER whose IA5String holds DELETE", nameOf(tlv(0x16, "617f62"))],
+    ["DER whose BMPString holds NUL", nameOf(tlv(0x1e, "00610000"))],
+    ["DER whose UniversalString holds NUL", nameOf(tlv(0x1c, "0000006100000000"))]];
+  for (var i = 0; i < subjects.length; i++) {
+    var sc = await signed({ subject: subjects[i][1] });
+    check("NC1. x509.sign refuses a subject of " + subjects[i][0] + " x509/bad-name (got " + sc + ")", sc === "x509/bad-name");
+  }
+  var issuerNamed = await signed({}, { name: [{ commonName: "CA" + DEL }], publicKey: s.spki, key: s.key });
+  check("NC2. x509.sign refuses an explicit issuer name holding DELETE x509/bad-name (got " + issuerNamed + ")", issuerNamed === "x509/bad-name");
+  var dir = { directoryName: [{ commonName: "a" + NUL + "b" }] };
+  var routes = [
+    ["subjectAltName directoryName (object form)", { subjectAltName: [dir] }],
+    ["subjectAltName directoryName (DER)", { subjectAltName: [{ directoryName: utf8Nul }] }],
+    ["issuerAltName directoryName", { issuerAltName: [dir] }],
+    ["authorityKeyIdentifier authorityCertIssuer", { authorityKeyIdentifier: { keyIdentifier: false, authorityCertIssuer: [dir], authorityCertSerialNumber: 5n } }],
+    ["cRLDistributionPoints fullName", { cRLDistributionPoints: [{ fullName: [dir] }] }],
+    ["cRLDistributionPoints cRLIssuer", { cRLDistributionPoints: [{ cRLIssuer: [{ directoryName: [{ commonName: "CRL CA" }] }, { directoryName: utf8Nul }] }] }],
+    ["authorityInfoAccess accessLocation", { authorityInfoAccess: [{ accessMethod: "caIssuers", accessLocation: dir }] }],
+    ["subjectInfoAccess accessLocation", { subjectInfoAccess: [{ accessMethod: "1.3.6.1.5.5.7.48.5", accessLocation: dir }] }],
+    ["nameConstraints permitted base", { basicConstraints: { cA: true }, keyUsage: ["keyCertSign"], nameConstraints: { permitted: [dir] } }],
+  ];
+  for (var r = 0; r < routes.length; r++) {
+    var rc = await signed({ extensions: routes[r][1] });
+    check("NC3. x509.sign refuses a " + routes[r][0] + " holding NUL x509/bad-name (got " + rc + ")", rc === "x509/bad-name");
+  }
+  var preSan = b.sequence([b.oid(pki.oid.byName("subjectAltName")), b.octetString(b.sequence([b.explicit(4, utf8Nul)]))]);
+  var pre = await signed({ extensions: [preSan] });
+  check("NC4. x509.sign refuses a pre-encoded subjectAltName whose directoryName holds NUL x509/bad-input (got " + pre + ")", pre === "x509/bad-input");
+  var preCrldp = b.sequence([b.oid(pki.oid.byName("cRLDistributionPoints")), b.octetString(b.sequence([b.sequence([
+    b.contextConstructed(0, b.contextConstructed(0, b.explicit(4, nameOf(tlv(0x0c, "617f62")))))])]))]);
+  var preDp = await signed({ extensions: [preCrldp] });
+  check("NC4. x509.sign refuses a pre-encoded cRLDistributionPoints fullName directoryName holding DELETE x509/bad-input (got " + preDp + ")", preDp === "x509/bad-input");
+  // The issuer name copied out of the issuing certificate is written into the new certificate's issuer
+  // field, so it is held to the same rule. The CA certificate is minted with a placeholder byte that
+  // is then changed to DELETE; the verb does not re-verify the issuer certificate's own signature.
+  var ca = makeSigner("ec-p256");
+  var caDer = await pki.x509.sign({ serialNumber: 1n, subject: [{ commonName: "CAqqqDEL" }], subjectPublicKey: ca.spki, notBefore: NB, notAfter: NA,
+    extensions: { basicConstraints: { cA: true }, keyUsage: ["keyCertSign", "cRLSign"] } }, { key: ca.key });
+  var hex = caDer.toString("hex").split(Buffer.from("qqq").toString("hex")).join("617f61");
+  var tampered = Buffer.from(hex, "hex");
+  var fromCert = await signed({}, { cert: tampered, key: ca.key });
+  check("NC5. x509.sign refuses an issuer certificate whose subject holds DELETE x509/bad-name (got " + fromCert + ")", fromCert === "x509/bad-name");
+  check("NC5. CONTROL the untampered issuer certificate signs", (await signed({}, { cert: caDer, key: ca.key })) === null);
+  // `parseDn` reads RFC 4514 text, whose sec. 4 examples include a carriage return, and writes nothing;
+  // the bytes it returns are refused where a certificate would carry them.
+  var crDn = pki.x509.parseDn("CN=Before\\0dAfter");
+  var crSigned = await signed({ subject: crDn.bytes });
+  check("NC7. x509.sign refuses the parseDn bytes of a value holding a carriage return x509/bad-name (got " + crSigned + ")",
+    crSigned === "x509/bad-name");
+  // A value that is not a character string: OpenSSL's X509_NAME_get_text_by_NID copies the octets of
+  // a commonName whatever its type, so an OCTET STRING or a context-tagged commonName is scanned too.
+  // A private attribute type has only its character strings scanned (testPrivateBinaryAttributeRoundTrips).
+  var PRIV = "1.3.6.1.4.1.99999.4519";
+  function nameOfType(type, valueTlv) { return b.sequence([b.set([b.sequence([b.oid(type), valueTlv])])]); }
+  var opaqueRows = [["a commonName [0] IMPLICIT value holding NUL", nameOf(tlv(0x80, "610062")), "x509/bad-name"],
+    ["a commonName OCTET STRING holding NUL", nameOf(tlv(0x04, "610062")), "x509/bad-name"],
+    ["a private-type UTF8String holding NUL", nameOfType(PRIV, tlv(0x0c, "610062")), "x509/bad-name"]];
+  for (var q = 0; q < opaqueRows.length; q++) {
+    var qc = await signed({ subject: opaqueRows[q][1] });
+    check("NC8. x509.sign refuses a subject with " + opaqueRows[q][0] + " " + opaqueRows[q][2] + " (got " + qc + ")", qc === opaqueRows[q][2]);
+  }
+  var sanOpaque = await signed({ extensions: { subjectAltName: [{ directoryName: nameOf(tlv(0x80, "610062")) }] } });
+  check("NC8. x509.sign refuses a subjectAltName directoryName whose commonName is [0] IMPLICIT a NUL b x509/bad-name (got " + sanOpaque + ")",
+    sanOpaque === "x509/bad-name");
+  check("NC8. CONTROL a private-type INTEGER 0x0080 value is written", (await signed({ subject: nameOfType(PRIV, tlv(0x02, "0080")) })) === null);
+  // nameRelativeToCRLIssuer: the RDN a pre-encoded DistributionPointName appends to the CRL issuer.
+  function crldpRdn(valueTlv) {
+    return b.sequence([b.oid(pki.oid.byName("cRLDistributionPoints")), b.octetString(b.sequence([b.sequence([
+      b.contextConstructed(0, b.contextConstructed(1, b.sequence([b.oid(pki.oid.byName("commonName")), valueTlv])))])]))]);
+  }
+  var rdnRows = [["UTF8String holding NUL", tlv(0x0c, "610062")], ["TeletexString holding 0x9B", tlv(0x14, "619b62")]];
+  for (var rr = 0; rr < rdnRows.length; rr++) {
+    var rdc = await codeOf(pki.x509.sign(leaf({ extensions: [crldpRdn(rdnRows[rr][1])] }), { key: s.key }));
+    check("NC9. x509.sign (default profile) refuses a pre-encoded nameRelativeToCRLIssuer " + rdnRows[rr][0] + " x509/bad-input (got " + rdc + ")",
+      rdc === "x509/bad-input");
+  }
+  check("NC9. CONTROL a pre-encoded nameRelativeToCRLIssuer of plain text is written",
+    (await codeOf(pki.x509.sign(leaf({ extensions: [crldpRdn(b.utf8("dp1"))] }), { key: s.key }))) === null);
+  // The other GeneralName forms: an IA5String dNSName, rfc822Name or URI holding NUL is the original
+  // CVE-2009-2408 certificate, and an otherName value's character strings are held to the same rule.
+  var upn = b.explicit(0, b.utf8("admin@corp.example" + NUL + ".evil.org"));
+  var gnRows = [["dNSName", { dNSName: "www.bank.example" + NUL + ".evil.org" }],
+    ["rfc822Name", { rfc822Name: "a@bank.example" + NUL + ".evil.org" }],
+    ["uniformResourceIdentifier", { uniformResourceIdentifier: "https://bank.example" + NUL + ".evil.org/" }],
+    ["dNSName holding DELETE", { dNSName: "a" + DEL + ".example" }],
+    ["otherName UPN", { otherName: { typeId: "1.3.6.1.4.1.311.20.2.3", value: upn } }]];
+  for (var g = 0; g < gnRows.length; g++) {
+    var gc = await signed({ extensions: { subjectAltName: [gnRows[g][1]] } });
+    check("NC10. x509.sign (profile none) refuses a subjectAltName " + gnRows[g][0] + " holding a control character x509/bad-input (got " + gc + ")",
+      gc === "x509/bad-input");
+  }
+  var hwName = b.sequence([b.oid("1.3.6.1.4.1.99999.1"), b.octetString(Buffer.from("00ff00", "hex"))]);
+  check("NC10. CONTROL an otherName whose value carries binary octets in an OCTET STRING is written",
+    (await signed({ extensions: { subjectAltName: [{ otherName: { typeId: "1.3.6.1.5.5.7.8.4", value: hwName } }] } })) === null);
+  check("NC6. CONTROL a commonName holding TAB is written", (await signed({ subject: [{ commonName: "a\tb" }] })) === null);
+  check("NC6. CONTROL a commonName holding U+00E9 is written", (await signed({ subject: [{ commonName: "caf" + String.fromCharCode(0xe9) }] })) === null);
+  check("NC6. CONTROL a subjectAltName directoryName of plain text is written", (await signed({ extensions: { subjectAltName: [{ directoryName: [{ commonName: "ok" }] }] } })) === null);
+}
+
+// ---- CVE-2009-2408: every name-carrying field of a pre-encoded extension ------------------------
+//
+// A pre-encoded extension whose OID the toolkit registers is read by that extension's syntax, and each
+// GeneralName, Name, relative name, otherName value, URI and policy text inside it is held to the rule
+// the object form applies, under every profile. An extension whose OID is not registered is written as
+// given: its syntax is unknown, so a context [1] or [4] inside it is not read as a name.
+async function testPreEncodedNameFieldsRefused() {
+  var F = require("../helpers/name-control-fixtures");
+  var s = makeSigner("ec-p256");
+  var b = asn1.build, gn = F.gn, ext = F.ext, NUL = F.NUL;
+  var ski = ext("subjectKeyIdentifier", b.octetString(Buffer.alloc(20, 7)));
+  var caExts = [ext("basicConstraints", b.sequence([b.boolean(true)]), true), ext("keyUsage", b.bitString(Buffer.from([0x06]), 1), true), ski];
+  function leaf(exts) {
+    return { serialNumber: 11n, subject: "pre", subjectPublicKey: s.spki, notBefore: NB, notAfter: NA, extensions: exts };
+  }
+  async function signed(exts, profile) {
+    return codeOf(pki.x509.sign(leaf(exts), { key: s.key }, profile === "none" ? { profile: "none" } : undefined));
+  }
+  var rows = [
+    ["subjectAltName otherName holding NUL", [ext("subjectAltName", b.sequence([gn.otherNameNul]))]],
+    ["subjectAltName ediPartyName holding NUL", [ext("subjectAltName", b.sequence([gn.ediNul]))]],
+    ["subjectAltName directoryName holding NUL beside a clean dNSName", [ext("subjectAltName", b.sequence([gn.dnsOk, gn.dirNul]))]],
+    ["issuerAltName otherName holding NUL", [ext("issuerAltName", b.sequence([gn.otherNameNul]))]],
+    ["authorityKeyIdentifier authorityCertIssuer directoryName holding NUL", [ext("authorityKeyIdentifier",
+      b.sequence([b.contextConstructed(1, gn.dirNul), b.contextPrimitive(2, Buffer.from([5]))]))]],
+    ["authorityKeyIdentifier authorityCertIssuer otherName holding NUL", [ext("authorityKeyIdentifier",
+      b.sequence([b.contextConstructed(1, gn.otherNameNul), b.contextPrimitive(2, Buffer.from([5]))]))]],
+    ["cRLDistributionPoints fullName otherName holding NUL", [ext("cRLDistributionPoints", F.distributionPoints(F.fullName(gn.otherNameNul)))]],
+    ["cRLDistributionPoints cRLIssuer otherName holding NUL beside a clean directoryName",
+      [ext("cRLDistributionPoints", F.distributionPoints(F.crlIssuer([gn.dirOk, gn.otherNameNul])))]],
+    ["freshestCRL fullName directoryName holding NUL", [ext("freshestCRL", F.distributionPoints(F.fullName(gn.dirNul)))]],
+    ["authorityInfoAccess accessLocation otherName holding NUL", [ext("authorityInfoAccess", F.accessDescriptions(F.O("caIssuers"), gn.otherNameNul))]],
+    ["subjectInfoAccess accessLocation directoryName holding NUL", [ext("subjectInfoAccess", F.accessDescriptions("1.3.6.1.5.5.7.48.5", gn.dirNul))]],
+    ["qcStatements nameRegistrationAuthorities otherName holding NUL", [ext("qcStatements", F.qcSemantics(gn.otherNameNul))]],
+    ["qcStatements qcPDS url holding NUL", [ext("qcStatements", F.qcPds("https://pds.example" + NUL + "/en"))]],
+    ["certificatePolicies CPS pointer holding NUL", [ext("certificatePolicies", F.policyCps("http://cps.example" + NUL + "/"))]],
+    ["certificatePolicies explicitText holding NUL", [ext("certificatePolicies", F.policyNotice("notice" + NUL))]],
+    ["msApplicationPolicies CPS pointer holding NUL", [ext("msApplicationPolicies", F.policyCps("http://cps.example" + NUL + "/"))]],
+    ["subjectDirectoryAttributes value holding NUL", [ext("subjectDirectoryAttributes", F.directoryAttribute(b.utf8("v" + NUL)))]],
+  ];
+  var profiles = ["none", "default"];
+  for (var i = 0; i < rows.length; i++) {
+    for (var p = 0; p < profiles.length; p++) {
+      var got = await signed(rows[i][1], profiles[p]);
+      check("PN1. x509.sign (profile " + profiles[p] + ") refuses a pre-encoded " + rows[i][0] + " x509/bad-input (got " + got + ")",
+        got === "x509/bad-input");
+    }
+  }
+  var ncRows = [["nameConstraints permitted directoryName base holding NUL", F.permittedSubtree(gn.dirNul)],
+    ["nameConstraints permitted otherName base holding NUL", F.permittedSubtree(gn.otherNameNul)]];
+  for (var n = 0; n < ncRows.length; n++) {
+    for (var q = 0; q < profiles.length; q++) {
+      var nc = await signed(caExts.concat([ext("nameConstraints", ncRows[n][1], true)]), profiles[q]);
+      check("PN2. x509.sign (profile " + profiles[q] + ") refuses a pre-encoded " + ncRows[n][0] + " x509/bad-input (got " + nc + ")",
+        nc === "x509/bad-input");
+    }
+  }
+  // An IA5String form holding NUL is refused by the extension's own decoder, which runs first and
+  // keeps its own code.
+  var ia5Rows = [["subjectAltName dNSName", ext("subjectAltName", b.sequence([gn.dnsNul]))],
+    ["subjectAltName rfc822Name", ext("subjectAltName", b.sequence([gn.rfc822Nul]))],
+    ["authorityInfoAccess URI", ext("authorityInfoAccess", F.accessDescriptions(F.O("caIssuers"), gn.uriNul))]];
+  for (var a = 0; a < ia5Rows.length; a++) {
+    var ia = await signed([ia5Rows[a][1]], "none");
+    check("PN3. x509.sign (profile none) refuses a pre-encoded " + ia5Rows[a][0] + " holding NUL x509/bad-extension-value (got " + ia + ")",
+      ia === "x509/bad-extension-value");
+  }
+  // An unregistered extension is written as given, whatever it holds: a digest in an OCTET STRING
+  // under a context [1] or [4] is not a name, and the toolkit cannot know the syntax of an OID it does
+  // not register.
+  var digestPair = b.sequence([b.oid("2.16.840.1.101.3.4.2.1"), b.octetString(Buffer.from("00010203", "hex"))]);
+  check("PN4. CONTROL an unregistered extension holding [1] { OID, OCTET STRING with 0x00 } is written",
+    (await signed([ext("1.3.6.1.4.1.99999.78", b.sequence([b.contextConstructed(1, digestPair)]))], "none")) === null);
+  check("PN4. CONTROL an unregistered extension holding [4] wrapping a Name-shaped SEQUENCE with NUL is written",
+    (await signed([ext("1.3.6.1.4.1.99999.79", b.sequence([gn.dirNul]))], "none")) === null);
+  // Every registered name-carrying extension still signs when its names are plain text.
+  var clean = [
+    ext("subjectAltName", b.sequence([gn.dnsOk, gn.dirOk, gn.otherNameOk, gn.uriOk, gn.ipOk])),
+    ext("issuerAltName", b.sequence([gn.otherNameOk])),
+    ext("cRLDistributionPoints", b.sequence([b.sequence([F.fullName(gn.uriOk)]), b.sequence([F.relativeName(b.utf8("dp1")), F.crlIssuer([gn.dirOk])])])),
+    ext("authorityInfoAccess", F.accessDescriptions(F.O("caIssuers"), gn.uriOk)),
+    ext("subjectInfoAccess", F.accessDescriptions("1.3.6.1.5.5.7.48.5", gn.uriOk)),
+    ext("qcStatements", b.sequence([b.sequence([b.oid(F.O("qcsPkixQCSyntaxV2")), b.sequence([b.sequence([gn.dirOk])])]),
+      b.sequence([b.oid(F.O("qcPDS")), b.sequence([b.sequence([b.ia5("https://pds.example/en"), b.printable("en")])])])])),
+    ext("certificatePolicies", b.sequence([b.sequence([b.oid("1.3.6.1.4.1.99999.2.1"), b.sequence([
+      b.sequence([b.oid(F.O("cps")), b.ia5("http://cps.example/")]), b.sequence([b.oid(F.O("unotice")), b.sequence([b.utf8("notice")])])])])])),
+    ext("subjectDirectoryAttributes", F.directoryAttribute(b.utf8("value"))),
+  ];
+  for (var c = 0; c < profiles.length; c++) {
+    var cc = await signed(clean, profiles[c]);
+    check("PN5. CONTROL x509.sign (profile " + profiles[c] + ") writes every registered name-carrying extension holding plain text (got " + cc + ")", cc === null);
+  }
+  var ncClean = await signed(caExts.concat([ext("nameConstraints", b.sequence([b.contextConstructed(0, Buffer.concat([
+    b.sequence([F.gn.dnsOk]), b.sequence([b.contextPrimitive(2, Buffer.alloc(0))]), b.sequence([gn.dirOk])]))]), true)]), "none");
+  check("PN5. CONTROL a pre-encoded nameConstraints with a dNSName, an empty dNSName and a directoryName base is written (got " + ncClean + ")", ncClean === null);
+  // The object form holds the same strings to the same rule.
+  var objRows = [["a qcPDS url holding NUL", { qcStatements: [{ statementId: "qcPDS", info: { locations: [{ url: "https://pds.example" + NUL + "/", language: "en" }] } }] }, "x509/bad-input"],
+    ["a subjectDirectoryAttributes value holding NUL", { subjectDirectoryAttributes: [{ type: "1.3.6.1.4.1.99999.9.1", values: [b.utf8("v" + NUL)] }] }, "x509/bad-input"],
+    ["a subjectDirectoryAttributes role whose roleName URI holds TAB", { subjectDirectoryAttributes: [{ type: "role",
+      values: [F.roleSyntax(null, b.contextPrimitive(6, Buffer.from("urn:role" + String.fromCharCode(9) + "x", "latin1")))] }] }, "x509/bad-input"],
+    ["a cRLIssuer whose only directoryName holds NUL", { cRLDistributionPoints: [{ cRLIssuer: [{ directoryName: [{ commonName: "a" + NUL }] }] }] }, "x509/bad-name"]];
+  for (var o = 0; o < objRows.length; o++) {
+    var og = await codeOf(pki.x509.sign(leaf(objRows[o][1]), { key: s.key }, { profile: "none" }));
+    check("PN6. x509.sign refuses " + objRows[o][0] + " " + objRows[o][2] + " (got " + og + ")", og === objRows[o][2]);
+  }
+  check("PN6. CONTROL a qcPDS url and a subjectDirectoryAttributes value of plain text are written",
+    (await codeOf(pki.x509.sign(leaf({ qcStatements: [{ statementId: "qcPDS", info: { locations: [{ url: "https://pds.example/", language: "en" }] } }],
+      subjectDirectoryAttributes: [{ type: "1.3.6.1.4.1.99999.9.1", values: [b.utf8("v")] }] }), { key: s.key }, { profile: "none" }))) === null);
+  // An x400Address carries its strings under IMPLICIT context tags, and a ServiceLocator carries an
+  // issuer Name and an AIA locator; a registered attribute inside subjectDirectoryAttributes is read by
+  // its own syntax.
+  var tagRows = [
+    ["subjectAltName x400Address personal-name surname holding NUL", [ext("subjectAltName", b.sequence([gn.x400SurnameNul]))]],
+    ["subjectAltName x400Address network-address holding NUL", [ext("subjectAltName", b.sequence([gn.x400NetworkNul]))]],
+    ["subjectAltName x400Address extension attribute holding NUL", [ext("subjectAltName", b.sequence([gn.x400ExtensionNul]))]],
+    ["ocspServiceLocator issuer Name holding NUL", [ext("ocspServiceLocator", F.serviceLocator(F.nameOf(b.utf8("CA" + NUL + "x")), gn.uriOk))]],
+    ["ocspServiceLocator locator otherName holding NUL", [ext("ocspServiceLocator", F.serviceLocator(F.nameOf(b.utf8("CA")), gn.otherNameNul))]],
+    ["subjectDirectoryAttributes role roleName URI holding TAB", [ext("subjectDirectoryAttributes",
+      b.sequence([F.attribute("role", F.roleSyntax(null, b.contextPrimitive(6, Buffer.from("urn:role" + String.fromCharCode(9) + "x", "latin1"))))]))]],
+  ];
+  for (var t = 0; t < tagRows.length; t++) {
+    for (var tp = 0; tp < profiles.length; tp++) {
+      var tg = await signed(tagRows[t][1], profiles[tp]);
+      check("PN7. x509.sign (profile " + profiles[tp] + ") refuses a pre-encoded " + tagRows[t][0] + " x509/bad-input (got " + tg + ")",
+        tg === "x509/bad-input");
+    }
+  }
+  for (var tc = 0; tc < profiles.length; tc++) {
+    var tcc = await signed([ext("subjectAltName", b.sequence([gn.x400Ok, gn.otherNameImplicitBinary])),
+      ext("ocspServiceLocator", F.serviceLocator(F.nameOf(b.utf8("CA")), gn.uriOk)),
+      ext("subjectDirectoryAttributes", b.sequence([F.attribute("role", F.roleSyntax([gn.dirOk], b.contextPrimitive(6, Buffer.from("urn:role:x", "latin1"))))]))], profiles[tc]);
+    check("PN7. CONTROL x509.sign (profile " + profiles[tc] + ") writes an x400Address with an INTEGER extension type, an otherName of unregistered syntax holding an IMPLICIT 0x01, a ServiceLocator and a role attribute of plain text (got " + tcc + ")",
+      tcc === null);
+  }
+}
+
+// ---- a pre-encoded value is written only when its content is checked ---------------------------
+//
+// A universal type the toolkit holds no content rule for (TIME, VideotexString, OID-IRI,
+// RELATIVE-OID-IRI) is refused where the toolkit writes one, as it is where the toolkit reads one.
+// ObjectDescriptor, GraphicString and GeneralString are written when they hold only octets 0x20 to
+// 0x7E, and refused with an escape sequence, a control character or an 8-bit octet. DATE,
+// TIME-OF-DAY, DATE-TIME and DURATION carry a content rule, and an empty value breaks it, so each of
+// those rows below is refused on write too.
+var UNCHECKED_UNIVERSAL = [
+  ["ObjectDescriptor holding DELETE", "0702617f"], ["TIME", "0e00"], ["VideotexString", "1503616263"],
+  ["GraphicString holding an escape", "19031b2842"], ["GeneralString holding 8-bit octets", "1b02e9ff"],
+  ["DATE", "1f1f00"], ["TIME-OF-DAY", "1f2000"], ["DATE-TIME", "1f2100"], ["DURATION", "1f2200"],
+  ["OID-IRI", "1f2300"], ["RELATIVE-OID-IRI", "1f2400"], ["DATE inside a SEQUENCE", "30031f1f00"],
+];
+var CHECKED_UNIVERSAL = [["UTF8String", "0c03616263"], ["REAL plus zero", "0900"], ["RELATIVE-OID", "0d022a03"],
+  ["ObjectDescriptor of ASCII letters", "0703616263"], ["GraphicString of ASCII letters", "1903616263"],
+  ["GeneralString of ASCII letters", "1b03616263"],
+  ["EXTERNAL with a direct-reference", "280706012a81026162"],
+  ["EXTERNAL with an indirect-reference", "280702010581026162"],
+  ["EXTERNAL with both references", "280b06012a020105a0030101ff"]];
+// X.690 sec. 8.18.4 Table 2: every identification an EXTERNAL can carry puts a direct-reference, an
+// indirect-reference or both on the wire, so an EXTERNAL with neither is not an encoding of any value.
+var EXTERNAL_NO_REFERENCE = [["octet-aligned", "280481026162"], ["arbitrary", "280482020080"],
+  ["single-ASN1-type", "2805a0030101ff"]];
+
+async function testOpenValueWriter() {
+  var s = makeSigner("ed25519");
+  function leaf(exts) { return { subject: "ov", subjectPublicKey: s.spki, notBefore: NB, notAfter: NA, extensions: exts }; }
+  function otherName(h) { return leaf({ subjectAltName: [{ otherName: { typeId: "1.3.6.1.4.1.99999.7", value: Buffer.from(h, "hex") } }] }); }
+  function sda(h) { return leaf({ subjectDirectoryAttributes: [{ type: "1.3.6.1.4.1.99999.1", values: [Buffer.from(h, "hex")] }] }); }
+  function qc(h) { return leaf({ qcStatements: [{ statementId: "1.3.6.1.4.1.99999.9", info: Buffer.from(h, "hex") }] }); }
+  for (var i = 0; i < UNCHECKED_UNIVERSAL.length; i++) {
+    var u = UNCHECKED_UNIVERSAL[i];
+    var on = await codeOf(pki.x509.sign(otherName(u[1]), { key: s.key }));
+    check("x509.sign refuses an otherName value of " + u[0] + " (" + u[1] + ") x509/bad-input (got " + on + ")", on === "x509/bad-input");
+    var sd = await codeOf(pki.x509.sign(sda(u[1]), { key: s.key }));
+    check("x509.sign refuses a subjectDirectoryAttributes value of " + u[0] + " x509/bad-input (got " + sd + ")", sd === "x509/bad-input");
+    var q = await codeOf(pki.x509.sign(qc(u[1]), { key: s.key }));
+    check("x509.sign refuses a pre-encoded qcStatements info of " + u[0] + " x509/bad-input (got " + q + ")", q === "x509/bad-input");
+  }
+  for (var k = 0; k < EXTERNAL_NO_REFERENCE.length; k++) {
+    var x = EXTERNAL_NO_REFERENCE[k];
+    var xo = await codeOf(pki.x509.sign(otherName(x[1]), { key: s.key }));
+    check("x509.sign refuses an otherName value of an " + x[0] + " EXTERNAL with no direct- or indirect-reference " +
+      "x509/bad-input (got " + xo + ")", xo === "x509/bad-input");
+    var xs = await codeOf(pki.x509.sign(sda(x[1]), { key: s.key }));
+    check("x509.sign refuses a subjectDirectoryAttributes value of an " + x[0] + " EXTERNAL with no reference " +
+      "x509/bad-input (got " + xs + ")", xs === "x509/bad-input");
+  }
+  for (var j = 0; j < CHECKED_UNIVERSAL.length; j++) {
+    var c = CHECKED_UNIVERSAL[j];
+    var der = await pki.x509.sign(otherName(c[1]), { key: s.key });
+    var san = pki.schema.x509.parse(der).extensions.filter(function (e) { return (e.name || e.oid) === "subjectAltName"; })[0];
+    check("CONTROL: x509.sign writes an otherName value of " + c[0] + " as given",
+      san !== undefined && san.value.toString("hex").indexOf(c[1]) !== -1);
+    check("CONTROL: x509.sign writes a subjectDirectoryAttributes value of " + c[0],
+      (await codeOf(pki.x509.sign(sda(c[1]), { key: s.key }))) === null);
+  }
+}
+
+// The pre-encoded extensions array is counted before it is walked: a walk over a sparse array of
+// length 2^32-1 visits four billion indices.
+async function testExtensionsArrayCappedBeforeWalk() {
+  var s = makeSigner("ec-p256");
+  await helpers.checkRefusedOnCount("LC1. pki.x509.sign the extensions array", function () {
+    return pki.x509.sign({ serialNumber: 1n, subject: "Leaf", subjectPublicKey: s.spki, notBefore: NB, notAfter: NA,
+      extensions: helpers.hugeSparseList() }, { key: s.key });
+  }, "x509/bad-input");
+}
+
 async function main() {
+  await testExtensionsArrayCappedBeforeWalk();
+  await testGeneralStringControlByteInSubjectRefused();
+  await testNameControlCharactersRefused();
+  await testPrivateBinaryAttributeRoundTrips();
+  await testPreEncodedNameFieldsRefused();
+  await testOpaqueUniversalReadWriteAgree();
+  await testOpenValueWriter();
+  await testParseDnNumericString();
   await testRoundTrip();
   await testPemOutput();
   await testSelfSignedValidates();
@@ -2274,6 +2846,7 @@ async function main() {
   await testKeyIdentifierDefaults();
   await testTlsFeatureSpec();
   await testExtensionEncoder();
+  await testSpecListsCappedBeforeWalk();
   console.log("CHECKS " + helpers.getChecks());
 }
 

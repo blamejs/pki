@@ -117,6 +117,31 @@ function run() {
   testStringEscapes();
   testNumberOverflow();
   testExactIntegers();
+  testNullPrototype();
+}
+
+// `spec.nullPrototype` builds every object in the tree with no prototype, so a member the document
+// does not carry reads as absent whatever Object.prototype holds. Without it a parsed object inherits,
+// and a planted `Object.prototype.cursor` reads back as a member the sender never wrote.
+function testNullPrototype() {
+  var NP = Object.assign({}, SPEC, { nullPrototype: true });
+  function pn(s) { return json.parse(s, TestError, NP); }
+  var doc = pn('{"a":{"b":[{"c":1}]},"__proto__":{"x":1}}');
+  check("NP1: nullPrototype gives the top-level object no prototype", Object.getPrototypeOf(doc) === null);
+  check("NP1a: and every nested object, inside arrays too",
+    Object.getPrototypeOf(doc.a) === null && Object.getPrototypeOf(doc.a.b[0]) === null);
+  check("NP1b: arrays stay arrays", Array.isArray(doc.a.b) && doc.a.b.length === 1);
+  check("NP1c: a __proto__ member is an own data member and the object still has no prototype",
+    Object.prototype.hasOwnProperty.call(doc, "__proto__") && Object.getPrototypeOf(doc) === null &&
+    doc.__proto__.x === 1);
+  check("NP1d: a duplicate member is still refused", codeOf(function () { pn('{"a":1,"a":2}'); }) === "x/dup");
+  Object.defineProperty(Object.prototype, "cursor", { value: "INJECTED", configurable: true, writable: true });
+  try {
+    check("NP2: an inherited member does not read through a nullPrototype object",
+      pn('{"m":"tools/list"}').cursor === undefined && pn('{"o":{}}').o.cursor === undefined);
+    check("NP2a: CONTROL without the option the parsed object inherits it",
+      p('{"m":"tools/list"}').cursor === "INJECTED");
+  } finally { delete Object.prototype.cursor; }
 }
 
 // A format can forbid floating point outright, and `integersOnly` refuses any token carrying a `.` or an

@@ -1,6 +1,6 @@
 {
   "name": "@blamejs/pki",
-  "version": "0.9.13",
+  "version": "0.9.14",
   "description": "Pure-JavaScript PKI toolkit that owns its stack — X.509, ASN.1/DER, CMS, PQC-first.",
   "license": "Apache-2.0",
   "author": "blamejs contributors",
@@ -48,10 +48,13 @@
     "pure-javascript",
     "supply-chain",
     "security-first",
-    "owns-its-stack"
+    "owns-its-stack",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol"
   ],
   "engines": {
-    "node": ">=26.13.1"
+    "node": ">=26.15.0"
   },
   "files": [
     "index.js",
@@ -87,10 +90,10 @@
   "devDependencies": {
     "c8": "12.0.0",
     "esbuild": "0.28.2",
-    "eslint": "10.14.0"
+    "eslint": "10.17.0"
   },
   "overrides": {
-    "glob": "14.0.3",
-    "minimatch": "11.0.3"
+    "glob": "14.0.9",
+    "minimatch": "11.0.13"
   }
 }

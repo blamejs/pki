@@ -1036,7 +1036,6 @@ function testNoStoringAppend() {
   _report("no module in lib/ obtains the storing form of append", bad);
   _assertDecodesEscapedAppends();
   _assertNoDirectStoringAppendCalls();
-  _assertBudgetedModulesAreUnread();
   _assertBraceWalkHandlesLiterals();
   _assertSourcesParseBalanced();
 }
@@ -1123,85 +1122,13 @@ function _assertSourcesParseBalanced() {
   _report("every lib source parses with its braces and quotes balanced", bad);
 }
 
-/** THE CALL POSITION, held to a per-module budget that ratchets DOWN. `recv.push(x)` stores at an
- *  index exactly as a bound `push` does, and the bound form being gone did not touch the ordinary
- *  calls: 617 of them were left when the binding was removed, and they are the majority of the
- *  class. MEASURED through the shipped door on one of them: `_encodeHeader` in lib/cmp-build.js
- *  appended the header's optional fields by storing, so an accessor at `Array.prototype[5]` took the
- *  transactionID as it was added, and `pki.cmp.build` returned a PROTECTED message carrying
- *  `eeee...` where the caller had asked for `0707...`.
- *
- *  A check that reports 469 times is not a gate, so this is a budget rather than a line: a module at
- *  zero is absent from the table and a new call in it fails immediately, and a module still listed
- *  cannot grow. It reports in BOTH directions, so converting calls without lowering the figure fails
- *  too, which is what keeps the number meaning the real count. A module is last only while nothing
- *  else in the library reads it, which `_assertBudgetedModulesAreUnread` is what enforces. Delete the
- *  table when it empties and the line is drawn with no exemptions. */
-var _STORING_APPEND_BUDGET = {
-  "lib/inspect.js": 284,
-};
-
-/** A budget is an exemption, and an exemption travels to whoever reads the module. So a budgeted
- *  module must be one nothing else in lib/ requires: `inspect` is a public verb no module reads, and
- *  a substituted element in it is a wrong report line.
- *
- *  `lint` was budgeted on that same reading and was required by the certificate, CSR and CRL signers,
- *  which call `lint.assertBuildClean` as a producer check before they sign. MEASURED through the
- *  shipped door: `_runLints` collected each finding by storing at an index, so a benign finding
- *  inherited from `Array.prototype` stood in for the error finding, and `pki.x509.sign` emitted a CA
- *  certificate whose key usage omits keyCertSign, which is the artifact the check exists to refuse.
- *  A report builder that another module reads is a gate, whatever it is called.
- *
- *  The rule is structural rather than a list, so it answers for a budget entry nobody has written
- *  yet: budget a module that anything requires and this fires, naming the readers. */
-function _assertBudgetedModulesAreUnread() {
-  var files = _libFiles();
-  var budgeted = Object.keys(_STORING_APPEND_BUDGET);
-  var bad = [];
-  // Asked of the LOADED MODULE GRAPH rather than of the text, the same way `_takesCaptures` asks it.
-  // Matched lexically, this answered for exactly one spelling: `require('./inspect')`,
-  // `require( "./inspect" )`, `require("./inspect.js")`, `require("./" + "inspect")`,
-  // `require/* c */("./inspect")`, a key naming a subdirectory, and a reader reached through a
-  // re-exporting bridge all loaded the module and reported nothing. Node records what each module
-  // actually required, so no way of writing an import or of hiding one changes the answer.
-  for (var u = 0; u < files.length; u++) {
-    if (require.cache[files[u]]) continue;
-    bad.push({
-      file: _relPath(files[u]), line: 1,
-      content: "is not in the loaded module graph, so whether it reads a budgeted module cannot be " +
-        "answered — require it from the suite, or the budget check passes over it silently",
-    });
-  }
-  for (var i = 0; i < budgeted.length; i++) {
-    var rel = budgeted[i];
-    var abs = path.join(REPO_ROOT, rel.split("/").join(path.sep));
-    var readers = [];
-    for (var f = 0; f < files.length; f++) {
-      if (files[f] === abs) continue;
-      var entry = require.cache[files[f]];
-      if (!entry) continue;
-      for (var c = 0; c < entry.children.length; c++) {
-        if (entry.children[c].filename !== abs) continue;
-        readers.push(_relPath(files[f]).replace(/\\/g, "/"));
-        break;
-      }
-    }
-    if (!readers.length) continue;
-    bad.push({
-      file: rel, line: 1,
-      content: "is budgeted for the storing append and is required by " + readers.join(", ") +
-        " — a store at an index runs a setter inherited from the prototype chain, which takes the " +
-        "element being appended, so the reader decides on a value the accessor supplied. A module " +
-        "another module reads is not a report builder: convert its calls to `_push(list, value)` " +
-        "over `intrinsic.append` (or `guard.list.append`) and drop its entry from the budget",
-    });
-  }
-  bad = _filterMarkers(bad, "append-by-store");
-  _report("every module budgeted for the storing append is one nothing else in lib/ reads", bad);
-}
-
+/** THE CALL POSITION. `recv.push(x)` stores at an index exactly as a bound `push` does, so an
+ *  accessor at `Array.prototype[n]` takes the element being appended. MEASURED through the shipped
+ *  door: `_encodeHeader` in lib/cmp-build.js appended the header's optional fields by storing, and
+ *  `pki.cmp.build` returned a PROTECTED message carrying `eeee...` where the caller had asked for
+ *  `0707...`. No lib module calls `push` or `unshift`; every append is `_push(list, value)` over
+ *  `intrinsic.append` or `guard.list.append`. */
 function _assertNoDirectStoringAppendCalls() {
-  var PUSH_BUDGET = _STORING_APPEND_BUDGET;
   var CALL = new RegExp("\\.\\s*(?:push|unshift)\\s*\\(", "g");
   var files = _libFiles();
   var bad = [];
@@ -1214,22 +1141,17 @@ function _assertNoDirectStoringAppendCalls() {
     var n = 0;
     CALL.lastIndex = 0;
     while (CALL.exec(subject) !== null) n++;
-    var budget = Object.prototype.hasOwnProperty.call(PUSH_BUDGET, rel) ? PUSH_BUDGET[rel] : 0;
-    if (n === budget) continue;
+    if (n === 0) continue;
     bad.push({
       file: rel, line: 1,
-      content: n > budget
-        ? "calls the storing append " + n + " time(s) against a budget of " + budget +
-          " — a store at an index runs a setter inherited from the prototype chain, which takes the " +
-          "element being appended; bind `var _push = intrinsic.append;` (or `guard.list.append`) and " +
-          "write `_push(list, value)`"
-        : "calls the storing append " + n + " time(s) against a stale budget of " + budget +
-          " — lower the figure to " + n + " (or delete the entry at zero), so the number keeps " +
-          "naming the real count",
+      content: "calls the storing append " + n + " time(s)" +
+        " -- a store at an index runs a setter inherited from the prototype chain, which takes the " +
+        "element being appended; bind `var _push = intrinsic.append;` (or `guard.list.append`) and " +
+        "write `_push(list, value)`",
     });
   }
   bad = _filterMarkers(bad, "append-by-store");
-  _report("every lib module holds the storing append to its declared budget, and a converted one to zero", bad);
+  _report("no lib module calls the storing append", bad);
 }
 
 /** The name shapes a property position can hold, compiled ONCE. Built per call they were a regex
@@ -1754,7 +1676,10 @@ function testSharedLeafOptionScope() {
   // format module other than TSP passing it means X.509/CRL validity times
   // silently start accepting fractional seconds (RFC 5280 forbids them) -- and
   // such a call, living in that format's own file, still trips this gate.
-  var allowed = { "asn1-der.js": 1, "schema-pkix.js": 1, "schema-tsp.js": 1 };
+  // guard-der.js passes it for the X.690 content rule of an open value (an
+  // AlgorithmIdentifier's parameters, an AttributeValue): X.690 sec. 11.7 allows a
+  // fraction in DER, and no certificate or CRL time field is read through it.
+  var allowed = { "asn1-der.js": 1, "schema-pkix.js": 1, "schema-tsp.js": 1, "guard-der.js": 1 };
   var bad = [];
   _libFiles().forEach(function (f) {
     var base = path.basename(f);
@@ -2363,6 +2288,18 @@ var KNOWN_ANTIPATTERNS = [
     reason: "A 4+-arc dotted-decimal string literal in executable lib code is an OID re-spelled as a full path (should be a family base + leaf) and matches a URL/IP heuristic (Socket 'URL strings'). Route OIDs through the family registry; dotted strings belong only in comments/@example and dotted<->arc format code.",
   },
   {
+    id: "object-literal-proto-key-sets-prototype",
+    primitive: "an object literal key `__proto__` (quoted or not) sets the new object's prototype and creates no member, so a literal meant to hold `__proto__` as a name holds nothing under it",
+    // Any `__proto__:` key in an object literal whose value is not `null`. `{ __proto__: null }` is the
+    // intended form for a prototype-less record and stays allowed; every other value either becomes the
+    // prototype or is ignored, and in both cases no own `__proto__` member exists. A set of refused names
+    // built this way answers `false` for `__proto__`.
+    regex: /(?:^|[{,(\s])["']?__proto__["']?\s*:(?!\s*null\b)/,
+    skipCommentLines: true,
+    allowlist: [],
+    reason: "In an object literal `__proto__: v` is the prototype-setting syntax, quoted or not, and never defines a member. A literal written as a set of member names (`{ \"__proto__\": 1, constructor: 1 }`) therefore lacks the `__proto__` entry, and a lookup of that name falls through. Build the record with `Object.create(null)` and assign `rec[\"__proto__\"] = 1`, or use `{ __proto__: null }` only to make the record prototype-less.",
+  },
+  {
     id: "oid-arc-unsafe-integer",
     primitive: "OID arc validation must use Number.isSafeInteger (not Number.isInteger) — an integer above 2^53 is not representable precisely as a Number, so a large arc must be supplied as a BigInt",
     regex: /=== "number" && Number\.isInteger\(/,
@@ -2440,6 +2377,20 @@ var KNOWN_ANTIPATTERNS = [
       "lib/schema-pkix.js",
     ],
     reason: "Every format's matches() detector re-inlined the root-SEQUENCE guard `!root || root.tagClass !== \"universal\" || root.tagNumber !== TAGS.SEQUENCE` and the per-node `x.tagClass === class && x.tagNumber === TAGS.Y` probe, with one module hand-rolling a local tag predicate twice. Centralized as pkix.rootSequenceChildren + the schema.is{Universal,Context}[OneOf|InRange] predicates so a detector composes them; a new detector re-inlining the root guard (a `.tagClass !== \"universal\"` test that returns false) must route through the shared helper. This replaces the KNOWN_CLUSTERS matches() whitelist — after extraction the seq/probe shingle dissolves.",
+  },
+  {
+    // A per-entry transform run over a shallow copy of a caller's list. The copy reads every slot
+    // first, so an accessor at a later slot runs before the transform sees an earlier entry, and can
+    // overwrite that entry's buffer in between: a root, a CRL or a certificate is then copied, parsed
+    // or hashed from bytes the caller changed after the slot was read. guard.list.copyMap runs the
+    // transform on each entry before the next slot is read.
+    id: "transform-over-shallow-list-copy",
+    primitive: "guard.list.copyMap(list, fn, onCount, E, code, label): each entry is transformed (copied, parsed or hashed) before the next slot is read, and onCount carries a count cap",
+    regex: /\b(?:mapList|forEach|map)\(\s*guard\.list\.(?:snapshot|copyUpTo)\(/,
+    skipCommentLines: true,
+    reportEvery: true,
+    allowlist: [],
+    reason: "a transform mapped over a shallow copy of a caller's list runs after every slot was read, so a later slot's accessor can rewrite an earlier entry's bytes before they are copied, parsed or hashed, and the verdict is computed over bytes the caller changed after the entry was taken",
   },
   {
     // A caller's array walked with its OWN `map` / `forEach` / `filter` / `slice` where the `isArray`
@@ -2906,7 +2857,7 @@ function testNoDuplicateCodeBlocks() {
         "lib/sign-scheme.js:O", "lib/tuf.js:_err", "lib/tuf.js:<top>",
         "lib/related-cert.js:<top>", "lib/related-cert.js:_err",
         "lib/alt-sig.js:<top>", "lib/possession.js:<top>", "lib/possession.js:setEngine",
-        "lib/http-transport.js:<top>",
+        "lib/http-transport.js:<top>", "lib/inspect.js:<top>", "lib/revocation-fetch.js:<top>",
       ],
       mode: "family-subset",
       reason: "The per-module capture header binds each module's subset of guard-intrinsic to local names at load. The repeated shape is a deliberate convention so the set is comparable across modules; the subsets differ per module and a shared indirection would put back the call-site property read the capture removes. The regex-free character scanners (the IP-literal parser, the base-N alphabet-table builder) share the same captured-primitive binding run and char-code-loop idiom while doing genuinely different work.",
@@ -4710,48 +4661,48 @@ function testGuardReadsRuntimeLive() {
   // budget nobody tightens is a number that stops meaning anything, and the next reader would take
   // it for the real count. A module reaching zero is deleted from the map and held to zero forever.
   var MIGRATING = {
-    "lib/acme.js": 146,
-    "lib/est.js": 114,
-    "lib/cmp-build.js": 90,
+    "lib/acme.js": 140,
+    "lib/est.js": 112,
+    "lib/cmp-build.js": 65,
     "lib/crmf-sign.js": 12,
     /** Still budgeted: the module's own selections and copies are converted and its policy-mapping
      *  copies were an admission, but the 57 counted here are the live prototype reads elsewhere in
      *  it, which item 0v7 carries. */
     "lib/path-validate.js": 24,
-    "lib/asn1-der.js": 62,
+    "lib/asn1-der.js": 49,
     "lib/schema-engine.js": 15,
     "lib/cms-sign.js": 26,
-    "lib/attrcert-sign.js": 51,
-    "lib/tsp-sign.js": 41,
-    "lib/pkcs12-build.js": 52,
+    "lib/attrcert-sign.js": 50,
+    "lib/tsp-sign.js": 37,
+    "lib/pkcs12-build.js": 49,
     "lib/ct.js": 40,
-    "lib/cms-verify.js": 12,
+    "lib/cms-verify.js": 11,
     "lib/cms-encrypt.js": 50,
     "lib/crl-sign.js": 44,
     "lib/cmc-build.js": 48,
-    "lib/pki-build.js": 23,
-    "lib/hpke.js": 31,
+    "lib/pki-build.js": 19,
+    "lib/hpke.js": 26,
     "lib/cms-decrypt.js": 37,
     "lib/composite-sig.js": 29,
     "lib/cmc-verify.js": 32,
-    "lib/x509-sign.js": 9,
+    "lib/x509-sign.js": 8,
     /** Entered scope when they took the captures for the promise-construction fix. A module is armed
      *  whole the moment it requires guard-intrinsic, so these are the reads that were always there and
      *  are now counted. Both ratchet DOWN only, like the rest. */
     "lib/ocsp.js": 66,
     "lib/csr-sign.js": 24,
     "lib/schema-attrcert.js": 24,
-    "lib/tls-cert-compress.js": 18,
+    "lib/tls-cert-compress.js": 17,
     "lib/schema-crl.js": 7,
     "lib/schema-ocsp.js": 9,
     /** Entered scope when they took the captures so their promise statics could be converted. Arming a
      *  module arms it whole, so these are the reads that were always there and are now counted. Both
      *  ratchet DOWN only, like the rest. */
-    "lib/composite-kem.js": 45,
+    "lib/composite-kem.js": 44,
     /** Entered scope when it took the capture of the URL parser, which decides the host each of its
      *  operations is sent to. Arming a module arms it whole, so this is the count that was always
      *  there and is now counted, and it ratchets DOWN only like the rest. */
-    "lib/scep.js": 89,
+    "lib/scep.js": 88,
     /** Entered scope when it took the own-property read and the defining write that keep a finding's
      *  severity off `Object.prototype`. Arming a module arms it whole, and this is the largest module
      *  in the library, so this is the count that was always there and is now counted. It ratchets

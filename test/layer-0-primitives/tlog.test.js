@@ -1615,7 +1615,14 @@ async function runKeyTypes() {
       okSneaky)).verified === true);
 }
 
+// The key list is counted before its first record is read.
+async function runCallerListsCappedBeforeWalk() {
+  await helpers.checkRefusedOnCount("LC1. pki.tlog.verifyNote keys",
+    function () { return pki.tlog.verifyNote("hello\n", helpers.hugeSparseList()); }, "tlog/bad-input");
+}
+
 async function run() {
+  await runCallerListsCappedBeforeWalk();
   await runNoteFormat();
   await runCheckpoint();
   runTilePaths();
@@ -1626,6 +1633,31 @@ async function run() {
   await runDoors();
   await runByteSourceRepresentations();
   await runHostileBytes();
+  await runSpkiStrict();
+}
+
+/* A SubjectPublicKeyInfo the caller supplies is decoded strictly, and the Ed25519 key is the point in
+   its BIT STRING. node:crypto imports a DER SPKI followed by trailing bytes, so a key taken from the
+   tail of the input would be bytes outside the key that was imported. */
+async function runSpkiStrict() {
+  var alice = await makeSigner("example.com/log");
+  var bob = await makeSigner("example.com/log");
+  var padded = Buffer.concat([alice.spki, bob.raw]);
+  check("KS1: keyId refuses an Ed25519 SPKI followed by another key's 32 bytes",
+    codeOf(function () { pki.tlog.keyId(alice.name, padded); }) === "tlog/bad-input");
+  var text = "example.com/log\n7\n" + Buffer.alloc(32, 0x22).toString("base64") + "\n";
+  var bobNote = await makeNote(text, [bob]);
+  check("KS2: verifyNote refuses a verifier key padded with the signer's raw key instead of verifying under it",
+    await codeOfAsync(pki.tlog.verifyNote(bobNote, [{ name: alice.name, publicKey: padded }])) === "tlog/bad-input");
+  var ec = nodeCrypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  var ecSpki = ec.publicKey.export({ format: "der", type: "spki" });
+  check("KS3: keyId refuses an ECDSA SPKI followed by trailing bytes",
+    codeOf(function () { pki.tlog.keyId("a.example", Buffer.concat([ecSpki, Buffer.from([0, 0])])); }) === "tlog/bad-input");
+  var longForm = Buffer.concat([Buffer.from([0x30, 0x81, alice.spki[1]]), alice.spki.subarray(2)]);
+  check("KS4: keyId refuses an Ed25519 SPKI whose outer length is not minimally encoded",
+    codeOf(function () { pki.tlog.keyId(alice.name, longForm); }) === "tlog/bad-input");
+  check("KS5: the strict SPKI still gives the ID of its raw key",
+    pki.tlog.keyId(alice.name, alice.spki).toString("hex") === pki.tlog.keyId(alice.name, alice.raw).toString("hex"));
 }
 
 module.exports = { run: run };

@@ -1101,6 +1101,43 @@ async function testCallerAnchors() {
   check("anchors: pinned roots mutated after the call still anchor to what was passed (TOCTOU)",
     raced.attestationVerified === true && raced.anchoredTo === "rootCertificates");
 
+  // Each root's bytes are copied before the next slot is read. An accessor at index 1 that zeroes the
+  // bytes at index 0 runs after slot 0 was read; a walk that read every slot first and copied the bytes
+  // afterward would copy zeros, and the path would anchor to nothing.
+  var slotZeroBytes = Buffer.from(u2f.rootDer);
+  var accessorRoots = [slotZeroBytes];
+  Object.defineProperty(accessorRoots, 1, { enumerable: true, configurable: true,
+    get: function () { slotZeroBytes.fill(0); return other.rootDer; } });
+  var accessorRes;
+  try {
+    accessorRes = await pki.webauthn.verify(u2f.attestationObject, u2f.clientDataHash, { rootCertificates: accessorRoots, time: T });
+  } catch (e) { accessorRes = e.code || e.constructor.name; }
+  check("anchors: an accessor at rootCertificates[1] that zeroes the bytes of [0] leaves [0] anchoring as passed (" +
+    (accessorRes && accessorRes.anchoredTo !== undefined ? accessorRes.anchoredTo : accessorRes) + ")",
+    accessorRes && accessorRes.attestationVerified === true && accessorRes.anchoredTo === "rootCertificates");
+  // Each root is size-checked, copied and parsed before the next slot is read, so a malformed or
+  // oversized first root is refused before a later one is copied.
+  function rootCountingList(first) {
+    var reads = { n: 0 }, list = [first];
+    for (var si = 1; si <= 4; si++) {
+      Object.defineProperty(list, si, { enumerable: true, configurable: true,
+        get: function () { reads.n += 1; return Buffer.alloc(1024 * 1024); } });
+    }
+    return { list: list, reads: reads };
+  }
+  async function rootOutcome(list) {
+    try { await pki.webauthn.verify(u2f.attestationObject, u2f.clientDataHash, { rootCertificates: list, time: T }); return { code: "NO-THROW", message: "" }; }
+    catch (e) { return { code: e.code || e.constructor.name, message: String(e.message) }; }
+  }
+  var rootMal = rootCountingList(Buffer.from([0x30, 0x03, 0x02, 0x01, 0x00]));
+  var rootMalRes = await rootOutcome(rootMal.list);
+  check("anchors: a malformed rootCertificates[0] is refused before [1] is read (" + rootMalRes.code + ", " + rootMal.reads.n + " later reads)",
+    rootMalRes.code === "webauthn/bad-input" && rootMal.reads.n === 0);
+  var rootBig = rootCountingList(new Uint8Array(pki.C.LIMITS.DER_MAX_BYTES + 1));
+  var rootBigRes = await rootOutcome(rootBig.list);
+  check("anchors: an oversized rootCertificates[0] is refused on its size before [1] is read (" + rootBigRes.code + ", " + rootBig.reads.n + " later reads)",
+    rootBigRes.code === "webauthn/bad-input" && rootBigRes.message.indexOf("byte cap") !== -1 && rootBig.reads.n === 0);
+
   // The two byte ARGUMENTS are caller-owned across the same gap. The attestation statement is not
   // evaluated until a later turn, and the parse surfaces its fields as views, so destroying either
   // buffer after the call must not change the verdict -- nor produce one at all if the bytes were
@@ -1382,6 +1419,21 @@ async function testCeremonyBinding() {
   check("binding: the bindings that ran are the ones reported",
     okRes.bindingChecked.rpId === true && okRes.bindingChecked.userPresence === true &&
     okRes.bindingChecked.userVerification === true && okRes.bindingChecked.algorithm === true);
+  // Each caller list in the options is counted before it is walked: the membership test, and the root
+  // copy, over a sparse array of length 2^32-1 visit four billion indices.
+  var capObj = attObjOf("none", [], good);
+  await helpers.checkRefusedOnCount("LC1. pki.webauthn.verify opts.allowedAlgorithms", function () {
+    return pki.webauthn.verify(capObj, clientHash("packed"), { allowedAlgorithms: helpers.hugeSparseList() });
+  }, "webauthn/bad-input");
+  await helpers.checkRefusedOnCount("LC2. pki.webauthn.verify opts.rootCertificates", function () {
+    return pki.webauthn.verify(capObj, clientHash("packed"), { rootCertificates: helpers.hugeSparseList() });
+  }, "webauthn/bad-input");
+  await helpers.checkRefusedOnCount("LC3. pki.webauthn.verify opts.safetyNetRoots", function () {
+    return pki.webauthn.verify(capObj, clientHash("packed"), { safetyNetRoots: helpers.hugeSparseList() });
+  }, "webauthn/bad-input");
+  await helpers.checkRefusedOnCount("LC4. pki.webauthn.verify opts.tpmPolicy.authPolicy.allow", function () {
+    return pki.webauthn.verify(attObj("tpm"), clientHash("tpm"), { tpmPolicy: { authPolicy: { allow: helpers.hugeSparseList() } } });
+  }, "webauthn/bad-input");
   // Everything a relying party must STORE to run a later login comes back from the call that
   // verified the registration -- without them a login cannot be checked at all, and the caller
   // would have to parse the attestation object a second time for values already decoded here.
@@ -2239,6 +2291,21 @@ async function testAndroidSafetyNet() {
   var secondOk = await pki.webauthn.verify(multi.attObj, multi.cdh,
     { verifySafetyNetJws: true, safetyNetRoots: [spare.rootDer, multi.rootDer], time: SN_TIME });
   check("safetynet: a later root in the list still anchors the chain", secondOk.attestationVerified === true);
+  // Each root's bytes are copied before the next slot is read, so an accessor at index 1 that zeroes
+  // the bytes at index 0 does not change what index 0 anchors.
+  var snAccessorMint = await mint({});
+  var snAccessorZero = Buffer.from(snAccessorMint.rootDer);
+  var snAccessorList = [snAccessorZero];
+  Object.defineProperty(snAccessorList, 1, { enumerable: true, configurable: true,
+    get: function () { snAccessorZero.fill(0); return spare.rootDer; } });
+  var snAccessorRes;
+  try {
+    snAccessorRes = await pki.webauthn.verify(snAccessorMint.attObj, snAccessorMint.cdh,
+      { verifySafetyNetJws: true, safetyNetRoots: snAccessorList, time: SN_TIME });
+  } catch (e) { snAccessorRes = e.code || e.constructor.name; }
+  check("safetynet: an accessor at safetyNetRoots[1] that zeroes the bytes of [0] leaves [0] anchoring as passed (" +
+    (snAccessorRes && snAccessorRes.attestationVerified !== undefined ? snAccessorRes.attestationVerified : snAccessorRes) + ")",
+    snAccessorRes && snAccessorRes.attestationVerified === true);
 
   // opts.distrustedKeys reaches the x5c chain this format anchors through safetyNetRoots.
   var snDistrust = await mint({});

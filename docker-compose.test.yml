@@ -23,7 +23,7 @@
 services:
 
   interop:
-    image: node:26.13.1-alpine
+    image: node:26.15.0-alpine
     container_name: pkijs-test-interop
     working_dir: /pki
     volumes:

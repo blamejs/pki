@@ -276,6 +276,7 @@ async function run() {
   // call succeeds without saying so. Each door below accepts true, false and absence, and refuses
   // everything else with its own typed code.
   await runSwitchDoorVectors();
+  await runSwitchReadVectors();
 
   // ---- a null option reads as an omitted one ----
   // A presence test written against `undefined` alone takes a `null` as a value the caller
@@ -610,6 +611,97 @@ async function runSwitchDoorVectors() {
       withSwitch({ transport: stubTransport }, "requestedEncryption", v));
   }, "est/bad-input", "requestedEncryption",
   [["false", false], ["an omitted option", OMIT], ["null", null]]);
+}
+
+// The switches below were read by truthiness or by `=== true`. Read by truthiness, a switch that
+// turns a check OFF is turned off by "false", 1 or {}: `allowUnauthenticated: "false"` opened a
+// PKCS#12 store with no MAC, and `allowTrailing: "false"` accepted bytes after the top-level value.
+// Read by `=== true`, a switch is ignored for every non-boolean. Each door refuses the non-boolean.
+async function runSwitchReadVectors() {
+  function withSwitch(base, k, v) {
+    var o = {};
+    Object.keys(base).forEach(function (bk) { o[bk] = base[bk]; });
+    if (v !== OMIT) o[k] = v;
+    return o;
+  }
+
+  // ---- the codecs: the decode options are configuration, refused with a TypeError like maxBytes ----
+  var derTrailing = Buffer.from([5, 0, 9]);
+  await switchDoor("asn1.decode opts.allowTrailing", function (v) {
+    return pki.asn1.decode(derTrailing, withSwitch({}, "allowTrailing", v));
+  }, "TypeError", "allowTrailing");
+  await switchDoor("asn1.decode opts.ber", function (v) {
+    return pki.asn1.decode(Buffer.from([5, 0]), withSwitch({}, "ber", v));
+  }, "TypeError", "ber");
+  var fractional = pki.asn1.decode(pki.asn1.encodeTLV(0, false, pki.asn1.TAGS.GENERALIZED_TIME,
+    Buffer.from("20260101000000.5Z", "latin1")));
+  await switchDoor("asn1.read.time opts.allowFractional", function (v) {
+    return pki.asn1.read.time(fractional, withSwitch({}, "allowFractional", v));
+  }, "TypeError", "allowFractional");
+  await switchDoor("cbor.decode opts.allowTrailing", function (v) {
+    return pki.cbor.decode(Buffer.from([0, 0]), withSwitch({}, "allowTrailing", v));
+  }, "TypeError", "allowTrailing");
+
+  // ---- PKCS#12: a store with no MAC opens only on allowUnauthenticated: true ----
+  var kp = await pki.key.generate("Ed25519");
+  var key = await pki.key.export(kp.privateKey);
+  var spki = await pki.key.export(kp.publicKey);
+  var cert = await pki.x509.sign({ subject: "switch read", subjectPublicKey: spki,
+    notBefore: new Date("2026-01-01T00:00:00Z"), notAfter: new Date("2036-01-01T00:00:00Z") }, { key: key });
+  var macLess = await pki.pkcs12.build({ safeContents: [{ bags: [{ type: "cert", cert: cert }] }] }, { mac: false });
+  await switchDoor("pkcs12.open opts.allowUnauthenticated", function (v) {
+    return pki.pkcs12.open(macLess, "1234", withSwitch({}, "allowUnauthenticated", v));
+  }, "pkcs12/bad-input", "allowUnauthenticated");
+  await switchDoor("pkcs12.open opts.allowUnauthenticatedRsa15", function (v) {
+    return pki.pkcs12.open(macLess, "1234", withSwitch({ allowUnauthenticated: true }, "allowUnauthenticatedRsa15", v));
+  }, "pkcs12/bad-input", "allowUnauthenticatedRsa15");
+  var fails = ["false", 1, {}];
+  for (var f = 0; f < fails.length; f++) {
+    var opened = await doorVerdict(function (v) { return pki.pkcs12.open(macLess, "1234", { allowUnauthenticated: v }); }, fails[f]);
+    check("pkcs12.open allowUnauthenticated " + JSON.stringify(fails[f]) + " does not open a store with no MAC",
+      opened.refused === true);
+  }
+
+  // ---- CMS / S/MIME: the RSAES-PKCS1-v1_5 opt-in and the S/MIME strictness switches ----
+  var env = await pki.cms.encrypt(Buffer.from("switch"), [{ password: "switch-password" }]);
+  await switchDoor("cms.decrypt opts.allowUnauthenticatedRsa15", function (v) {
+    return pki.cms.decrypt(env, { password: "switch-password" }, withSwitch({}, "allowUnauthenticatedRsa15", v));
+  }, "cms/bad-input", "allowUnauthenticatedRsa15");
+  var mail = Buffer.from("Content-Type: text/plain\r\n\r\nnot signed\r\n");
+  await switchDoor("smime.verify opts.strictMicalg", function (v) {
+    return pki.smime.verify(mail, withSwitch({}, "strictMicalg", v));
+  }, "smime/bad-input", "strictMicalg");
+  await switchDoor("smime.verify opts.legacyHeaderProtection", function (v) {
+    return pki.smime.verify(mail, withSwitch({}, "legacyHeaderProtection", v));
+  }, "smime/bad-input", "legacyHeaderProtection");
+  await switchDoor("smime.verify opts.allowWeakDigests", function (v) {
+    return pki.smime.verify(mail, withSwitch({}, "allowWeakDigests", v));
+  }, "smime/bad-input", "allowWeakDigests");
+  await switchDoor("smime.decrypt opts.strictSmimeType", function (v) {
+    return pki.smime.decrypt(mail, { password: "x" }, withSwitch({}, "strictSmimeType", v));
+  }, "smime/bad-input", "strictSmimeType");
+  await switchDoor("smime.decrypt opts.legacyHeaderProtection", function (v) {
+    return pki.smime.decrypt(mail, { password: "x" }, withSwitch({}, "legacyHeaderProtection", v));
+  }, "smime/bad-input", "legacyHeaderProtection");
+  await switchDoor("smime.decrypt opts.allowUnauthenticatedRsa15", function (v) {
+    return pki.smime.decrypt(mail, { password: "x" }, withSwitch({}, "allowUnauthenticatedRsa15", v));
+  }, "smime/bad-input", "allowUnauthenticatedRsa15");
+
+  // ---- EST: strict refuses an enroll response carrying more than the issued certificate ----
+  var csrDer = await pki.csr.sign({ subject: "switch read requester", subjectPublicKey: spki }, key);
+  await switchDoor("est.simpleenroll opts.strict", function (v) {
+    return pki.est.simpleenroll("https://est.invalid", csrDer,
+      withSwitch({ transport: stubTransport }, "strict", v));
+  }, "est/bad-input", "strict");
+  var fullcmcSwitches = ["allowUnverifiedResponse", "allowUnboundResponse"];
+  for (var s = 0; s < fullcmcSwitches.length; s++) {
+    await switchDoor("est.fullcmc opts." + fullcmcSwitches[s], (function (name) {
+      return function (v) {
+        return pki.est.fullcmc("https://est.invalid", Buffer.from([0x30, 0x00]),
+          withSwitch({ transport: stubTransport }, name, v));
+      };
+    })(fullcmcSwitches[s]), "est/bad-input", fullcmcSwitches[s]);
+  }
 }
 
 module.exports = { run: run };

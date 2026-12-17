@@ -655,7 +655,7 @@ async function testSelectionsConsultNoConstructionProtocol() {
   // capturing `split` does not close it. Hard rule 11 bans `split` in lib/ for that reason.
   //
   // Whether a captured `split` ACTUALLY performs that lookup is a property of the engine, not of
-  // this code: Node 24.22.1 dispatched to the hook for a primitive-string separator, and Node 26.13.1
+  // this code: Node 24.22.1 dispatched to the hook for a primitive-string separator, and Node 26.15.0
   // does not. So nothing here asserts what `split` does with a primitive separator -- an assertion
   // about that is an assertion about the RUNNER, and one written that way failed on CI while passing
   // locally. What is asserted is the subject: `splitChar` consults nothing, on every runtime. A

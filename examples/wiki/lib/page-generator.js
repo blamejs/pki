@@ -269,6 +269,7 @@ function _specUrl(ref) {
   if (/^FIDO Metadata Service v3\.0/.test(r))            return "https://fidoalliance.org/specs/mds/fido-metadata-service-v3.0-ps-20210518.html";
   if ((m = r.match(/^C2SP ([a-z][a-z0-9-]*)/)))          return "https://c2sp.org/" + m[1];
   if (/^TUF\b/.test(r))                                  return "https://theupdateframework.github.io/specification/latest/";
+  if ((m = r.match(/^MCP (\d{4}-\d{2}-\d{2})/)))         return "https://modelcontextprotocol.io/specification/" + m[1];
   if ((m = r.match(/^ETSI (EN|TS|TR) (\d{3}) (\d{3})(?:-(\d+))?/))) {
     // Every ETSI deliverable sits under /deliver/etsi_<series>/<hundred-block>/<number><part>/, the
     // part padded to two digits and absent for a deliverable published in one piece.
@@ -737,6 +738,12 @@ function build(opts) {
   }
 
   // ---- Home page ----
+  // The published version and the supported Node floor come from the toolkit's package.json, so the
+  // pinned MCP command and the Requirements paragraph match the release the site documents.
+  var pkgJson = JSON.parse(fs.readFileSync(path.resolve(libDir, "..", "package.json"), "utf8"));
+  var pkgVersion = String(pkgJson.version);
+  var nodeEngines = String((pkgJson.engines && pkgJson.engines.node) || "");
+  var nodeFloor = nodeEngines.replace(/^>=\s*/, "");
   var homeMain = [];
   homeMain.push('<div class="hero">');
   homeMain.push('<img src="/pkijs-logo.png" alt="' + esc(BRAND) + ' logo">');
@@ -747,7 +754,7 @@ function build(opts) {
     "post-quantum algorithms alongside the classical ones, and no npm runtime dependencies.</div></div>");
   homeMain.push("</div>");
   homeMain.push('<div class="pills">');
-  ["Zero npm dependencies", "PQC-first", "Fail-closed DER", "CommonJS, no transpilation", "Apache-2.0"].forEach(function (p) {
+  ["Zero npm dependencies", "PQC-first", "Fail-closed DER", "MCP server", "CommonJS, no transpilation", "Apache-2.0"].forEach(function (p) {
     homeMain.push('<span class="pill">' + esc(p) + "</span>");
   });
   homeMain.push("</div>");
@@ -762,6 +769,33 @@ function build(opts) {
     "cert.validity.notAfter;          // Date\n" +
     'cert.signatureAlgorithm.name;    // "sha256WithRSAEncryption"', "js"));
   homeMain.push('<div class="callout callout-tip"><span class="callout-label">Tip</span>Parse without knowing the format first: <code>pki.schema.parse(der)</code> detects which of the toolkit\'s registered formats the bytes encode — certificate, CRL, CSR, CMS, OCSP, PKCS#8, PKCS#12, timestamp token, and the rest — and routes to the owning parser. <code>pki.schema.all()</code> lists the registered formats.</div>');
+
+  var mcpSpec = PACKAGE + "@" + pkgVersion;
+  homeMain.push('<h2 id="mcp-server"><a href="#mcp-server">Use it from an MCP client</a></h2>');
+  homeMain.push("<p><code>pki mcp</code> runs a Model Context Protocol server on stdin and stdout, so an AI " +
+    "assistant or IDE agent that speaks MCP can call the toolkit as tools. The tools are <code>oid</code>, " +
+    "<code>inspect</code>, <code>parse_certificate</code>, <code>lint</code>, <code>lint_rules</code>, " +
+    "<code>verify_path</code> and <code>convert</code>. <code>inspect</code>, <code>lint</code> and " +
+    "<code>convert</code> take a certificate, CRL, request, OCSP message, timestamp or CMS message as PEM text " +
+    "or base64 DER, <code>parse_certificate</code> takes an X.509 certificate in the same forms, " +
+    "<code>verify_path</code> takes a chain and an anchor, " +
+    "<code>oid</code> takes a name or dotted OID, and <code>lint_rules</code> lists the lint rules. " +
+    "The server speaks MCP 2026-07-28 and the " +
+    "<code>initialize</code>-based revisions 2025-11-25 and 2025-06-18.</p>");
+  homeMain.push(_renderPre("npx -y -p " + mcpSpec + " pki mcp", "sh"));
+  homeMain.push("<p>A client that reads its servers from a JSON configuration file takes:</p>");
+  homeMain.push(_renderPre(
+    '{\n  "mcpServers": {\n    "pki": { "command": "npx", "args": ["-y", "-p", "' + mcpSpec + '", "pki", "mcp"] }\n  }\n}', "js"));
+  homeMain.push("<p>With no flags the server opens no network connection and reads no file. " +
+    "<code>--allow-network</code> adds <code>fetch_chain</code>, which connects to public addresses on port 443, " +
+    "and <code>--root &lt;dir&gt;</code> lets a tool read a file under that directory by path. " +
+    "A tool refuses input that holds a private-key structure (PKCS#8, encrypted PKCS#8, PKCS#1, SEC 1, DSA or " +
+    "PKCS#12) with <code>mcp/private-key-refused</code>.</p>");
+  homeMain.push('<div class="callout callout-tip"><span class="callout-label">Tip</span>The ' +
+    '<a href="/mcp">MCP server reference</a> lists every refusal, limit and error code, and the ' +
+    '<a href="/overview#mcp-server">Overview</a> shows the Windows <code>cmd /c</code> configuration. ' +
+    "The command pins a version, because an unpinned <code>npx -y</code> runs whatever version was published " +
+    "last when the client starts.</div>");
 
   // Task-shaped entry points. The rest of the site answers "what is the signature of X", which only
   // helps a reader who already knows X exists. These answer "how do I do Y", which is both what gets
@@ -797,7 +831,8 @@ function build(opts) {
   homeMain.push("</div>");
 
   homeMain.push('<h2 id="requirements"><a href="#requirements">Requirements</a></h2>');
-  homeMain.push("<p>Node.js LTS, as shipped. The package is CommonJS and is published without a build step, " +
+  homeMain.push("<p>Node.js " + esc(nodeFloor) + " or later (<code>engines.node</code> is <code>" + esc(nodeEngines) +
+    "</code>), the current LTS release as shipped. The package is CommonJS and is published without a build step, " +
     "so <code>require(\"@blamejs/pki\")</code> loads the same JavaScript that lives in the repository. " +
     "There is no TypeScript compilation, no bundler, and no transpilation between the source and the tarball. " +
     "Cryptography runs on Node's built-in <code>node:crypto</code>, which covers the classical algorithms and " +

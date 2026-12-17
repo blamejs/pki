@@ -89,6 +89,40 @@ async function testVerify() {
   check("a detached DigestedData with no content to check is refused",
     (await codeOf(pki.cms.verifyDigest(detachedDer))) === "cms/bad-input");
 
+  // The detached content is the input the verb digests. It is not an option value, so the
+  // per-argument byte ceilings on copied options do not apply to it.
+  var big = Buffer.alloc(17 * 1024 * 1024, 0x61);
+  var bigDer = await pki.cms.digest(big, { detached: true });
+  var bigVerdict = await pki.cms.verifyDigest(bigDer, { content: big }).catch(function (e) { return e; });
+  check("a 17 MiB detached content verifies, as cms.digest produced it",
+    bigVerdict && bigVerdict.valid === true);
+  var bigOther = Buffer.from(big);
+  bigOther[0] = 0x62;
+  var bigBad = await pki.cms.verifyDigest(bigDer, { content: bigOther }).catch(function (e) { return e; });
+  check("and a 17 MiB content that differs is caught",
+    bigBad && bigBad.valid === false && bigBad.code === "cms/digest-mismatch");
+  check("a non-bytes detached content is refused",
+    (await codeOf(pki.cms.verifyDigest(detachedDer, { content: "text" }))) === "cms/bad-input");
+  var getterOpts = {};
+  Object.defineProperty(getterOpts, "content", { enumerable: true, get: function () { return CONTENT; } });
+  check("detached content supplied through an accessor is refused",
+    (await codeOf(pki.cms.verifyDigest(detachedDer, getterOpts))) === "cms/bad-input");
+  check("an unknown verifyDigest option is refused",
+    (await codeOf(pki.cms.verifyDigest(detachedDer, { content: CONTENT, extra: 1 }))) === "cms/bad-input");
+  // The message is copied before the options are inspected, and a Proxy options bag is refused.
+  async function messageOf(p) { try { await p; return "NO-THROW"; } catch (e) { return e.code + " " + e.message; } }
+  var proxyMsg = new Proxy(Buffer.from(detachedDer), {});
+  var proxyOpts = new Proxy({ content: CONTENT }, {});
+  var bothBad = await messageOf(pki.cms.verifyDigest(proxyMsg, proxyOpts));
+  check("a Proxy message is refused ahead of a Proxy options bag, since the message is copied first (" + bothBad + ")",
+    bothBad.indexOf("cms/bad-input the CMS message") === 0);
+  var optsOnly = await messageOf(pki.cms.verifyDigest(detachedDer, proxyOpts));
+  check("a Proxy options bag is refused (" + optsOnly + ")",
+    optsOnly.indexOf("cms/bad-input pki.cms.verifyDigest options") === 0);
+  var proxyContent = await messageOf(pki.cms.verifyDigest(detachedDer, { content: new Proxy(Buffer.from(CONTENT), {}) }));
+  check("a Proxy detached content is refused (" + proxyContent + ")",
+    proxyContent.indexOf("cms/bad-input opts.content") === 0);
+
   // A DigestedData is not a signature, and the verdict must not read like one.
   check("the verdict carries no signer and no trust claim",
     ok.signers === undefined && ok.trusted === undefined);

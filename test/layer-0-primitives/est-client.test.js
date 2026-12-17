@@ -396,6 +396,56 @@ async function testAmbiguousIssued() {
   check("#30 two certificates matching the CSR key are rejected as ambiguous", (await codeOf(pki.est.simpleenroll(BASE, CSR, { transport: t }))) === "est/ambiguous-issued-cert");
 }
 
+// ---- the issued certificate is bound to the CSR key's RSASSA-PSS restriction too ----
+// RFC 4055 sec. 3.1 lets an id-RSASSA-PSS key pin its hash and mask generator, and sec. 3.3 requires
+// every signature to use the ones the key pins. A certificate carrying the CSR's modulus and exponent
+// under a different pin certifies a key the holder cannot sign with as requested, so it is not the
+// issued certificate. Equivalent encodings (a larger salt floor, no parameters, rsaEncryption) still
+// match, as they do for pki.key.correspondsTo.
+async function testPssRestrictionBinding() {
+  var rsa = makeSigner("rsa", { serial: 0x55, cn: "pss.example" });
+  var pss256 = signing.pssRestrictedSpki(rsa.spki, { name: "sha256", salt: 32 });
+  var pssCsr = await pki.csr.sign({ subject: "pss.example", subjectPublicKey: pss256 }, { key: rsa.key });
+  function issued(spki, serial) { return signing.minimalCert(spki, { cn: "pss.example", serial: serial }); }
+  var cases = [
+    ["a SHA-512 restriction", signing.pssRestrictedSpki(rsa.spki, { name: "sha512", salt: 64 }), "est/issued-cert-not-found"],
+    ["an MGF1-SHA-512 mask restriction", signing.pssRestrictedSpki(rsa.spki, { name: "sha256", mgf1: "sha512", salt: 32 }), "est/issued-cert-not-found"],
+    ["the same restriction with a larger salt floor", signing.pssRestrictedSpki(rsa.spki, { name: "sha256", salt: 64 }), "NO-THROW"],
+    ["id-RSASSA-PSS with no parameters", signing.pssRestrictedSpki(rsa.spki, null), "NO-THROW"],
+    ["rsaEncryption", rsa.spki, "NO-THROW"],
+    // RFC 8017 sec. 9.1.1 step 3: a 2048-bit modulus holds at most ceil(2047 / 8) - 32 - 2 = 222 salt
+    // octets under SHA-256, so a floor above that names a key that cannot sign.
+    ["the largest salt floor the modulus holds", signing.pssRestrictedSpki(rsa.spki, { name: "sha256", salt: 222 }), "NO-THROW"],
+    ["a salt floor one octet past the modulus", signing.pssRestrictedSpki(rsa.spki, { name: "sha256", salt: 223 }), "est/issued-cert-not-found"],
+    ["a salt floor of 300", signing.pssRestrictedSpki(rsa.spki, { name: "sha256", salt: 300 }), "est/issued-cert-not-found"],
+  ];
+  for (var i = 0; i < cases.length; i++) {
+    var t = fakeTransport(enrollOK([issued(cases[i][1], 0x60 + i)]));
+    var got = await codeOf(pki.est.simpleenroll(BASE, pssCsr, { transport: t }));
+    check("#30b a SHA-256-restricted PSS CSR against an issued certificate carrying " + cases[i][0] + " -> " + cases[i][2] + " (" + got + ")", got === cases[i][2]);
+    check("#30b findIssuedCert agrees for " + cases[i][0], (pki.est.findIssuedCert([issued(cases[i][1], 0x70 + i)], pss256) === null) === (cases[i][2] !== "NO-THROW"));
+  }
+  // The engine reads a restriction pinning a SHA-3 hash as pinning SHA-1, and a trailerField of 2 as
+  // absent. Neither key can sign, so a certificate carrying one is not the one issued for an
+  // rsaEncryption CSR, and a key that cannot sign matches nothing, not even its own bytes.
+  var rsaCsr = await pki.csr.sign({ subject: "pss.example", subjectPublicKey: rsa.spki }, { key: rsa.key });
+  var sha3 = signing.pssRestrictedSpki(rsa.spki, { name: "sha3-256", salt: 32 });
+  var engineCases = [
+    ["a SHA-3-256 restriction", sha3],
+    ["a SHA-3-512 restriction with a salt floor of 20", signing.pssRestrictedSpki(rsa.spki, { name: "sha3-512", salt: 20 })],
+    ["a trailerField of 2", signing.pssRestrictedSpki(rsa.spki, { name: "sha256", salt: 32, trailer: 2 })],
+  ];
+  for (var j = 0; j < engineCases.length; j++) {
+    var tj = fakeTransport(enrollOK([issued(engineCases[j][1], 0x90 + j)]));
+    var gotJ = await codeOf(pki.est.simpleenroll(BASE, rsaCsr, { transport: tj }));
+    check("#30c an rsaEncryption CSR against an issued certificate carrying " + engineCases[j][0] + " -> est/issued-cert-not-found (" + gotJ + ")", gotJ === "est/issued-cert-not-found");
+    check("#30c findIssuedCert agrees for " + engineCases[j][0], pki.est.findIssuedCert([issued(engineCases[j][1], 0xa0 + j)], rsa.spki) === null);
+  }
+  check("#30c findIssuedCert does not match a SHA-3-256 key to its own bytes", pki.est.findIssuedCert([issued(sha3, 0xb0)], sha3) === null);
+  var pss300 = signing.pssRestrictedSpki(rsa.spki, { name: "sha256", salt: 300 });
+  check("#30c findIssuedCert does not match a SHA-256 salt floor of 300 to its own bytes", pki.est.findIssuedCert([issued(pss300, 0xb1)], pss300) === null);
+}
+
 // ---- HTTP Digest authentication (RFC 7616), driven cross-verb over the 401->200 flow ----
 var _crypto = require("crypto");
 function digestParam(header, name) {
@@ -1182,6 +1232,7 @@ async function main() {
   await testAuthScopeAndScheme();
   await testRedirectCredentialScope();
   await testAmbiguousIssued();
+  await testPssRestrictionBinding();
   await testDigestAuth();
   await testCacertsHappy();
   await testEnrollHappy();

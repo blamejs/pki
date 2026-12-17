@@ -25,6 +25,7 @@ var _wait     = require("./wait");
 var _vectors  = require("./vectors");
 var _detached = require("./detached-bytes");
 var _protoIdx = require("./proto-index-stores");
+var _listCap  = require("./caller-list-cap");
 
 module.exports = {
   // Toolkit binding + Node stdlib re-exports for ergonomics.
@@ -46,6 +47,7 @@ module.exports = {
   waitUntilEqual:  _wait.waitUntilEqual,
   passiveObserve:  _wait.passiveObserve,
   withTestTimeout: _wait.withTestTimeout,
+  monotonicNow:    _wait.monotonicNow,
 
   // Shared test vectors / fixtures (real certificates, known-answer OIDs).
   vectors: _vectors,
@@ -59,4 +61,9 @@ module.exports = {
   // the array inherits, which takes the element being appended.
   countIndexStores: _protoIdx.countIndexStores,
   substituteIndex: _protoIdx.substituteIndex,
+
+  // A list of length 2^32-1 holding no element, and the check that a verb refuses one on its count,
+  // with its bad-input code, before it walks it.
+  hugeSparseList:      _listCap.hugeSparseList,
+  checkRefusedOnCount: _listCap.checkRefusedOnCount,
 };

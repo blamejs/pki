@@ -347,6 +347,45 @@ async function testEscapeHatches() {
   // a duplicate opaque (unrecognized) attribute type.
   var op = B.sequence([B.oid("1.2.3.4.5.6.7"), B.set([B.utf8("x")])]);
   check("duplicate opaque attribute type -> attrcert/duplicate-attribute", await codeOf(pki.attrcert.sign(spec({ attributes: [op, op] }), aaOf(aa))) === "attrcert/duplicate-attribute");
+  // a pre-encoded value of a universal type with no DER content check is refused on write, at any depth.
+  var unchecked = [["DATE", "1f1f00"], ["GeneralString holding an escape", "1b011b"],
+    ["ObjectDescriptor holding DELETE", "07017f"], ["VideotexString", "150161"],
+    ["DATE nested in a SEQUENCE", "30031f1f00"]];
+  for (var i = 0; i < unchecked.length; i++) {
+    var attr = B.sequence([B.oid("1.2.3.4.5.6.8"), B.set([B.raw(Buffer.from(unchecked[i][1], "hex"))])]);
+    var got = await codeOf(pki.attrcert.sign(spec({ attributes: [attr] }), aaOf(aa)));
+    check("pre-encoded opaque attribute value of " + unchecked[i][0] + " -> attrcert/bad-input (got " + got + ")",
+      got === "attrcert/bad-input");
+  }
+  // The value the writer refuses is the value the reader refuses: an ASCII GeneralString is written and
+  // read back, and the same certificate with the content swapped for an escape sequence of equal length
+  // is refused by pki.schema.attrcert.parse.
+  var gsAttr = B.sequence([B.oid("1.2.3.4.5.6.8"), B.set([B.raw(Buffer.from("1b03616263", "hex"))])]);
+  var gsDer = await pki.attrcert.sign(spec({ attributes: [gsAttr] }), aaOf(aa));
+  var gsRead = "NO-THROW";
+  try { pki.schema.attrcert.parse(gsDer); } catch (e) { gsRead = e.code; }
+  check("CONTROL pre-encoded attribute value of an ASCII GeneralString is written and read back (got " + gsRead + ")",
+    gsRead === "NO-THROW");
+  var at = Buffer.from(gsDer).indexOf(Buffer.from("1b03616263", "hex"));
+  var escDer = Buffer.from(gsDer);
+  Buffer.from("1b031b2842", "hex").copy(escDer, at);
+  var escRead = "NO-THROW";
+  try { pki.schema.attrcert.parse(escDer); } catch (e) { escRead = e.code; }
+  check("schema.attrcert.parse refuses an attribute value that is a GeneralString holding an escape (got " + escRead + ")",
+    at > 0 && escRead === "attrcert/bad-attribute-values");
+  // The nesting cap is counted from the value on write as on read: an attribute whose value nests 48
+  // levels is written and read back, and one whose value nests 49 is refused.
+  function nestedAttr(levels) {
+    var v = B.utf8("a");
+    for (var k = 0; k < levels; k++) v = B.sequence([v]);
+    return B.sequence([B.oid("1.2.3.4.5.6.8"), B.set([v])]);
+  }
+  var deepCode = "NO-THROW";
+  try { pki.schema.attrcert.parse(await pki.attrcert.sign(spec({ attributes: [nestedAttr(48)] }), aaOf(aa))); }
+  catch (e) { deepCode = e.code; }
+  check("an attribute whose value nests 48 levels is written and read back (got " + deepCode + ")", deepCode === "NO-THROW");
+  var tooDeep = await codeOf(pki.attrcert.sign(spec({ attributes: [nestedAttr(49)] }), aaOf(aa)));
+  check("an attribute whose value nests 49 levels -> attrcert/bad-input (got " + tooDeep + ")", tooDeep === "attrcert/bad-input");
 }
 
 // ---- malformed value shapes (each encoder fails closed with a typed attrcert/*) ---------
@@ -570,7 +609,97 @@ async function testUnknownFieldsRefused() {
 // `dnSpec == null` arm (issuer.name is non-null whenever it is reached); the _extensionValue default
 // (EXT_META pre-validates every key); the `oid.name(x) || x` message fallbacks; and the object-form
 // duplicate-extension guard (distinct EXT_META keys map to distinct OIDs, so they cannot collide).
+// Every list the signer walks is counted first: a walk over a sparse array of length 2^32-1 visits
+// four billion indices.
+async function testCallerListsCappedBeforeWalk() {
+  var aa = makeSigner("ec-p256");
+  var H = helpers.hugeSparseList;
+  var BAD = "attrcert/bad-input";
+  var cases = [
+    ["clearance.classList", { attributes: { clearance: { policyId: "1.2.3.4", classList: H() } } }],
+    ["clearance.securityCategories", { attributes: { clearance: { policyId: "1.2.3.4", securityCategories: H() } } }],
+    ["IetfAttrSyntax values", { attributes: { group: { values: H() } } }],
+    ["the attributes array", { attributes: H() }],
+    ["the extensions array", { extensions: H() }],
+    ["targetInformation", { extensions: { targetInformation: H() } }],
+    ["aaControls.permittedAttrs", { extensions: { aaControls: { permittedAttrs: H() } } }],
+  ];
+  for (var i = 0; i < cases.length; i++) {
+    var over = cases[i][1];
+    await helpers.checkRefusedOnCount("LC" + (i + 1) + ". pki.attrcert.sign " + cases[i][0],
+      function () { return pki.attrcert.sign(spec(over), aaOf(aa)); }, BAD);
+  }
+}
+
+// CVE-2009-2408: a control character in the holder, the issuer name or a target is refused.
+async function testNameControlCharactersRefused() {
+  var aa = makeSigner("ec-p256");
+  var NUL = String.fromCharCode(0), DEL = String.fromCharCode(0x7f);
+  var dir = { directoryName: [{ commonName: "a" + NUL + "b" }] };
+  var holder = await codeOf(pki.attrcert.sign(spec({ holder: { entityName: dir } }), aaOf(aa)));
+  check("NC1. attrcert.sign refuses a holder entityName directoryName holding NUL attrcert/bad-name (got " + holder + ")", holder === "attrcert/bad-name");
+  var issuer = await codeOf(pki.attrcert.sign(spec(), { name: [{ commonName: "AA" + DEL }], publicKey: aa.spki, key: aa.key }));
+  check("NC2. attrcert.sign refuses an issuer name holding DELETE attrcert/bad-name (got " + issuer + ")", issuer === "attrcert/bad-name");
+  var target = await codeOf(pki.attrcert.sign(spec({ extensions: { targetInformation: [{ targetName: dir }] } }), aaOf(aa)));
+  check("NC3. attrcert.sign refuses a targetInformation targetName directoryName holding NUL attrcert/bad-name (got " + target + ")", target === "attrcert/bad-name");
+}
+
+// CVE-2009-2408: a pre-encoded targetInformation or acProxying is read as a SEQUENCE OF Targets, so
+// each target's GeneralName is held to the object form's rule, and an unregistered extension is written
+// as given.
+async function testPreEncodedNameFieldsRefused() {
+  var F = require("../helpers/name-control-fixtures");
+  var aa = makeSigner("ec-p256");
+  var b = asn1.build, gn = F.gn, ext = F.ext;
+  function signed(exts) { return codeOf(pki.attrcert.sign(spec({ extensions: exts }), aaOf(aa))); }
+  var rows = [["targetInformation targetName otherName holding NUL", ext("targetInformation", F.targets(b.explicit(0, gn.otherNameNul)), true)],
+    ["targetInformation targetGroup otherName holding NUL", ext("targetInformation", F.targets(b.explicit(1, gn.otherNameNul)), true)],
+    ["targetInformation targetName directoryName holding NUL", ext("targetInformation", F.targets(b.explicit(0, gn.dirNul)), true)],
+    ["acProxying targetName otherName holding NUL", ext("acProxying", F.targets(b.explicit(0, gn.otherNameNul)), true)],
+    ["authorityInfoAccess accessLocation otherName holding NUL", ext("authorityInfoAccess", F.accessDescriptions(F.O("ocsp"), gn.otherNameNul))]];
+  for (var i = 0; i < rows.length; i++) {
+    var got = await signed([rows[i][1]]);
+    check("PN1. attrcert.sign refuses a pre-encoded " + rows[i][0] + " attrcert/bad-input (got " + got + ")", got === "attrcert/bad-input");
+  }
+  check("PN2. CONTROL attrcert.sign writes a pre-encoded targetInformation of plain text",
+    (await signed([ext("targetInformation", F.targets(b.explicit(0, gn.uriOk)), true)])) === null);
+  check("PN2. CONTROL attrcert.sign writes an unregistered extension holding [4] wrapping a Name-shaped SEQUENCE with NUL",
+    (await signed([ext("1.3.6.1.4.1.99999.79", b.sequence([gn.dirNul]))])) === null);
+  check("PN1. attrcert.sign refuses a pre-encoded targetInformation targetName x400Address holding NUL attrcert/bad-input",
+    (await signed([ext("targetInformation", F.targets(b.explicit(0, gn.x400SurnameNul)), true)])) === "attrcert/bad-input");
+  // A pre-encoded attribute whose type's syntax carries GeneralNames is read by that syntax, as the
+  // object form writes it.
+  function withAttrs(attrs) { return codeOf(pki.attrcert.sign(spec({ attributes: attrs }), aaOf(aa))); }
+  var roleUri = b.contextPrimitive(6, Buffer.from("urn:role:x", "latin1"));
+  var attrRows = [
+    ["role roleAuthority directoryName holding NUL", F.attribute("role", F.roleSyntax([gn.dirNul], roleUri))],
+    ["role roleAuthority otherName holding NUL", F.attribute("role", F.roleSyntax([gn.otherNameNul], roleUri))],
+    ["group policyAuthority directoryName holding NUL", F.attribute("group", F.ietfAttrSyntax([gn.dirNul], [b.utf8("g")]))],
+    ["group UTF8String value holding NUL", F.attribute("group", F.ietfAttrSyntax(null, [b.utf8("g" + F.NUL)]))],
+    ["chargingIdentity policyAuthority otherName holding NUL", F.attribute("chargingIdentity", F.ietfAttrSyntax([gn.otherNameNul], [b.utf8("c")]))],
+    ["accessIdentity service otherName holding NUL", F.attribute("accessIdentity", F.svceAuthInfo(gn.otherNameNul, gn.dirOk))],
+    ["accessIdentity ident directoryName holding NUL", F.attribute("accessIdentity", F.svceAuthInfo(gn.uriOk, gn.dirNul))],
+    ["authenticationInfo ident x400Address holding NUL", F.attribute("authenticationInfo", F.svceAuthInfo(gn.uriOk, gn.x400SurnameNul))]];
+  for (var a = 0; a < attrRows.length; a++) {
+    var ag = await withAttrs([attrRows[a][1]]);
+    check("PN3. attrcert.sign refuses a pre-encoded " + attrRows[a][0] + " attrcert/bad-input (got " + ag + ")", ag === "attrcert/bad-input");
+  }
+  var cleanAttrs = await withAttrs([F.attribute("role", F.roleSyntax([gn.dirOk], roleUri)),
+    F.attribute("group", F.ietfAttrSyntax([gn.uriOk], [b.utf8("g"), b.octetString(Buffer.from([0, 1, 0x1b]))])),
+    F.attribute("accessIdentity", F.svceAuthInfo(gn.uriOk, gn.dirOk))]);
+  check("PN3. CONTROL attrcert.sign writes pre-encoded role, group and accessIdentity attributes of plain text, a binary octets value included (got " + cleanAttrs + ")",
+    cleanAttrs === null);
+  // The object form holds an IetfAttrSyntax string value to the same rule.
+  var objString = await withAttrs({ group: { values: [{ string: "g" + F.NUL }] } });
+  check("PN4. attrcert.sign refuses an object-form group string value holding NUL attrcert/bad-input (got " + objString + ")", objString === "attrcert/bad-input");
+  check("PN4. CONTROL attrcert.sign writes an object-form group string value of plain text",
+    (await withAttrs({ group: { values: [{ string: "g" }] } })) === null);
+}
+
 async function main() {
+  await testNameControlCharactersRefused();
+  await testPreEncodedNameFieldsRefused();
+  await testCallerListsCappedBeforeWalk();
   await testRoundTrip();
   await testPemOutput();
   await testVersionBareInteger();
