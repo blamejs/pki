@@ -242,6 +242,68 @@ function run() {
     pki.schema.detectFormat(riResp) === "ocsp-response");
   check("L3 PIN the format registry is unchanged by the feature",
     pki.schema.all().length === 15 && pki.schema.all().indexOf("ocsp-response") !== -1);
+  return testOpenValuesStrictDerEveryFormat();
+}
+
+// Every SEQUENCE { OBJECT IDENTIFIER, value } in a format's own structure is an AlgorithmIdentifier,
+// an AttributeTypeAndValue or an Attribute whose value is an open type. Wherever a parser accepts a
+// DER value of some universal type at such a position, it must refuse a non-DER value of the same
+// type there, since every one of these structures is DER throughout. The positions are found by
+// shape over each fixture rather than listed, so a format module that reads an open type without
+// the strict check is reached without being named here.
+async function testOpenValuesStrictDerEveryFormat() {
+  var surgery = require("../helpers/der-surgery");
+  var SHAPES = [
+    ["BOOLEAN", "0101ff", "010101"],
+    ["INTEGER", "020101", "02020001"],
+    ["OBJECT IDENTIFIER", "06012a", "060181"],
+    ["SET", "3106020101020102", "3106020102020101"],
+  ];
+  function pairPositions(der) {
+    var out = [], i = 0;
+    surgery.patch(der, function (n) {
+      var k = n.children;
+      if (n.constructed && n.tagClass === "universal" && n.tagNumber === pki.asn1.TAGS.SEQUENCE && k.length === 2 &&
+          k[0].tagClass === "universal" && k[0].tagNumber === pki.asn1.TAGS.OBJECT_IDENTIFIER) out.push(i);
+      i++;
+      return undefined;
+    });
+    return out;
+  }
+  function withValueAt(der, idx, tlv) {
+    var i = 0;
+    return surgery.patch(der, function (n) {
+      var me = i++;
+      return me === idx ? b.sequence([Buffer.from(n.children[0].bytes), tlv]) : undefined;
+    });
+  }
+  var pair = await pki.key.generate({ name: "ECDSA", namedCurve: "P-256" });
+  var spki = await pki.key.export(pair.publicKey);
+  var csr = Buffer.from(await pki.csr.sign({ subject: "example.org", subjectPublicKey: spki }, { key: pair.privateKey }));
+  var p8 = Buffer.from(await pki.key.export(pair.privateKey));
+  var certPem = fs.readFileSync(path.join(__dirname, "..", "fixtures", "pkijs-selfsigned-ec.pem"), "utf8");
+  var FIXTURES = [
+    ["x509", pki.schema.x509.parse, pki.schema.x509.pemDecode(certPem, "CERTIFICATE")],
+    ["crl", pki.schema.crl.parse, crlDer()],
+    ["csr", pki.schema.csr.parse, csr],
+    ["pkcs8", pki.schema.pkcs8.parse, p8],
+    ["cms", pki.schema.cms.parse, fs.readFileSync(path.join(__dirname, "..", "fixtures", "cms", "rsa-nocerts.p7s"))],
+  ];
+  FIXTURES.forEach(function (f) {
+    var name = f[0], parse = f[1], der = f[2];
+    check("CONTROL: the " + name + " fixture parses", code(function () { parse(der); }) === "NO-THROW");
+    var reached = 0;
+    pairPositions(der).forEach(function (idx) {
+      SHAPES.forEach(function (s) {
+        if (code(function () { parse(withValueAt(der, idx, Buffer.from(s[1], "hex"))); }) !== "NO-THROW") return;
+        reached++;
+        var got = code(function () { parse(withValueAt(der, idx, Buffer.from(s[2], "hex"))); });
+        check(name + ": a non-DER " + s[0] + " at the open value of node " + idx + " is refused (got " + got + ")",
+          got !== "NO-THROW" && got.indexOf("RAW:") !== 0);
+      });
+    });
+    check(name + ": the sweep reached at least one open value", reached > 0);
+  });
 }
 
 module.exports = { run: run };

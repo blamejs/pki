@@ -301,11 +301,13 @@ function run() {
     threw(function () {
       guard.identifier.refuseAccessorFields(subject, shrinking([2, 0]), E, "x/bad", "the options");
     }) === "Error");
-  check("52. and one whose length is an object is refused rather than coerced",
-    threw(function () {
-      guard.identifier.refuseAccessorFields(subject, shrinking([{ valueOf: function () { return 2; } }]),
-        E, "x/bad", "the options");
-    }) === "TypeError");
+  var objLenErr = null;
+  try {
+    guard.identifier.refuseAccessorFields(subject, shrinking([{ valueOf: function () { return 2; } }]),
+      E, "x/bad", "the options");
+  } catch (e52) { objLenErr = e52; }
+  check("52. and one whose length is an object is refused with the caller's code rather than coerced",
+    objLenErr !== null && objLenErr.code === "x/bad");
   /* CONTROL: a plain names list still reaches the accessor and still refuses it, so the two checks
      above are about the count rather than about the subject. */
   check("53. CONTROL a plain names list refuses the accessor it names",
@@ -391,6 +393,150 @@ function run() {
       threw(function () { guard.list.removeAt(["a"], -1); }) === "RangeError");
   check("66. removeAt refuses a receiver that is not an array",
     threw(function () { guard.list.removeAt({ 0: "a", length: 1 }, 0); }) === "TypeError");
+
+  // copyUpTo: the count is read once and a list above `max` answers null before any element is read.
+  function cuE(code, msg, cause) { var e = new RangeError(msg); e.code = code; e.cause = cause; return e; }
+  function cu(l, max) { return guard.list.copyUpTo(l, max, cuE, "test/bad-list", "the list"); }
+  function cuCode(fn) { try { fn(); return null; } catch (e) { return e.code || e.constructor.name; } }
+  var cuReads = 0, cuLengthReads = 0;
+  var cuProxy = new Proxy(["a", "b", "c"], {
+    get: function (t, k, r) {
+      if (k === "length") cuLengthReads++;
+      else if (typeof k === "string" && String(Number(k)) === k) cuReads++;
+      return Reflect.get(t, k, r);
+    },
+    getOwnPropertyDescriptor: function (t, k) {
+      if (typeof k === "string" && String(Number(k)) === k) cuReads++;
+      return Reflect.getOwnPropertyDescriptor(t, k);
+    },
+  });
+  check("67. copyUpTo answers null above max with no element read and one length read (" + cuReads + ", " + cuLengthReads + ")",
+    cu(cuProxy, 2) === null && cuReads === 0 && cuLengthReads === 1);
+  var cuHuge = []; cuHuge.length = 4294967295;
+  var cuT0 = helpers.monotonicNow();
+  check("68. copyUpTo answers null for a sparse list of length 2^32-1 at once",
+    cu(cuHuge, 32) === null && helpers.monotonicNow() - cuT0 < 1000);
+  var cuCopy = cu(["x", "y"], 2);
+  check("69. copyUpTo copies a list at the cap into a fresh array",
+    Array.isArray(cuCopy) && cuCopy.length === 2 && cuCopy[0] === "x" && cuCopy[1] === "y");
+  Array.prototype[0] = "inherited";
+  var cuHoled;
+  try { cuHoled = cu(sparseWithHole(), 2); }
+  finally { delete Array.prototype[0]; }
+  check("70. copyUpTo reads a hole as undefined, never from the prototype",
+    cuHoled.length === 2 && Object.prototype.hasOwnProperty.call(cuHoled, 0) && cuHoled[0] === undefined && cuHoled[1] === "real");
+  var cuGetterCalls = 0, cuAcc = [];
+  Object.defineProperty(cuAcc, 0, { get: function () { cuGetterCalls++; return "g"; }, enumerable: true, configurable: true });
+  var cuAccCopy = cu(cuAcc, 1);
+  check("71. copyUpTo calls an own element accessor once and copies its value as data",
+    cuGetterCalls === 1 && Object.getOwnPropertyDescriptor(cuAccCopy, 0).value === "g");
+  check("72. copyUpTo refuses a receiver that is not an array with the caller's code, and a max that is not a non-negative integer",
+    cuCode(function () { cu({ length: 0 }, 1); }) === "test/bad-list" &&
+      threw(function () { cu([], -1); }) === "TypeError" &&
+      threw(function () { cu([], 1.5); }) === "TypeError" &&
+      threw(function () { cu([], "2"); }) === "TypeError" &&
+      threw(function () { guard.list.copyUpTo([], 1); }) === "TypeError");
+  function cuLying(len) {
+    return new Proxy(["a"], { get: function (t, k, r) {
+      if (k === "length") { if (len === "throw") throw new Error("length read"); return len; }
+      return Reflect.get(t, k, r);
+    } });
+  }
+  var cuLies = [-1, "3", 1.5, Math.pow(2, 53), "throw"];
+  var cuLieCodes = cuLies.map(function (len) { return cuCode(function () { cu(cuLying(len), 32); }); });
+  check("73. copyUpTo refuses a length that is not a non-negative integer, or a length read that throws, with the caller's code (" +
+    cuLieCodes.join(",") + ")", cuLieCodes.every(function (c) { return c === "test/bad-list"; }));
+  var cuThrowing = [];
+  Object.defineProperty(cuThrowing, 0, { get: function () { throw new Error("member read"); }, enumerable: true, configurable: true });
+  check("74. copyUpTo refuses a member read that throws with the caller's code",
+    cuCode(function () { cu(cuThrowing, 1); }) === "test/bad-list");
+
+  // Every helper that reads a caller's count takes (E, code, label) and refuses a length that is not
+  // a non-negative safe integer, or a length read that throws, with the caller's typed error.
+  var typedForms = {
+    count: function (l) { return guard.list.count(l, "test", cuE, "test/bad-list", "the list"); },
+    append: function (l) { return guard.list.append(l, "v", cuE, "test/bad-list", "the list"); },
+    contains: function (l) { return guard.list.contains(l, "v", cuE, "test/bad-list", "the list"); },
+    containsAll: function (l) { return guard.list.containsAll(["a"], l, cuE, "test/bad-list", "the list"); },
+    anyMatches: function (l) { return guard.list.anyMatches(l, function () { return false; }, cuE, "test/bad-list", "the list"); },
+    allMatch: function (l) { return guard.list.allMatch(l, function () { return true; }, cuE, "test/bad-list", "the list"); },
+    firstMatch: function (l) { return guard.list.firstMatch(l, function () { return false; }, cuE, "test/bad-list", "the list"); },
+    removeAt: function (l) { return guard.list.removeAt(l, 0, cuE, "test/bad-list", "the list"); },
+    snapshot: function (l) { return guard.list.snapshot(l, cuE, "test/bad-list", "the list"); },
+    sortedCopy: function (l) { return guard.list.sortedCopy(l, function () { return 0; }, cuE, "test/bad-list", "the list"); },
+    copyMap: function (l) { return guard.list.copyMap(l, function (x) { return x; }, undefined, cuE, "test/bad-list", "the list"); },
+  };
+  Object.keys(typedForms).forEach(function (name) {
+    var codes = cuLies.map(function (len) { return cuCode(function () { typedForms[name](cuLying(len)); }); });
+    check("75. guard.list." + name + " refuses a lying length with the caller's code (" + codes.join(",") + ")",
+      codes.every(function (c) { return c === "test/bad-list"; }));
+  });
+  check("76. the array-only helpers refuse a non-array receiver with the caller's code",
+    ["append", "removeAt", "snapshot", "sortedCopy", "copyMap"].every(function (name) {
+      return cuCode(function () { typedForms[name]({ length: 1, 0: "a" }); }) === "test/bad-list";
+    }));
+  check("77. a helper handed an error form that is not (factory, code string, label string) throws TypeError",
+    threw(function () { guard.list.snapshot([], cuE); }) === "TypeError" &&
+      threw(function () { guard.list.copyMap([], function (x) { return x; }, undefined, "E", "c", "l"); }) === "TypeError");
+  check("78. the typed form answers like the untyped one on an honest list",
+    guard.list.contains(["a", "v"], "v", cuE, "test/bad-list", "the list") === true &&
+      guard.list.snapshot(["a"], cuE, "test/bad-list", "the list")[0] === "a" &&
+      guard.list.copyMap([1, 2], function (x) { return x * 2; }, undefined, cuE, "test/bad-list", "the list")[1] === 4);
+
+  // A caller's list is refused on its count before any element is read. A counting Proxy shows that
+  // no index is read above the ceiling, and the sparse 2^32-1 list is refused without the four billion
+  // reads a copy of it would run.
+  var capMax = require("../../lib/constants").LIMITS.CALLER_LIST_MAX_ENTRIES;
+  function overCap(len) {
+    var reads = { n: 0 };
+    var a = []; a.length = len;
+    return { reads: reads, list: new Proxy(a, { getOwnPropertyDescriptor: function (t, k) { if (k !== "length") reads.n += 1; return Reflect.getOwnPropertyDescriptor(t, k); },
+      get: function (t, k, r) { if (k !== "length") reads.n += 1; return Reflect.get(t, k, r); } }) };
+  }
+  ["snapshot", "copyMap"].forEach(function (name) {
+    var p = overCap(capMax + 1);
+    var c1 = cuCode(function () { typedForms[name](p.list); });
+    check("79. guard.list." + name + " refuses a caller's list one over CALLER_LIST_MAX_ENTRIES with no element read (" + c1 + ", " + p.reads.n + " reads)",
+      c1 === "test/bad-list" && p.reads.n === 0);
+    var huge = []; huge.length = 4294967295;
+    var t0 = helpers.monotonicNow();
+    var c2 = cuCode(function () { typedForms[name](huge); });
+    var ms = helpers.monotonicNow() - t0;
+    check("80. guard.list." + name + " refuses a sparse caller's list of length 2^32-1 in under a second (" + c2 + ", " + ms + " ms)",
+      c2 === "test/bad-list" && ms < 1000);
+    var atCap = []; atCap.length = capMax;
+    check("81. guard.list." + name + " copies a caller's list at CALLER_LIST_MAX_ENTRIES", typedForms[name](atCap).length === capMax);
+  });
+
+  // Every copy reads an element as the list's OWN property. A hole reaches the callback as undefined,
+  // never as a value installed at that index on Array.prototype, and an own accessor runs once.
+  ["snapshot", "copyMap"].forEach(function (name) {
+    Array.prototype[0] = "inherited";
+    var holed;
+    try { holed = typedForms[name](sparseWithHole()); }
+    finally { delete Array.prototype[0]; }
+    check("82. guard.list." + name + " reads a hole as undefined, never from the prototype",
+      holed.length === 2 && Object.prototype.hasOwnProperty.call(holed, 0) && holed[0] === undefined && holed[1] === "real");
+    var calls = 0, acc = [];
+    Object.defineProperty(acc, 0, { get: function () { calls++; return "g"; }, enumerable: true, configurable: true });
+    var accCopy = typedForms[name](acc);
+    check("83. guard.list." + name + " calls an own element accessor once and copies its value as data",
+      calls === 1 && Object.getOwnPropertyDescriptor(accCopy, 0).value === "g");
+  });
+
+  // copyMap with a typed error form refuses an element read that throws with the caller's code, as
+  // copyUpTo does, and runs the callback on each element before the next slot is read.
+  var throwingSlot = ["a"];
+  Object.defineProperty(throwingSlot, 1, { get: function () { throw new Error("getter detail"); }, enumerable: true, configurable: true });
+  var throwCode = cuCode(function () { typedForms.copyMap(throwingSlot); });
+  check("84. guard.list.copyMap refuses an element read that throws with the caller's code (" + throwCode + ")",
+    throwCode === "test/bad-list");
+  var order = [];
+  var orderList = ["a"];
+  Object.defineProperty(orderList, 1, { get: function () { order.push("read 1"); return "b"; }, enumerable: true, configurable: true });
+  guard.list.copyMap(orderList, function (v, i) { order.push("fn " + i); return v; }, undefined, cuE, "test/bad-list", "the list");
+  check("85. guard.list.copyMap runs the callback on element 0 before element 1 is read (" + order.join(", ") + ")",
+    order.join("|") === "fn 0|read 1|fn 1");
 
   console.log("CHECKS " + helpers.getChecks());
 }

@@ -39,6 +39,12 @@ async function* _hostileChunks(parts) {
 async function run() {
   var rsa = makeRecipient("rsa"), ec = makeRecipient("ec-p256"), mkem = makeRecipient("ml-kem-768");
 
+  // ---- the recipient list is counted before it is walked: a walk over a sparse array of length 2^32-1
+  // visits four billion indices ----
+  await helpers.checkRefusedOnCount("LC1. pki.cms.encrypt recipients", function () {
+    return pki.cms.encrypt(MSG, helpers.hugeSparseList(), { contentEncryptionAlgorithm: "aes-256-cbc" });
+  }, "cms/bad-input");
+
   // ---- version algorithm cells (M1): the parser's version<->contents rule is the witness ----
   var v0 = pki.schema.cms.parse(await pki.cms.encrypt(MSG, [{ cert: rsa.cert }], { contentEncryptionAlgorithm: "aes-256-cbc" }));
   check("all-ktri-IAS EnvelopedData -> version 0", v0.version === 0);
@@ -520,7 +526,34 @@ async function run() {
   check("CF5: a replaced hash update cannot choose the content the message digest covers (" +
     hashVerdict + ")", hashVerdict === "content-intact");
 
+  await testNameControlCharacters();
   console.log("CHECKS " + helpers.getChecks());
+}
+
+/** CVE-2009-2408: an authenticated attribute value and the issuer an IssuerAndSerialNumber recipient
+ *  identifier copies out of the recipient certificate are held to the rule a builder applies to a Name. */
+async function testNameControlCharacters() {
+  var F = require("../helpers/name-control-fixtures"), nc = require("node:crypto");
+  var rsa = makeRecipient("rsa");
+  var nulName = F.nameOf(b.utf8("a" + F.NUL + "b"));
+  var authNul = await codeOf(function () { return pki.cms.encrypt(MSG, [{ cert: rsa.cert }], { authAttrs: [F.attribute("1.3.6.1.4.1.99999.9.3", nulName)] }); });
+  check("NC1. AuthEnvelopedData authAttrs whose value is a Name holding NUL -> cms/bad-input (got " + authNul + ")", authNul === "cms/bad-input");
+  var authRole = await codeOf(function () { return pki.cms.encrypt(MSG, [{ cert: rsa.cert }], { authAttrs: [F.attribute("role", F.roleSyntax(null, F.gn.dnsNul))] }); });
+  check("NC2. AuthEnvelopedData authAttrs whose role dNSName holds NUL -> cms/bad-input (got " + authRole + ")", authRole === "cms/bad-input");
+  var authOk = await codeOf(function () { return pki.cms.encrypt(MSG, [{ cert: rsa.cert }], { authAttrs: [F.attribute("1.3.6.1.4.1.99999.9.3", F.nameOf(b.utf8("ok")))] }); });
+  check("NC3. CONTROL the same authAttrs holding plain text encrypt (got " + authOk + ")", authOk === "NO-THROW");
+  var issuerKp = nc.generateKeyPairSync("ed25519");
+  function recipientCert(kind, issuerName) {
+    var kp = kind === "rsa" ? nc.generateKeyPairSync("rsa", { modulusLength: 2048 }) : nc.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    return signing.rawSignedCert({ subject: "rcpt", issuerName: issuerName, spki: kp.publicKey.export({ format: "der", type: "spki" }),
+      issuerKey: issuerKp.privateKey, exts: [signing.keyUsageExt(kind === "rsa" ? "keyEncipherment" : "keyAgreement")] });
+  }
+  var ktri = await codeOf(function () { return pki.cms.encrypt(MSG, [{ cert: recipientCert("rsa", nulName) }], {}); });
+  check("NC4. a key-transport recipient whose certificate issuer holds NUL -> cms/bad-name (got " + ktri + ")", ktri === "cms/bad-name");
+  var kari = await codeOf(function () { return pki.cms.encrypt(MSG, [{ cert: recipientCert("ec", nulName) }], {}); });
+  check("NC5. a key-agreement recipient whose certificate issuer holds NUL -> cms/bad-name (got " + kari + ")", kari === "cms/bad-name");
+  var ridOk = await codeOf(function () { return pki.cms.encrypt(MSG, [{ cert: recipientCert("rsa", F.nameOf(b.utf8("ok"))) }, { cert: recipientCert("ec", F.nameOf(b.utf8("ok"))) }], {}); });
+  check("NC6. CONTROL the same recipients with a plain issuer encrypt (got " + ridOk + ")", ridOk === "NO-THROW");
 }
 
 module.exports = { run: run };

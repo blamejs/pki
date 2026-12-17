@@ -847,6 +847,7 @@ function run() {
   testMlKemCertificates();
   testOidArcCountBound();
   testExplicitEcParametersRefused();
+  testOpenValuesAreStrictDer();
 }
 
 // A format parser took no options, so the DER size and depth bounds were fixed at the
@@ -1002,17 +1003,16 @@ function testMlKemCertificates() {
   check("ML-KEM SPKI with NULL parameters -> rejected by the shared algorithmIdentifier choke point",
     code(function () { pki.schema.x509.parse(badCert); }) !== "NO-THROW");
 
-  // DISTINGUISHED-NAME IDENTITY: RFC 5280 sec. 7.1 name comparison folds the DirectoryString family together,
-  // so an attribute value read as a plain string enters that identity class -- the class guard.name.dnEqual
-  // decides name chaining, revocation-issuer matching and name constraints on. A NumericString is NOT a
-  // DirectoryString type, so it must NOT canonicalize to the same string as a PrintableString/UTF8String value
-  // with the same characters; it keeps the RFC 4514 hex form. (Admitting it to the shared string reader once
-  // widened this silently across the whole toolkit.)
+  // DISTINGUISHED-NAME IDENTITY: RFC 5280 sec. 7.1 compares names after the RFC 4518 preparation, whose
+  // first step (sec. 2.1) transcodes every character string to Unicode. A NumericString value is a character
+  // string, so it is rendered as its text and compares by that text, the way an IA5String value already does.
+  // The shared
+  // string reader (asn1.read.string) still refuses NumericString; only the AttributeValue reader admits it.
   var dnB = pki.asn1.build, dnO = pki.oid.byName;
-  function dnCertWith(valueTlv) {
+  function dnCertWith(valueTlv, typeOid) {
     var sk = signing.makeSigner("ec-p256");
     var pt = pki.asn1.read.bitString(pki.asn1.decode(sk.spki).children[1]).bytes;
-    var nm = dnB.sequence([dnB.set([dnB.sequence([dnB.oid(dnO("commonName")), valueTlv])])]);
+    var nm = dnB.sequence([dnB.set([dnB.sequence([dnB.oid(typeOid || dnO("commonName")), valueTlv])])]);
     var alg = dnB.sequence([dnB.oid(dnO("ecdsaWithSHA256"))]);
     var tbs = dnB.sequence([dnB.explicit(0, dnB.integer(2n)), dnB.integer(1n), alg, nm,
       dnB.sequence([dnB.utcTime(new Date("2026-01-01T00:00:00Z")), dnB.utcTime(new Date("2027-01-01T00:00:00Z"))]), nm,
@@ -1024,19 +1024,231 @@ function testMlKemCertificates() {
   var dnPrintable = pki.schema.x509.parse(dnCertWith(dnB.printable("123"))).subject;
   var dnNumeric = pki.schema.x509.parse(dnCertWith(numTlv)).subject;
   var dnUtf8 = pki.schema.x509.parse(dnCertWith(dnB.utf8("123"))).subject;
-  check("a NumericString attribute value does NOT share DN identity with a PrintableString one",
-    guard.name.dnEqual(dnPrintable.rdns, dnNumeric.rdns, errors.CertificateError, "x509/bad-name", "dn") === false);
-  check("a NumericString attribute value keeps its RFC 4514 hex form, not a plain string",
-    dnNumeric.dn === "CN=#1203313233" && dnPrintable.dn === "CN=123");
-  // Falling to the opaque hex form must not mean skipping validation: the type has its own strict reader, so a
-  // value outside its alphabet is malformed DER and is refused rather than rendered as opaque bytes.
+  // A commonName in a NumericString, IA5String or VisibleString is given as its text, the one form
+  // pki.x509.parseDn reads back: the name builder writes a commonName only as a DirectoryString
+  // (RFC 5280 App. A.1) and refuses #hex of any other string type.
+  var dnIa5 = pki.schema.x509.parse(dnCertWith(dnB.ia5("123"))).subject;
+  var dnVisible = pki.schema.x509.parse(dnCertWith(
+    pki.asn1.encode(0x00, false, pki.asn1.TAGS.VISIBLE_STRING, Buffer.from("123", "latin1")))).subject;
+  check("a commonName in a NumericString, IA5String or VisibleString is given as its text (" +
+    dnNumeric.dn + ", " + dnIa5.dn + ", " + dnVisible.dn + ")",
+    dnNumeric.dn === "CN=123" && dnIa5.dn === "CN=123" && dnVisible.dn === "CN=123" && dnPrintable.dn === "CN=123");
+  [dnNumeric, dnIa5, dnVisible].forEach(function (s, i) {
+    check("pki.x509.parseDn reads the dn string of a commonName in a " + ["NumericString", "IA5String", "VisibleString"][i] +
+      " (" + code(function () { pki.x509.parseDn(s.dn); }) + ")", code(function () { pki.x509.parseDn(s.dn); }) === "NO-THROW");
+  });
+  check("a NumericString commonName compares equal to a PrintableString value with the same text",
+    guard.name.dnEqual(dnPrintable.rdns, dnNumeric.rdns, errors.CertificateError, "x509/bad-name", "dn") === true);
+  var dnNumericOther = pki.schema.x509.parse(dnCertWith(
+    pki.asn1.encode(0x00, false, pki.asn1.TAGS.NUMERIC_STRING, Buffer.from("124", "latin1")))).subject;
+  check("CONTROL: NumericString values with different digits do not compare equal",
+    guard.name.dnEqual(dnNumeric.rdns, dnNumericOther.rdns, errors.CertificateError, "x509/bad-name", "dn") === false);
+  // The type has its own strict reader, so a value outside its alphabet is refused.
   var numBad = pki.asn1.encode(0x00, false, pki.asn1.TAGS.NUMERIC_STRING, Buffer.from("12@4", "latin1"));
-  check("a malformed NumericString attribute value is rejected, not rendered as opaque hex",
+  check("a malformed NumericString attribute value is rejected",
     code(function () { pki.schema.x509.parse(dnCertWith(numBad)); }) === "x509/bad-atv");
-  check("a valid NumericString attribute value is still accepted in its type-distinct hex form",
-    dnNumeric.dn === "CN=#1203313233");
   check("PrintableString and UTF8String DO still share DN identity (RFC 5280 sec. 7.1)",
     guard.name.dnEqual(dnPrintable.rdns, dnUtf8.rdns, errors.CertificateError, "x509/bad-name", "dn") === true);
+
+  // X.520 gives x121Address (2.5.4.24) and internationalISDNNumber (2.5.4.25) numericStringMatch, and
+  // RFC 4518 sec. 2.6.2 removes every space for that rule, where the caseIgnoreMatch preparation of
+  // sec. 2.6.1 only collapses inner runs and trims the ends.
+  function numStr(s) { return pki.asn1.encode(0x00, false, pki.asn1.TAGS.NUMERIC_STRING, Buffer.from(s, "latin1")); }
+  function subjectOf(valueTlv, typeOid) { return pki.schema.x509.parse(dnCertWith(valueTlv, typeOid)).subject; }
+  function nameEq(x, y) { return guard.name.dnEqual(x.rdns, y.rdns, errors.CertificateError, "x509/bad-name", "dn"); }
+  ["2.5.4.24", "2.5.4.25"].forEach(function (t) {
+    var spaced = subjectOf(numStr("1 23"), t), packed = subjectOf(numStr("123"), t);
+    check(t + ": NumericString values differing only in spaces compare equal (RFC 4518 sec. 2.6.2)", nameEq(spaced, packed) === true);
+    check(t + ": a spaced PrintableString value compares equal to the packed NumericString value",
+      nameEq(subjectOf(dnB.printable(" 1  2 3 "), t), packed) === true);
+    check(t + ": the value is still surfaced as its own text", spaced.rdns[0][0].value === "1 23");
+    check("CONTROL " + t + ": different digits still compare unequal", nameEq(spaced, subjectOf(numStr("124"), t)) === false);
+  });
+  check("CONTROL: a commonName keeps its inner space under the caseIgnoreMatch preparation",
+    nameEq(subjectOf(dnB.printable("1 23")), subjectOf(dnB.printable("123"))) === false);
+  // The registry names both types, so RFC 4514 sec. 3 lets the string form write the value as text.
+  check("x121Address and internationalISDNNumber are registry names",
+    dnO("x121Address") === "2.5.4.24" && dnO("internationalISDNNumber") === "2.5.4.25");
+  check("an x121Address value is written under its name in the string form",
+    subjectOf(numStr("123"), "2.5.4.24").dn === "x121Address=123" &&
+    subjectOf(numStr("123"), "2.5.4.25").dn === "internationalISDNNumber=123");
+}
+
+// An AlgorithmIdentifier's parameters and an AttributeValue are open types (RFC 5280 sec. 4.1.1.2,
+// sec. 4.1.2.4), and the certificate is DER throughout (RFC 5280 sec. 4.1, X.690 sec. 10-11), so a
+// value the field carries is held to the same encoding rules as every typed field. The fixtures are
+// the differential oracle's seed corpus, where each shape was first found.
+function testOpenValuesAreStrictDer() {
+  var fs = require("fs");
+  var path = require("path");
+  var seedDir = path.join(__dirname, "..", "..", "fuzz", "x509-node-oracle_seed_corpus");
+  function seed(name) { return fs.readFileSync(path.join(seedDir, name)); }
+  function refusal(der) {
+    try { pki.schema.x509.parse(der); return { code: "NO-THROW", cause: null }; }
+    catch (e) { return { code: e.code, cause: e.cause && e.cause.code }; }
+  }
+  var oidTrunc = refusal(seed("edge-spkiParamsOidTruncated.der"));
+  check("SPKI parameters holding an OID that ends inside a subidentifier -> x509/bad-algorithm-parameters",
+    oidTrunc.code === "x509/bad-algorithm-parameters");
+  var bool01 = refusal(seed("edge-sigAlgParamsBool01.der"));
+  check("signature AlgorithmIdentifier parameters BOOLEAN 01 -> x509/bad-algorithm-parameters",
+    bool01.code === "x509/bad-algorithm-parameters");
+  check("the BOOLEAN 01 refusal carries the codec's reason as its cause (X.690 sec. 11.1)",
+    bool01.cause === "asn1/bad-boolean");
+  var atvBool = refusal(seed("edge-issuerAtvBooleanLong.der"));
+  check("an issuer AttributeValue BOOLEAN of eleven octets -> x509/bad-atv", atvBool.code === "x509/bad-atv");
+  var atvInt = refusal(seed("edge-subjectAtvIntegerNonMinimal.der"));
+  check("a subject AttributeValue INTEGER with a redundant leading octet -> x509/bad-atv", atvInt.code === "x509/bad-atv");
+  check("the non-minimal INTEGER refusal carries the codec's reason as its cause (X.690 sec. 8.3.2)",
+    atvInt.cause === "asn1/non-minimal-integer");
+
+  // Each refused shape beside its DER control at the same position: the control must parse.
+  var b = pki.asn1.build;
+  var base = pki.asn1.decode(pki.schema.x509.pemDecode(vectors.CERT_EC_PEM, "CERTIFICATE"));
+  var tbsKids = base.children[0].children.map(function (c) { return Buffer.from(c.bytes); });
+  function withSigParams(paramsTlv) {
+    var alg = b.sequence([b.oid("1.2.3.4"), paramsTlv]);
+    var kids = tbsKids.slice();
+    kids[2] = alg;
+    return b.sequence([b.sequence(kids), alg, Buffer.from(base.children[2].bytes)]);
+  }
+  function withSubjectValue(valueTlv) {
+    var kids = tbsKids.slice();
+    kids[5] = b.sequence([b.set([b.sequence([b.oid("1.2.3.4"), valueTlv])])]);
+    return b.sequence([b.sequence(kids), Buffer.from(base.children[1].bytes), Buffer.from(base.children[2].bytes)]);
+  }
+  var hex = function (h) { return Buffer.from(h, "hex"); };
+  var SHAPES = [
+    ["BOOLEAN", "0101ff", "010101"],
+    ["INTEGER", "020101", "02020001"],
+    ["OBJECT IDENTIFIER", "06012a", "060181"],
+    ["SET", "3106020101020102", "3106020102020101"],
+    ["UTCTime", "170d3236303130313030303030305a", "170d3236313330313030303030305a"],
+    ["BIT STRING", "03020780", "03020781"],
+    ["NULL", "0500", "050100"],
+    // REAL (X.690 sec. 8.5, 11.3): base 2 with an odd mantissa, F = 0 and the fewest octets; NR3
+    // decimal; one of the four special values; plus zero as no content octets.
+    ["REAL base 2 (even mantissa)", "0903800003", "0903800006"],
+    ["REAL base 2 (scale factor)", "0903800003", "0903840003"],
+    ["REAL base 2 (base 8)", "0903800003", "0903900003"],
+    ["REAL base 2 (mantissa leading zero)", "0903800003", "090480000003"],
+    ["REAL base 2 (two-octet exponent 0)", "0903800003", "090481000003"],
+    ["REAL base 2 (exponent leading 0x00)", "090481008003", "09058200008003"],
+    ["REAL base 2 (no mantissa)", "0903c0ff03", "09028000"],
+    ["REAL decimal (trailing mantissa zero)", "090603312e452b30", "09070331302e452b30"],
+    ["REAL decimal (NR1 form)", "090603312e452b30", "09020131"],
+    ["REAL decimal (plus sign on a non-zero exponent)", "09070331322e452d31", "090603312e452b31"],
+    ["REAL special", "090140", "090144"],
+    ["REAL special (trailing octet)", "090143", "09024300"],
+    ["REAL plus zero", "0900", "09020300"],
+    ["RELATIVE-OID", "0d022a03", "0d028001"],
+    ["RELATIVE-OID (truncated)", "0d022a03", "0d0181"],
+    ["EXTERNAL", "280706012a81026162", "280806012aa003010101"],
+    ["EXTERNAL (missing encoding)", "280706012a81026162", "2800"],
+    ["EXTERNAL arbitrary (BIT STRING content)", "280606012a820100", "280506012a8200"],
+    // X.690 sec. 8.18.4 Table 2: every identification puts a direct-reference, an indirect-reference
+    // or both on the wire, so an EXTERNAL carrying neither encodes no value.
+    ["EXTERNAL octet-aligned (no reference)", "280702010581026162", "280481026162"],
+    ["EXTERNAL single-ASN1-type (no reference)", "280b06012a020105a0030101ff", "2805a0030101ff"],
+    ["EXTERNAL arbitrary (no reference)", "280706012a82020080", "280482020080"],
+    ["EXTERNAL descriptor only (no reference)", "280c06012a070361626381026162", "2809070361626381026162"],
+    ["EMBEDDED PDV", "2b08a00381012a820100", "2b08a003850100820100"],
+    ["EMBEDDED PDV (no data-value)", "2b07a0028500820100", "2b04a0028500"],
+    ["CHARACTER STRING", "3d07a0028500820100", "3d07a0028600820100"],
+  ];
+  SHAPES.forEach(function (s) {
+    check("CONTROL: a DER " + s[0] + " as signature parameters parses",
+      code(function () { pki.schema.x509.parse(withSigParams(hex(s[1]))); }) === "NO-THROW");
+    check("a non-DER " + s[0] + " as signature parameters -> x509/bad-algorithm-parameters",
+      code(function () { pki.schema.x509.parse(withSigParams(hex(s[2]))); }) === "x509/bad-algorithm-parameters");
+    check("CONTROL: a DER " + s[0] + " as a subject AttributeValue parses",
+      code(function () { pki.schema.x509.parse(withSubjectValue(hex(s[1]))); }) === "NO-THROW");
+    check("a non-DER " + s[0] + " as a subject AttributeValue -> x509/bad-atv",
+      code(function () { pki.schema.x509.parse(withSubjectValue(hex(s[2]))); }) === "x509/bad-atv");
+  });
+  // GeneralString, GraphicString and ObjectDescriptor start with ASCII designated as G0 (X.690 sec.
+  // 8.23.5.2 Table 3): a value holding only octets 0x20 to 0x7E is canonical (X.690 sec. 11.4) and is
+  // read as #hex. GeneralString also has the C0 set and DELETE in its repertoire, so one holding a
+  // control character is DER in an open field such as signature parameters, and a name refuses it
+  // (CVE-2009-2408); GraphicString and ObjectDescriptor have neither and are refused everywhere. One
+  // holding an escape sequence or an 8-bit octet, and a universal type the toolkit has no DER content
+  // check for, is refused too.
+  [["GeneralString holding SHIFT IN", "1b02610f"], ["GeneralString holding NUL", "1b03610062"],
+    ["GeneralString holding a line feed", "1b02610a"], ["GeneralString holding DELETE", "1b02617f"]].forEach(function (s) {
+    check("a " + s[0] + " as signature parameters parses (open type, not a name)",
+      code(function () { pki.schema.x509.parse(withSigParams(hex(s[1]))); }) === "NO-THROW");
+    // A name holding it parses, as one holding a control character in any string type does, and is
+    // refused where it is compared, as those are.
+    var subj = pki.schema.x509.parse(withSubjectValue(hex(s[1]))).subject;
+    var inName = code(function () {
+      guard.name.dnEqual(subj.rdns, subj.rdns, function (c, m) { return new errors.CertificateError(c, m); }, "x509/bad-name", "dn");
+    });
+    check("a " + s[0] + " in a subject is refused where the name is compared (" + inName + ")", inName === "x509/bad-name");
+  });
+  var OPAQUE = [
+    ["GeneralString", "1b03616263"],
+    ["GraphicString", "1903616263"],
+    ["ObjectDescriptor", "0703616263"],
+    ["GeneralString with a space and a tilde", "1b0461207e62"],
+  ];
+  var UNCHECKED = [
+    ["GeneralString holding an escape sequence", "1b081b061b2842616263"],
+    ["GeneralString holding 8-bit octets", "1b02e9ff"],
+    ["GraphicString holding a line feed", "1902610a"],
+    ["GraphicString holding an escape", "19031b2842"],
+    ["ObjectDescriptor holding DELETE", "0702617f"],
+    ["VideotexString", "1503616263"],
+    ["TIME", "0e0132"],
+    ["OID-IRI", "1f23022f61"],
+    ["RELATIVE-OID-IRI", "1f240161"],
+    ["SEQUENCE holding a GeneralString with an escape", "30051b031b2842"],
+  ];
+  UNCHECKED.forEach(function (s) {
+    check("a " + s[0] + " as signature parameters -> x509/bad-algorithm-parameters",
+      code(function () { pki.schema.x509.parse(withSigParams(hex(s[1]))); }) === "x509/bad-algorithm-parameters");
+    check("a " + s[0] + " as a subject AttributeValue -> x509/bad-atv",
+      code(function () { pki.schema.x509.parse(withSubjectValue(hex(s[1]))); }) === "x509/bad-atv");
+  });
+  // DATE carries a content rule: the X.690 sec. 8.26.2.2 encoding is YYYYMMDD with the hyphens of the
+  // value notation removed. A valid one is read as #hex; one in the hyphenated value notation is refused.
+  check("a DER DATE as signature parameters parses",
+    code(function () { pki.schema.x509.parse(withSigParams(hex("1f1f083230323631323134"))); }) === "NO-THROW");
+  check("a DER DATE subject AttributeValue renders as #hex of its encoding",
+    pki.schema.x509.parse(withSubjectValue(hex("1f1f083230323631323134"))).subject.rdns[0][0].value === "#1f1f083230323631323134");
+  check("a DATE in its hyphenated value notation as signature parameters -> x509/bad-algorithm-parameters",
+    code(function () { pki.schema.x509.parse(withSigParams(hex("1f1f0a323032362d31322d3134"))); }) === "x509/bad-algorithm-parameters");
+  check("a DATE in its hyphenated value notation as a subject AttributeValue -> x509/bad-atv",
+    code(function () { pki.schema.x509.parse(withSubjectValue(hex("1f1f0a323032362d31322d3134"))); }) === "x509/bad-atv");
+  OPAQUE.forEach(function (s) {
+    check("a DER " + s[0] + " as signature parameters parses",
+      code(function () { pki.schema.x509.parse(withSigParams(hex(s[1]))); }) === "NO-THROW");
+    check("a DER " + s[0] + " subject AttributeValue renders as #hex of its encoding",
+      pki.schema.x509.parse(withSubjectValue(hex(s[1]))).subject.rdns[0][0].value === "#" + s[1]);
+  });
+  var consParams = refusal(withSigParams(hex("3b051b03616263")));
+  check("a constructed GeneralString (not DER, X.690 sec. 10.2) as signature parameters is refused (got " +
+    consParams.code + " <- " + consParams.cause + ")",
+    consParams.code !== "NO-THROW" && consParams.cause === "asn1/constructed-primitive-type");
+  var consAtv = refusal(withSubjectValue(hex("3b051b03616263")));
+  check("a constructed GeneralString subject AttributeValue is refused (got " + consAtv.code + " <- " + consAtv.cause + ")",
+    consAtv.code !== "NO-THROW" && consAtv.cause === "asn1/constructed-primitive-type");
+  // A non-DER value nested inside constructed parameters is reached too.
+  check("a non-DER BOOLEAN nested inside SEQUENCE parameters -> x509/bad-algorithm-parameters",
+    code(function () { pki.schema.x509.parse(withSigParams(hex("3006020101010101"))); }) === "x509/bad-algorithm-parameters");
+  check("CONTROL: the same SEQUENCE with BOOLEAN FF parses",
+    code(function () { pki.schema.x509.parse(withSigParams(hex("30060201010101ff"))); }) === "NO-THROW");
+  // A context-tagged value carries no universal type to validate its content against; its
+  // structure is still walked, so a non-DER universal value inside one is refused.
+  check("CONTROL: a context-tagged primitive AttributeValue parses as #hex",
+    pki.schema.x509.parse(withSubjectValue(hex("80026162"))).subject.rdns[0][0].value === "#80026162");
+  check("a non-DER BOOLEAN inside a context-tagged constructed AttributeValue -> x509/bad-atv",
+    code(function () { pki.schema.x509.parse(withSubjectValue(hex("a003010101"))); }) === "x509/bad-atv");
+
+  // NumericString (x121Address, RFC 5280 sec. 4.1.2.4 via X.520) is a character string; its value
+  // is rendered as text, like every other string type the reader accepts.
+  var x121 = pki.schema.x509.parse(seed("edge-x121NumericString.der")).subject;
+  var x121Value = x121.rdns[x121.rdns.length - 1][0].value;
+  check("a NumericString AttributeValue is rendered as its text", x121Value === "00");
 }
 
 module.exports = { run: run };

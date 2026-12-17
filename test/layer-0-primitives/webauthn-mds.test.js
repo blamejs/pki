@@ -36,6 +36,20 @@ async function run() {
   var md = await pki.webauthn.verifyMetadataBlob(base.blob, { rootCertificates: [base.rootDer], time: T });
   check("mds: a signed BLOB anchored to the supplied root verifies", md.no === 42 && md.entries.length === 1 && md.stale === false);
   check("mds: the legalHeader is surfaced, never compared", typeof md.legalHeader === "string");
+  // The root list is counted before its first entry is read.
+  await helpers.checkRefusedOnCount("LC1. pki.webauthn.verifyMetadataBlob opts.rootCertificates", function () {
+    return pki.webauthn.verifyMetadataBlob(base.blob, { rootCertificates: helpers.hugeSparseList(), time: T });
+  }, "webauthn/bad-input");
+  // A hole in the root list is read as absent. A certificate installed at that index on
+  // Array.prototype does not become a trust anchor that the BLOB then chains to.
+  var holedRoots = new Array(1), holeCode;
+  Object.defineProperty(Array.prototype, "0", { value: base.rootDer, writable: true, configurable: true, enumerable: false });
+  try {
+    holeCode = await pki.webauthn.verifyMetadataBlob(base.blob, { rootCertificates: holedRoots, time: T })
+      .then(function () { return "verified"; }, function (e) { return e.code; });
+  } finally { delete Array.prototype[0]; }
+  check("mds: a hole in opts.rootCertificates is refused, not read from Array.prototype (" + holeCode + ")",
+    holeCode === "webauthn/bad-input");
   // The algorithm table is exported and looked up by a name taken from the BLOB header, and the row it
   // returns carries the import and verify parameters the signature is checked under. Freezing the rows
   // is not enough on its own: a row written as an object literal still inherits, so `fromLeaf`

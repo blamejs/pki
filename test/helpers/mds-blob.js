@@ -38,27 +38,7 @@ var SIGN_ALGS = {
   "ML-DSA-87": { gen: { name: "ML-DSA-87" }, sign: { name: "ML-DSA-87" } },
 };
 
-// Re-encode an RSA SPKI under id-RSASSA-PSS (RFC 4055 sec. 1.2): the same key bits, an algorithm
-// identifier that RESTRICTS the key to RSASSA-PSS, and optionally the parameters that pin it to one
-// hash. Node exports every RSA key -- PSS included -- under the generic rsaEncryption OID, so the
-// restricted form a real certificate can carry has to be built rather than generated.
-function pssRestrictedSpki(spki, pinHash) {
-  var ab = pki.asn1.build;
-  var keyBits = pki.asn1.decode(spki).children[1];
-  var algId = [ab.oid(pki.oid.byName("rsassaPss"))];
-  // An RSASSA-PSS-params SEQUENCE that omits hashAlgorithm is NOT an absent restriction: RFC 4055
-  // sec. 3.1 gives that field `DEFAULT sha1Identifier`, so the empty SEQUENCE names SHA-1.
-  if (pinHash === "empty-params") algId.push(ab.sequence([]));
-  else if (pinHash) {
-    var hashAlg = ab.sequence([ab.oid(pki.oid.byName(pinHash.name)), ab.nullValue()]);
-    algId.push(ab.sequence([
-      ab.explicit(0, hashAlg),
-      ab.explicit(1, ab.sequence([ab.oid(pki.oid.byName("mgf1")), hashAlg])),
-      ab.explicit(2, ab.integer(BigInt(pinHash.salt))),
-    ]));
-  }
-  return ab.sequence([ab.sequence(algId), Buffer.from(keyBits.bytes)]);
-}
+var pssRestrictedSpki = signing.pssRestrictedSpki;
 
 async function mint(o) {
   o = o || {};

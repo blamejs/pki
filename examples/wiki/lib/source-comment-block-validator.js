@@ -133,6 +133,9 @@ var SPEC_PATTERNS = [
   // maps the number and part to that directory and the recognized set stays identical to the
   // linkable set.
   new RegExp("^ETSI (?:EN|TS|TR) \\d{3} \\d{3}(?:-\\d+)?" + _SPEC_OPT + "$"),
+  // A Model Context Protocol revision, named by its date: the specification publishes each revision
+  // at modelcontextprotocol.io/specification/<date>, and _specUrl maps the date to that page.
+  new RegExp("^MCP \\d{4}-\\d{2}-\\d{2}" + _SPEC_OPT + "$"),
   new RegExp("^(?:SemVer|semver\\.org)\\b.*$"),
   new RegExp("^internal(?:\\s+\\([^)]*\\))?$"),
 ];

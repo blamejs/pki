@@ -491,7 +491,72 @@ async function testTransport() {
   }
 }
 
+/** The SubjectPublicKeyInfo of `spki` re-encoded under explicit curve parameters with its point in
+ *  `form`, "hybrid" or "compressed". node imports both. */
+function explicitSpki(spki, curve, form) {
+  var b = pki.asn1.build;
+  var params = pki.asn1.decode(crypto.generateKeyPairSync("ec", { namedCurve: curve, paramEncoding: "explicit",
+    publicKeyEncoding: { type: "spki", format: "der" }, privateKeyEncoding: { type: "pkcs8", format: "der" } }).publicKey).children[0].children[1].bytes;
+  var point = pki.asn1.read.bitString(pki.asn1.decode(spki).children[1]).bytes;
+  return b.sequence([b.sequence([b.oid(pki.oid.byName("ecPublicKey")), b.raw(params)]),
+    b.bitString(crypto.ECDH.convertKey(point, curve, undefined, undefined, form), 0)]);
+}
+
+/* A compromised or listed key carried as a hybrid or a compressed point under explicit curve
+ * parameters is the same key, at the path validator, the lint and the TLS check. */
+async function testExplicitParameterEncodings() {
+  var forms = ["hybrid", "compressed"];
+  var san = [{ dNSName: "localhost" }, { iPAddress: "127.0.0.1" }];
+  for (var i = 0; i < forms.length; i++) {
+    var f = forms[i];
+    var small = signing.smallScalarKey("prime256v1", 2n);
+    var leafSmall = await chainUnder(signing.smallScalarKey("secp384r1", 1003n),
+      { leafKey: { spki: explicitSpki(small.spki, "prime256v1", f), keyObject: small.keyObject } });
+    var res = await pki.path.validate([leafSmall.interDer, leafSmall.leafDer], { time: AT, trustAnchors: [leafSmall.rootDer] });
+    check("P6. a target whose P-256 private key is 2, as a " + f + " point under explicit parameters, fails on the target",
+      res.valid === false && rowAt(res, 1, "compromisedKey") !== null && rowAt(res, 1, "compromisedKey").code === "path/compromised-key");
+    var smallRow = pki.lint.certificate(leafSmall.leafDer).findings.filter(function (x) { return x.id === "lint/key-compromise/small-ec-private-key"; })[0];
+    check("L3. the lint reports that key as a small private key (" + f + ")", !!smallRow && smallRow.context.curve === "prime256v1");
+
+    var em = emudhraKey();
+    var emLeaf = await chainUnder(signing.smallScalarKey("secp384r1", 1004n),
+      { leafKey: { spki: explicitSpki(em.spki, "secp384r1", f), keyObject: em.keyObject } });
+    var emRow = pki.lint.certificate(emLeaf.leafDer).findings.filter(function (x) { return x.id === "lint/key-compromise/known-compromised-key"; })[0];
+    check("L4. the lint reports the listed eMudhra key as a " + f + " point under explicit parameters as listed",
+      !!emRow && emRow.context.spkiSha256 === EM_DIGEST);
+
+    // A caller anchor whose P-256 private key is 6, carried this way, is refused before any connection.
+    var anchorSmall = signing.smallScalarKey("prime256v1", 6n);
+    var anchorDer = signing.rawSignedCert({ subject: "Explicit Anchor", spki: explicitSpki(anchorSmall.spki, "prime256v1", f),
+      issuerKey: anchorSmall.keyObject, ca: true, notBefore: NB, notAfter: NA });
+    var anchorCode = await codeOf(pki.transport.https({})({ method: "GET", url: "https://127.0.0.1:1/",
+      tls: { anchors: [pki.schema.x509.pemEncode(anchorDer, "CERTIFICATE")] } }));
+    check("T10. a caller anchor whose P-256 private key is 6, as a " + f + " point under explicit parameters, is refused before " +
+      "any connection (" + anchorCode + ")", anchorCode === "transport/bad-input");
+
+    // OpenSSL refuses a certificate chain carrying explicit curve parameters, so such an
+    // intermediate never reaches the post-handshake check.
+    var interPlain = signing.makeSigner("ec-p256");
+    var wl = await chainUnder({ spki: explicitSpki(interPlain.spki, "prime256v1", f), keyObject: interPlain.keyObject }, { san: san });
+    var srv = https.createServer({
+      cert: pki.schema.x509.pemEncode(wl.leafDer, "CERTIFICATE") + pki.schema.x509.pemEncode(wl.interDer, "CERTIFICATE"),
+      key: pki.schema.pkcs8.pemEncode(wl.leafKey.key, "PRIVATE KEY"),
+    }, function (req, rs) { rs.end("ok"); });
+    srv.on("clientError", function () {});
+    var port = await new Promise(function (r) { srv.listen(0, "127.0.0.1", function () { r(srv.address().port); }); });
+    try {
+      var tlsCode = await codeOf(pki.transport.https({})({ method: "GET", url: "https://127.0.0.1:" + port + "/",
+        tls: { anchors: [pki.schema.x509.pemEncode(wl.rootDer, "CERTIFICATE")] } }));
+      check("T11. CONTROL a server whose intermediate key is a " + f + " point under explicit parameters is refused by TLS (" + tlsCode + ")",
+        tlsCode === "transport/server-auth-failed");
+    } finally {
+      srv.close();
+    }
+  }
+}
+
 async function run() {
+  await testExplicitParameterEncodings();
   await testGuard();
   await testPath();
   await testRevocation();

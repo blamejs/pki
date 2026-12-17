@@ -156,7 +156,47 @@ async function testIo() {
   check("#15 the PEM round-trips through open", (await pki.pkcs12.open(pfx, "P")).signers[0].ok === true);
 }
 
+// ---- 16 a BER unsigned attribute value on the SignedData authSafe --------------------------------
+// RFC 7292 sec. 4 carries the AuthenticatedSafe in BER, and RFC 5652 sec. 5.3 requires DER only for
+// signedAttrs, so an unsigned attribute value follows the enclosing encoding. A BOOLEAN TRUE written
+// as 01 01 01 is valid BER (X.690 sec. 8.2.2) and not DER (sec. 11.1). The same value in a signed
+// attribute is refused, because the signed attributes are DER whatever the envelope.
+function _rebuildAt(node, path, transform) {
+  if (path.length === 0) return transform(node);
+  var kids = node.children.map(function (k, i) { return i === path[0] ? _rebuildAt(k, path.slice(1), transform) : k.bytes; });
+  var content = Buffer.concat(kids);
+  return Buffer.concat([Buffer.from([node.bytes[0]]), pki.asn1.encodeLength(content.length), content]);
+}
+function _withSignerInfoTail(pfx, tailTlv) {
+  var root = pki.asn1.decode(pfx, { ber: true });
+  var sd = root.children[1].children[1].children[0];
+  var path = [1, 1, 0, sd.children.length - 1, 0];
+  return _rebuildAt(root, path, function (si) {
+    var content = Buffer.concat(si.children.map(function (k) { return k.bytes; }).concat([tailTlv]));
+    return Buffer.concat([Buffer.from([0x30]), pki.asn1.encodeLength(content.length), content]);
+  });
+}
+async function testBerUnsignedAttributeValue() {
+  var b = pki.asn1.build;
+  var BER_TRUE = Buffer.from([0x01, 0x01, 0x01]);
+  var unsigned = b.contextConstructed(1, b.sequence([b.oid("1.3.6.1.4.1.55555.9.2"), b.set([BER_TRUE])]));
+  var pfx = _withSignerInfoTail(await buildStore(), unsigned);
+  var openErr = null, o = null;
+  try { o = await pki.pkcs12.open(pfx, "P"); } catch (e) { openErr = e.code + (e.cause ? "<-" + e.cause.code : ""); }
+  check("#16 a BER BOOLEAN in an unsigned attribute of the authSafe SignedData opens (got " + openErr + ")",
+    openErr === null && o.integrityMode === "public-key" && o.signers[0].ok === true);
+  var parsed;
+  try { parsed = pki.schema.pkcs12.parse(pfx); } catch (e) { parsed = e.code; }
+  var attr = parsed && parsed.authSafeSigned ? parsed.authSafeSigned.signerInfos[0].unsignedAttrs : null;
+  check("#16 and its value comes back as the encoded octets",
+    !!attr && attr.length === 1 && Buffer.from(attr[0].values[0]).equals(BER_TRUE));
+  var verifyErr;
+  try { verifyErr = (await pki.cms.verify(parsed.authSafeSigned)).valid; } catch (e) { verifyErr = e.code; }
+  check("#16 and the parsed SignedData verifies through cms.verify (got " + verifyErr + ")", verifyErr === true);
+}
+
 async function main() {
+  await testBerUnsignedAttributeValue();
   await testRoundTrip();
   await testParse();
   await testIndependentVerify();

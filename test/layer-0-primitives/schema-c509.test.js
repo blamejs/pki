@@ -1196,13 +1196,13 @@ async function run() {
   var cpBare = await certWithExts([cpExt([pol(O("anyPolicy"))])]);
   var cpBareEnc = encCp(cpBare);
   check("216. a bare policy (no qualifiers) stays compact as [int, []] + double-inverts", (function () { var p = extPair(cpBareEnc, 6); return p != null && CB.decode(p.val.bytes).children[1].children.length === 0 && pki.schema.c509.parse(cpBareEnc).reconstructedDer.equals(cpBare); })());
-  // a CPS/unotice qualifier whose string BODY is malformed (a non-7-bit IA5String / a non-UTF-8 UTF8String --
-  // x509.sign keeps the qualifier body opaque, so build the raw TLV) is not compact-representable: the whole
-  // extension falls back to ~oid and double-inverts, never losing the malformed bytes.
-  var cpBadIa5 = await certWithExts([cpExt([pol(O("anyPolicy"), b.sequence([b.sequence([b.oid(O("cps")), b.raw(Buffer.from([0x16, 0x01, 0x80]))])]))])]);   // IA5String content 0x80 (high bit)
+  // a CPS/unotice qualifier whose string BODY is malformed (a non-7-bit IA5String / a non-UTF-8 UTF8String) is
+  // not compact-representable: the whole extension falls back to ~oid and double-inverts, never losing the
+  // malformed bytes. x509.sign refuses to write either body, so each certificate is built as received.
+  var cpBadIa5 = await certWithExtsAsReceived([cpExt([pol(O("anyPolicy"), b.sequence([b.sequence([b.oid(O("cps")), b.raw(Buffer.from([0x16, 0x01, 0x80]))])]))])]);   // IA5String content 0x80 (high bit)
   var cpBadIa5Enc = encCp(cpBadIa5);
   check("217. a CPS qualifier with a non-7-bit IA5String body falls back to ~oid + double-inverts", extPair(cpBadIa5Enc, 6) == null && pki.schema.c509.parse(cpBadIa5Enc).reconstructedDer.equals(cpBadIa5));
-  var cpBadUtf8 = await certWithExts([cpExt([pol(O("anyPolicy"), b.sequence([b.sequence([b.oid(O("unotice")), b.sequence([b.raw(Buffer.from([0x0c, 0x01, 0x80]))])])]))])]);   // UTF8String content 0x80 (invalid UTF-8)
+  var cpBadUtf8 = await certWithExtsAsReceived([cpExt([pol(O("anyPolicy"), b.sequence([b.sequence([b.oid(O("unotice")), b.sequence([b.raw(Buffer.from([0x0c, 0x01, 0x80]))])])]))])]);   // UTF8String content 0x80 (invalid UTF-8)
   var cpBadUtf8Enc = encCp(cpBadUtf8);
   check("218. a UserNotice explicitText with a non-UTF-8 UTF8String body falls back to ~oid + double-inverts", extPair(cpBadUtf8Enc, 6) == null && pki.schema.c509.parse(cpBadUtf8Enc).reconstructedDer.equals(cpBadUtf8));
 
@@ -1269,8 +1269,9 @@ async function run() {
   check("220. a native policyQualifierId that is a ~oid (not a sec. 8.10 int) -> c509/bad-extensions", codeSync(function () { return pki.schema.c509.parse(mkExt(cpVal(CBb.array([CBb.int(0n), CBb.array([CBb.byteString(Buffer.from("2b06010505070201", "hex")), CBb.textString("x")])])))); }) === "c509/bad-extensions");
   check("221. a native policyQualifier value that is not a CBOR text -> c509/bad-extensions", codeSync(function () { return pki.schema.c509.parse(mkExt(cpVal(CBb.array([CBb.int(0n), CBb.array([CBb.int(1n), CBb.uint(5n)])])))); }) === "c509/bad-extensions");
   // encode-side fallback: a CPS qualifier whose value is a UTF8String (not IA5String), and a UserNotice that is
-  // not SEQUENCE { explicitText utf8String } (an empty UserNotice) -> the whole ext falls back to ~oid.
-  var cpCpsUtf8 = await certWithExts([cpExt([pol(O("anyPolicy"), b.sequence([b.sequence([b.oid(O("cps")), b.utf8("http://x")])]))])]);
+  // not SEQUENCE { explicitText utf8String } (an empty UserNotice) -> the whole ext falls back to ~oid. x509.sign
+  // refuses a CPS pointer that is not an IA5String, so that certificate is built as received.
+  var cpCpsUtf8 = await certWithExtsAsReceived([cpExt([pol(O("anyPolicy"), b.sequence([b.sequence([b.oid(O("cps")), b.utf8("http://x")])]))])]);
   var cpCpsUtf8Enc = encCp(cpCpsUtf8);
   check("222. a CPS qualifier whose value is a UTF8String (not IA5String) falls back to ~oid + double-inverts", extPair(cpCpsUtf8Enc, 6) == null && pki.schema.c509.parse(cpCpsUtf8Enc).reconstructedDer.equals(cpCpsUtf8));
   var cpEmptyUn = await certWithExts([cpExt([pol(O("anyPolicy"), b.sequence([b.sequence([b.oid(O("unotice")), b.sequence([])])]))])]);
@@ -1505,9 +1506,9 @@ async function run() {
   //   x121Address / internationalISDNNumber syntax).
   check("292b. a ~oid-form value that is a VALID NumericString is accepted + reconstructs", (function () { var e = pki.schema.c509.parse(mkExt(sdaOidVal("1203313233"))).extensions[0]; var v = pki.asn1.decode(e.value).children[0].children[1].children[0]; return v.tagNumber === pki.asn1.TAGS.NUMERIC_STRING && pki.asn1.read.numericString(v) === "123"; })());
   check("293. a ~oid-form value of a high-tag-number universal type -> c509/bad-extensions", codeSync(function () { return pki.schema.c509.parse(mkExt(sdaOidVal("1f81000141"))); }) === "c509/bad-extensions");
-  // a plain GeneralizedTime value rides the compact form; the X.690 sec. 11.7 fractional-seconds relaxation is
-  //   deliberately scoped to the codec + RFC 3161 timestamping, so a fractional value is not compact-representable
-  //   here and fails closed (on encode it degrades to the byte-exact ~oid form, losing nothing).
+  // a ~oid-form value is raw DER held to its X.690 content rule, and X.690 sec. 11.7 allows a GeneralizedTime
+  //   fraction in DER when it carries no trailing zero, so a fractional value reconstructs byte-exact and a
+  //   trailing zero fails closed. The RFC 5280 whole-second rule belongs to the certificate time fields.
   check("294. a ~oid-form value that is a plain GeneralizedTime rides the compact form + reconstructs byte-exact", (function () {
     var s = "20260101000000Z", tlv = Buffer.concat([Buffer.from([0x18, s.length]), Buffer.from(s, "latin1")]);
     var e = pki.schema.c509.parse(mkExt(sdaOidVal(tlv.toString("hex")))).extensions[0];
@@ -1515,8 +1516,14 @@ async function run() {
     var v = pki.asn1.decode(e.value).children[0].children[1].children[0];
     return v.tagNumber === pki.asn1.TAGS.GENERALIZED_TIME && v.bytes.equals(tlv);
   })());
-  check("294b. a ~oid-form fractional-seconds GeneralizedTime is not compact-representable -> c509/bad-extensions", (function () {
+  check("294b. a ~oid-form GeneralizedTime with a DER fraction is accepted + reconstructs byte-exact", (function () {
     var s = "20260101000000.5Z", tlv = Buffer.concat([Buffer.from([0x18, s.length]), Buffer.from(s, "latin1")]);
+    var e = pki.schema.c509.parse(mkExt(sdaOidVal(tlv.toString("hex")))).extensions[0];
+    var v = pki.asn1.decode(e.value).children[0].children[1].children[0];
+    return v.tagNumber === pki.asn1.TAGS.GENERALIZED_TIME && v.bytes.equals(tlv);
+  })());
+  check("294c. a ~oid-form GeneralizedTime fraction with a trailing zero -> c509/bad-extensions", (function () {
+    var s = "20260101000000.50Z", tlv = Buffer.concat([Buffer.from([0x18, s.length]), Buffer.from(s, "latin1")]);
     return codeSync(function () { return pki.schema.c509.parse(mkExt(sdaOidVal(tlv.toString("hex")))); }) === "c509/bad-extensions";
   })());
 
@@ -1529,7 +1536,28 @@ async function run() {
   check("295. type-3 algorithm parameters that are a framed-but-invalid DER element -> c509/non-invertible", codeSync(function () { return pki.schema.c509.parse(V.mk({ 2: algField("0200") })); }) === "c509/non-invertible");
   check("296. type-3 algorithm parameters that are a valid NULL still reconstruct (no over-rejection)", pki.schema.c509.parse(V.mk({ 2: algField("0500") })).reconstructedDer.length > 0);
   check("297. a generic otherName inner value that is a non-minimal INTEGER -> c509/bad-extensions", codeSync(function () { return pki.schema.c509.parse(mkExt(sanVal(0, CBb.array([CBb.byteString(Buffer.from("2b06010401", "hex")), CBb.byteString(Buffer.from("02020001", "hex"))])))); }) === "c509/bad-extensions");
-  check("298. a ~oid-form value of a universal CONSTRUCTED type with no structure validator (EXTERNAL) -> c509/bad-extensions", codeSync(function () { return pki.schema.c509.parse(mkExt(sdaOidVal("2800"))); }) === "c509/bad-extensions");
+  check("298. a ~oid-form value of a universal CONSTRUCTED type missing a required component (an empty EXTERNAL, X.690 sec. 8.18) -> c509/bad-extensions", codeSync(function () { return pki.schema.c509.parse(mkExt(sdaOidVal("2800"))); }) === "c509/bad-extensions");
+  // The reconstruct path writes each of the three values into the DER it returns, so each is held to the
+  // write rule: a GeneralString (tag 27) holding an escape sequence, whose content this toolkit cannot
+  // prove canonical, is refused, at the top level and nested, instead of being written as unchecked octets.
+  // A GeneralString of ASCII graphic characters is canonical (X.690 sec. 11.4) and is written.
+  check("298b. a ~oid-form SDA value that is a GeneralString holding an escape -> c509/bad-extensions",
+    codeSync(function () { return pki.schema.c509.parse(mkExt(sdaOidVal("1b011b"))); }) === "c509/bad-extensions" &&
+    codeSync(function () { return pki.schema.c509.parse(mkExt(sdaOidVal("30031b011b"))); }) === "c509/bad-extensions");
+  check("298c. a generic otherName inner value that is a GeneralString holding an escape -> c509/bad-extensions", codeSync(function () { return pki.schema.c509.parse(mkExt(sanVal(0, CBb.array([CBb.byteString(Buffer.from("2b06010401", "hex")), CBb.byteString(Buffer.from("1b011b", "hex"))])))); }) === "c509/bad-extensions");
+  check("298d. type-3 algorithm parameters that are a GeneralString holding an escape -> c509/non-invertible", codeSync(function () { return pki.schema.c509.parse(V.mk({ 2: algField("1b011b") })); }) === "c509/non-invertible");
+  check("298g. CONTROL a ~oid-form SDA value and type-3 algorithm parameters that are an ASCII GeneralString reconstruct",
+    codeSync(function () { return pki.schema.c509.parse(mkExt(sdaOidVal("1b0141"))); }) === "NO-THROW" &&
+    codeSync(function () { return pki.schema.c509.parse(V.mk({ 2: algField("1b0141") })); }) === "NO-THROW");
+  // The encoder does not produce a compact form the reconstruct path refuses: an X.509 certificate carrying
+  // such a value keeps that extension in the generic ~oid form, and the result still double-inverts.
+  var gsSda = await certWithExts([sdaExt([b.sequence([b.oid("1.2.3.4"), b.set([Buffer.from("1b0141", "hex")])])])]);
+  check("298e. an X.509 SDA attribute valued as an ASCII GeneralString double-inverts",
+    pki.schema.c509.parse(encCp(gsSda)).reconstructedDer.equals(gsSda));
+  // x509.sign refuses an otherName character string holding a control character, so this certificate is
+  // built as received.
+  var gsSan = await certWithExtsAsReceived([b.sequence([b.oid(O("subjectAltName")), b.octetString(b.sequence([b.contextConstructed(0, Buffer.concat([b.oid("1.3.6.1.4.1.1"), b.explicit(0, Buffer.from("1b011b", "hex"))]))]))])]);
+  check("298f. an X.509 SAN otherName valued as a GeneralString holding an escape falls back to ~oid + double-inverts", fellBack(gsSan, 3));
   // a nested SET's required order depends on a type the ANY does not carry (SET OF orders by octets, a structured
   //   SET by tag, and they differ across the constructed bit), so a value canonical under EITHER reading is
   //   accepted and only one canonical under NEITHER is refused -- a repeated tag proves SET OF, where octets bind.

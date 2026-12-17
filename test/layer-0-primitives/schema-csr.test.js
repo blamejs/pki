@@ -131,6 +131,22 @@ function testAttributes() {
   check("Attribute missing the values SET rejected", parseCode(csr({ cri: { attrNode: attrs([b.sequence([b.oid(CHALLENGE)])]) } })) === "csr/bad-attribute");
   check("Attribute values not a SET rejected", parseCode(csr({ cri: { attrNode: attrs([b.sequence([b.oid(CHALLENGE), b.printable("secret")])]) } })) === "csr/bad-attribute-values");
   check("Attribute empty values SET rejected (SET SIZE 1..MAX)", parseCode(csr({ cri: { attrNode: attrs([b.sequence([b.oid(CHALLENGE), b.set([])])]) } })) === "csr/bad-attribute-values");
+  /* An attribute value is held to the X.690 DER content rule for its type, and X.690 sec. 11.7 allows a
+     GeneralizedTime fraction in DER provided it carries no trailing zero. The RFC 5280 whole-second rule
+     is a profile rule of the certificate and CRL time fields, not of an open attribute value. */
+  function gt(s) { return Buffer.concat([Buffer.from([0x18, s.length]), Buffer.from(s, "latin1")]); }
+  function gtCsr(s) { return csr({ cri: { attrNode: attrs([attribute("1.2.3.4", [gt(s)])]) } }); }
+  check("CONTROL an attribute value GeneralizedTime in whole seconds parses", parseCode(gtCsr("20260101000000Z")) === "NO-THROW");
+  var fracCode = parseCode(gtCsr("20260101000000.5Z"));
+  check("an attribute value GeneralizedTime with a DER fraction parses (" + fracCode + ")", fracCode === "NO-THROW");
+  check("an attribute value GeneralizedTime with a three-digit DER fraction parses",
+    parseCode(gtCsr("20260101000000.125Z")) === "NO-THROW");
+  check("an attribute value GeneralizedTime fraction with a trailing zero rejected (X.690 sec. 11.7.3)",
+    parseCode(gtCsr("20260101000000.50Z")) === "csr/bad-attribute-values");
+  check("an attribute value GeneralizedTime with an empty fraction rejected",
+    parseCode(gtCsr("20260101000000.Z")) === "csr/bad-attribute-values");
+  check("an attribute value GeneralizedTime with a comma decimal sign rejected (X.690 sec. 11.7.4)",
+    parseCode(gtCsr("20260101000000,5Z")) === "csr/bad-attribute-values");
 }
 
 // PKCS#9 recognized-attribute value syntax (RFC 2985 §5.4.1 / §5.4.2):

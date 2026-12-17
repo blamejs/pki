@@ -753,6 +753,25 @@ async function run() {
           b.sequence([b.oid(HMAC_SHA256_OID), b.nullValue(), b.nullValue()]),
           b.sequence([b.oid(SHA256)]), b.octetString(Buffer.alloc(32, 1))])])], [], [])));
     }) === "cmc/bad-pop-challenge");
+  // The parameters are an open type in a DER structure, so a value that is not DER is refused.
+  function popWithWitnessParams(paramsHex) {
+    return code(function () {
+      return cmc.parse(signedData(ID_CCT_PKI_RESPONSE, pkiResponse([
+        taggedAttr(1, ID_CMC_ENCRYPTED_POP, [b.sequence([tcr(7, popCsr), envelopedStub,
+          b.sequence([b.oid(HMAC_SHA256_OID)]), b.sequence([b.oid(SHA1_OID), Buffer.from(paramsHex, "hex")]),
+          b.octetString(Buffer.alloc(20, 1))])])], [], [])));
+    });
+  }
+  check("G3d. CONTROL: BOOLEAN FF witness parameters decode", popWithWitnessParams("0101ff") === "NO-THROW");
+  check("G3d. BOOLEAN 01 witness parameters are refused", popWithWitnessParams("010101") === "cmc/bad-pop-challenge");
+  check("G3d. non-minimal INTEGER witness parameters are refused", popWithWitnessParams("02020001") === "cmc/bad-pop-challenge");
+  var decryptedBadParams = b.sequence([b.integer(7n), b.sequence([b.oid(HMAC_SHA256_OID), Buffer.from("060181", "hex")]),
+    b.octetString(Buffer.alloc(32, 0x5a))]);
+  check("G3d. a truncated OID as Decrypted POP algorithm parameters is refused",
+    code(function () {
+      return cmc.parse(signedData(ID_CCT_PKI_DATA,
+        pkiData([taggedAttr(1, ID_CMC_DECRYPTED_POP, [decryptedBadParams])], [], [], [])));
+    }) === "cmc/bad-pop-challenge");
   // Naming the right content type is not carrying one: the wrapper and the EnvelopedData's own required
   // elements are read, so a field that could never be opened is refused rather than surfaced.
   function popWithEnvelope(envelope) {

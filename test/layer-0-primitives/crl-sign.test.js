@@ -1166,7 +1166,127 @@ async function testProducerCheckUnderIndexAccessor() {
     run.swallowed === 0);
 }
 
+// Every list the signer walks is counted first: a walk over a sparse array of length 2^32-1 visits
+// four billion indices.
+async function testCallerListsCappedBeforeWalk() {
+  var s = makeSigner("ec-p256");
+  var H = helpers.hugeSparseList;
+  function specWith(over) { return Object.assign({ thisUpdate: TU, nextUpdate: NU, crlNumber: CN }, over); }
+  var cases = [
+    ["the extensions array", specWith({ extensions: H() })],
+    ["authorityInfoAccess", specWith({ extensions: { authorityInfoAccess: H() } })],
+    ["a revoked entry's extensions", specWith({ revoked: [{ serialNumber: 7n, revocationDate: RD, extensions: H() }] })],
+  ];
+  for (var i = 0; i < cases.length; i++) {
+    var sp = cases[i][1];
+    await helpers.checkRefusedOnCount("LC" + (i + 1) + ". pki.crl.sign " + cases[i][0],
+      function () { return pki.crl.sign(sp, issuerOf(s)); }, "crl/bad-input");
+  }
+}
+
+// An issuer AttributeValue the reader accepts is one the writer accepts. A GeneralString of ASCII
+// graphic characters is canonical (X.690 sec. 8.23.5.2 Table 3, sec. 11.4): pki.x509.parseDn takes its
+// #hex, pki.crl.sign writes it, and pki.schema.crl.parse reads the same #hex back. The same CRL with the
+// content swapped for an escape sequence of equal length is refused by the reader, as parseDn refuses
+// that #hex.
+async function testIssuerValueReadWriteAgree() {
+  var s = makeSigner("ec-p256");
+  var ATTR = "1.3.6.1.4.1.99999.4517";
+  pki.oid.register(ATTR, "acmeCrlReadWriteAttribute");
+  var gs = Buffer.concat([Buffer.from([0x1b, 0x03]), Buffer.from("abc", "latin1")]);
+  var esc = Buffer.from([0x1b, 0x03, 0x1b, 0x28, 0x42]);
+  var dn = pki.x509.parseDn(ATTR + "=#" + gs.toString("hex"));
+  var der = await pki.crl.sign({ thisUpdate: TU, nextUpdate: NU, crlNumber: CN, revoked: [] },
+    { name: dn.bytes, publicKey: s.spki, key: s.key }, GATE_OFF);
+  check("RW1. crl.sign writes an issuer value of an ASCII GeneralString and schema.crl.parse reads the same #hex",
+    pki.schema.crl.parse(der).issuer.rdns[0][0].value === "#" + gs.toString("hex"));
+  var at = Buffer.from(der).indexOf(gs);
+  var swapped = Buffer.from(der);
+  esc.copy(swapped, at);
+  var got = "NO-THROW";
+  try { pki.schema.crl.parse(swapped); } catch (e) { got = e.code; }
+  check("RW2. schema.crl.parse refuses an issuer value that is a GeneralString holding an escape (got " + got + ")",
+    at > 0 && got === "crl/bad-atv");
+  var dnGot = null;
+  try { pki.x509.parseDn(ATTR + "=#" + esc.toString("hex")); } catch (e) { dnGot = e.code; }
+  check("RW3. x509.parseDn refuses the #hex of a GeneralString holding an escape (got " + dnGot + ")",
+    dnGot === "x509/bad-dn");
+}
+
+// CVE-2009-2408: a control character in the issuer name, or in a directoryName the CRL carries, is
+// refused, whether the issuer is named or taken from the issuing certificate.
+async function testNameControlCharactersRefused() {
+  var s = makeSigner("ec-p256");
+  var b = asn1.build;
+  var NUL = String.fromCharCode(0), DEL = String.fromCharCode(0x7f);
+  var utf8Nul = b.sequence([b.set([b.sequence([b.oid(byName("commonName")), Buffer.from("0c03610062", "hex")])])]);
+  var dir = { directoryName: [{ commonName: "a" + NUL + "b" }] };
+  function crl(spec, issuer) {
+    return codeOf(pki.crl.sign(Object.assign({ thisUpdate: TU, nextUpdate: NU, crlNumber: CN }, spec), issuer || issuerOf(s), GATE_OFF));
+  }
+  var rows = [["an issuer.name holding NUL", {}, { name: [{ commonName: "a" + NUL }], publicKey: s.spki, key: s.key }, "crl/bad-name"],
+    ["a spec.issuer holding DELETE", { issuer: [{ commonName: "a" + DEL }] }, { publicKey: s.spki, key: s.key }, "crl/bad-name"],
+    ["an issuingDistributionPoint fullName directoryName holding NUL", { extensions: { issuingDistributionPoint: { fullName: [dir] } } }, null, "crl/bad-name"],
+    ["an issuerAltName directoryName holding NUL", { extensions: { issuerAltName: [dir] } }, null, "crl/bad-name"],
+    ["a pre-encoded issuerAltName whose directoryName holds NUL", { extensions: [b.sequence([b.oid(byName("issuerAltName")),
+      b.octetString(b.sequence([b.explicit(4, utf8Nul)]))])] }, null, "crl/bad-input"],
+    ["a pre-encoded issuingDistributionPoint nameRelativeToCRLIssuer holding NUL", { extensions: [b.sequence([b.oid(byName("issuingDistributionPoint")),
+      Buffer.from("0101ff", "hex"), b.octetString(b.sequence([b.contextConstructed(0, b.contextConstructed(1,
+        b.sequence([b.oid(byName("commonName")), Buffer.from("0c03610062", "hex")])))]))])] }, null, "crl/bad-input"],
+    ["an issuer.name whose commonName is an OCTET STRING holding NUL", {}, { name: b.sequence([b.set([b.sequence([
+      b.oid(byName("commonName")), Buffer.from("0403610062", "hex")])])]), publicKey: s.spki, key: s.key }, "crl/bad-name"]];
+  for (var i = 0; i < rows.length; i++) {
+    var got = await crl(rows[i][1], rows[i][2]);
+    check("NC1. crl.sign refuses " + rows[i][0] + " " + rows[i][3] + " (got " + got + ")", got === rows[i][3]);
+  }
+  // The issuing certificate is minted with a placeholder and then given a DELETE in its subject; the
+  // verb does not re-verify the issuing certificate's own signature.
+  var ca = makeSigner("ec-p256");
+  var caDer = await pki.x509.sign({ serialNumber: 1n, subject: [{ commonName: "CAqqq" }], subjectPublicKey: ca.spki,
+    notBefore: TU, notAfter: new Date("2030-01-01T00:00:00Z"), extensions: { basicConstraints: { cA: true }, keyUsage: ["keyCertSign", "cRLSign"] } }, { key: ca.key });
+  var tampered = Buffer.from(caDer.toString("hex").split("717171").join("617f61"), "hex");
+  var fromCert = await crl({}, { cert: tampered, key: ca.key });
+  check("NC2. crl.sign refuses an issuer certificate whose subject holds DELETE crl/bad-name (got " + fromCert + ")", fromCert === "crl/bad-name");
+  check("NC2. CONTROL the untampered issuer certificate signs", (await crl({}, { cert: caDer, key: ca.key })) === null);
+}
+
+// CVE-2009-2408: a pre-encoded CRL extension is read by its registered syntax, so a URI, an otherName
+// or a directoryName in an issuingDistributionPoint, an issuerAltName, a freshestCRL or an
+// authorityInfoAccess is held to the object form's rule under every profile.
+async function testPreEncodedNameFieldsRefused() {
+  var F = require("../helpers/name-control-fixtures");
+  var s = makeSigner("ec-p256");
+  var b = asn1.build, gn = F.gn, ext = F.ext;
+  function crl(exts, profile) {
+    return codeOf(pki.crl.sign({ thisUpdate: TU, nextUpdate: NU, crlNumber: CN, extensions: exts }, issuerOf(s),
+      profile === "none" ? GATE_OFF : undefined));
+  }
+  function idp(dpName) { return ext("issuingDistributionPoint", b.sequence([dpName]), true); }
+  var rows = [["issuerAltName otherName holding NUL", ext("issuerAltName", b.sequence([gn.otherNameNul]))],
+    ["issuingDistributionPoint fullName URI holding NUL", idp(F.fullName(gn.uriNul))],
+    ["issuingDistributionPoint fullName otherName holding NUL", idp(F.fullName(gn.otherNameNul))],
+    ["issuingDistributionPoint fullName directoryName holding NUL", idp(F.fullName(gn.dirNul))],
+    ["freshestCRL fullName otherName holding NUL", ext("freshestCRL", F.distributionPoints(F.fullName(gn.otherNameNul)))],
+    ["authorityInfoAccess accessLocation otherName holding NUL", ext("authorityInfoAccess", F.accessDescriptions(F.O("caIssuers"), gn.otherNameNul))]];
+  var profiles = ["none", "default"];
+  for (var i = 0; i < rows.length; i++) {
+    for (var p = 0; p < profiles.length; p++) {
+      var got = await crl([rows[i][1]], profiles[p]);
+      check("PN1. crl.sign (profile " + profiles[p] + ") refuses a pre-encoded " + rows[i][0] + " crl/bad-input (got " + got + ")", got === "crl/bad-input");
+    }
+  }
+  check("PN2. CONTROL crl.sign writes a pre-encoded issuingDistributionPoint, issuerAltName and authorityInfoAccess of plain text",
+    (await crl([idp(F.fullName(gn.uriOk)), ext("issuerAltName", b.sequence([gn.otherNameOk, gn.dirOk])),
+      ext("authorityInfoAccess", F.accessDescriptions(F.O("caIssuers"), gn.uriOk))], "none")) === null);
+  check("PN2. CONTROL crl.sign writes a pre-encoded issuingDistributionPoint nameRelativeToCRLIssuer of plain text",
+    (await crl([idp(F.relativeName(b.utf8("dp1")))], "none")) === null);
+}
+
 async function main() {
+  await testNameControlCharactersRefused();
+  await testPreEncodedNameFieldsRefused();
+  await testCallerListsCappedBeforeWalk();
+  await testIssuerValueReadWriteAgree();
   await testRoundTrip();
   await testEmptyListOmitsRevoked();
   await testVersionDerivation();

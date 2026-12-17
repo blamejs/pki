@@ -1,6 +1,6 @@
 {
   "generator": "scripts/refresh-api-snapshot.js",
-  "packageVersion": "0.9.13",
+  "packageVersion": "0.9.14",
   "surface": {
     "C": {
       "kind": "object",
@@ -29,6 +29,9 @@
         "LIMITS": {
           "kind": "object",
           "members": {
+            "ACME_MAX_IDENTIFIERS": {
+              "kind": "number"
+            },
             "ACME_TOKEN_MIN_CHARS": {
               "kind": "number"
             },
@@ -36,6 +39,9 @@
               "kind": "number"
             },
             "BER_MAX_STRING_NESTING": {
+              "kind": "number"
+            },
+            "CALLER_LIST_MAX_ENTRIES": {
               "kind": "number"
             },
             "CBOR_MAX_BIGUINT_BYTES": {
@@ -116,6 +122,12 @@
             "DUMP_MAX_VALUE_BYTES": {
               "kind": "number"
             },
+            "FIXED_CALL_MAX_FIELD_BYTES": {
+              "kind": "number"
+            },
+            "FIXED_CALL_MAX_TOTAL_BYTES": {
+              "kind": "number"
+            },
             "HEADER_LINE_MAX_OCTETS": {
               "kind": "number"
             },
@@ -138,6 +150,51 @@
               "kind": "number"
             },
             "MAX_DECODE_DEPTH_CEILING": {
+              "kind": "number"
+            },
+            "MCP_CANCEL_GRACE_MS": {
+              "kind": "number"
+            },
+            "MCP_EOF_DEADLINE_MS": {
+              "kind": "number"
+            },
+            "MCP_LIST_TTL_MS": {
+              "kind": "number"
+            },
+            "MCP_MAX_ABANDONED": {
+              "kind": "number"
+            },
+            "MCP_MAX_ASN1_NODES": {
+              "kind": "number"
+            },
+            "MCP_MAX_ENCAPSULATION_DEPTH": {
+              "kind": "number"
+            },
+            "MCP_MAX_ID_CHARS": {
+              "kind": "number"
+            },
+            "MCP_MAX_IN_FLIGHT": {
+              "kind": "number"
+            },
+            "MCP_MAX_LINE_BYTES": {
+              "kind": "number"
+            },
+            "MCP_MAX_RESULT_BYTES": {
+              "kind": "number"
+            },
+            "MCP_MAX_SESSION_IDS": {
+              "kind": "number"
+            },
+            "MCP_MAX_SUBSCRIPTIONS": {
+              "kind": "number"
+            },
+            "MCP_OUTPUT_STALL_MS": {
+              "kind": "number"
+            },
+            "MCP_RATE_BURST": {
+              "kind": "number"
+            },
+            "MCP_RATE_PER_SECOND": {
               "kind": "number"
             },
             "MDS_BLOB_HEADER_MAX_BYTES": {
@@ -1605,6 +1662,9 @@
         "LIMITS": {
           "kind": "object",
           "members": {
+            "ACME_MAX_IDENTIFIERS": {
+              "kind": "number"
+            },
             "ACME_TOKEN_MIN_CHARS": {
               "kind": "number"
             },
@@ -1612,6 +1672,9 @@
               "kind": "number"
             },
             "BER_MAX_STRING_NESTING": {
+              "kind": "number"
+            },
+            "CALLER_LIST_MAX_ENTRIES": {
               "kind": "number"
             },
             "CBOR_MAX_BIGUINT_BYTES": {
@@ -1692,6 +1755,12 @@
             "DUMP_MAX_VALUE_BYTES": {
               "kind": "number"
             },
+            "FIXED_CALL_MAX_FIELD_BYTES": {
+              "kind": "number"
+            },
+            "FIXED_CALL_MAX_TOTAL_BYTES": {
+              "kind": "number"
+            },
             "HEADER_LINE_MAX_OCTETS": {
               "kind": "number"
             },
@@ -1714,6 +1783,51 @@
               "kind": "number"
             },
             "MAX_DECODE_DEPTH_CEILING": {
+              "kind": "number"
+            },
+            "MCP_CANCEL_GRACE_MS": {
+              "kind": "number"
+            },
+            "MCP_EOF_DEADLINE_MS": {
+              "kind": "number"
+            },
+            "MCP_LIST_TTL_MS": {
+              "kind": "number"
+            },
+            "MCP_MAX_ABANDONED": {
+              "kind": "number"
+            },
+            "MCP_MAX_ASN1_NODES": {
+              "kind": "number"
+            },
+            "MCP_MAX_ENCAPSULATION_DEPTH": {
+              "kind": "number"
+            },
+            "MCP_MAX_ID_CHARS": {
+              "kind": "number"
+            },
+            "MCP_MAX_IN_FLIGHT": {
+              "kind": "number"
+            },
+            "MCP_MAX_LINE_BYTES": {
+              "kind": "number"
+            },
+            "MCP_MAX_RESULT_BYTES": {
+              "kind": "number"
+            },
+            "MCP_MAX_SESSION_IDS": {
+              "kind": "number"
+            },
+            "MCP_MAX_SUBSCRIPTIONS": {
+              "kind": "number"
+            },
+            "MCP_OUTPUT_STALL_MS": {
+              "kind": "number"
+            },
+            "MCP_RATE_BURST": {
+              "kind": "number"
+            },
+            "MCP_RATE_PER_SECOND": {
               "kind": "number"
             },
             "MDS_BLOB_HEADER_MAX_BYTES": {
@@ -2726,6 +2840,10 @@
           "kind": "function",
           "arity": 3
         },
+        "McpError": {
+          "kind": "function",
+          "arity": 3
+        },
         "MerkleError": {
           "kind": "function",
           "arity": 3
@@ -3342,6 +3460,19 @@
         }
       }
     },
+    "mcp": {
+      "kind": "object",
+      "members": {
+        "serve": {
+          "kind": "function",
+          "arity": 1
+        },
+        "tools": {
+          "kind": "function",
+          "arity": 1
+        }
+      }
+    },
     "merkle": {
       "kind": "object",
       "members": {
@@ -3436,6 +3567,10 @@
           "arity": 1
         },
         "kemParams": {
+          "kind": "function",
+          "arity": 1
+        },
+        "mlDsaParams": {
           "kind": "function",
           "arity": 1
         },
@@ -4773,6 +4908,8 @@
     "pki.lint.attrcert": "0.8.26",
     "pki.lint.rules": "0.2.10",
     "pki.lint.profiles": "0.2.10",
+    "pki.mcp.tools": "0.9.14",
+    "pki.mcp.serve": "0.9.14",
     "pki.merkle.leafHash": "0.1.28",
     "pki.merkle.nodeHash": "0.1.28",
     "pki.merkle.emptyRootHash": "0.1.28",
@@ -5250,6 +5387,7 @@
     "cms/bad-kem-ciphertext",
     "cms/bad-kem-recipient-info",
     "cms/bad-key-usage",
+    "cms/bad-kmac-params",
     "cms/bad-ktri",
     "cms/bad-message-digest-attr",
     "cms/bad-name",
@@ -5344,6 +5482,7 @@
     "crl/bad-idp",
     "crl/bad-input",
     "crl/bad-issuer",
+    "crl/bad-name",
     "crl/bad-reason-code",
     "crl/bad-revoked-certificates",
     "crl/bad-revoked-entry",
@@ -5551,6 +5690,23 @@
     "lint/bad-severity",
     "lint/unknown-profile",
     "lint/unparseable",
+    "mcp/bad-arguments",
+    "mcp/bad-json",
+    "mcp/bad-option",
+    "mcp/busy",
+    "mcp/eku-absent",
+    "mcp/internal-error",
+    "mcp/no-lint-verb",
+    "mcp/output-too-large",
+    "mcp/path-format-refused",
+    "mcp/path-not-file",
+    "mcp/path-outside-root",
+    "mcp/port-refused",
+    "mcp/private-key-refused",
+    "mcp/rate-limited",
+    "mcp/too-large",
+    "mcp/too-many-subscriptions",
+    "mcp/unknown-oid-name",
     "merkle/bad-hash-length",
     "merkle/bad-input",
     "merkle/bad-proof",
@@ -5993,6 +6149,7 @@
     "x509/bad-extensions",
     "x509/bad-input",
     "x509/bad-issuer",
+    "x509/bad-name",
     "x509/bad-signature-algorithm",
     "x509/bad-tbs",
     "x509/bad-validity",
@@ -6027,6 +6184,7 @@
     "kem",
     "key",
     "lint",
+    "mcp",
     "merkle",
     "ocsp",
     "oid",
@@ -6072,7 +6230,6 @@
     "cmc/too-large",
     "cmp/bad-kem-ciphertext",
     "cmp/bad-kem-data",
-    "cmp/bad-key-rec-rep",
     "cmp/bad-nonce",
     "cmp/bad-response",
     "cmp/bad-status-info",
@@ -6127,7 +6284,6 @@
     "ocsp/bad-single-response",
     "ocsp/bad-tbs-request",
     "ocsp/not-a-request",
-    "oid/non-minimal",
     "oid/unknown-name",
     "path/aia-bad-body",
     "path/aia-empty",
@@ -6146,7 +6302,6 @@
     "scep/unsupported-message-type",
     "sec1/not-an-ec-private-key",
     "smime/bad-capabilities",
-    "smime/bad-capability",
     "smime/bad-ess-cert-id",
     "smime/bad-ess-cert-id-v2",
     "smime/bad-policies",

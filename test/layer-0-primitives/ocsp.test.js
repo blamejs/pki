@@ -464,6 +464,25 @@ async function run() {
     { requestorName: _rnAB, signer: { cert: w.responderCertDer, key: w.responderKeyPkcs8 } });
   check("requestorName accepts an ArrayBuffer DER Name (#68 ocsp _nameDer 1-form widening)",
     pki.schema.ocsp.parseRequest(signedReqAB).requestorName != null);
+  // CVE-2009-2408: a requestorName carrying a control character is refused, and a requestorName
+  // whose bytes are not a Name is refused rather than written.
+  var _rnNul = b.sequence([b.set([b.sequence([b.oid(pki.oid.byName("commonName")), Buffer.from("0c03610062", "hex")])])]);
+  var _rnNulCode = await codeOfAsync(function () { return pki.ocsp.buildRequest({ cert: w.targetCertDer, issuer: w.issuerCertDer }, { requestorName: _rnNul, signer: { cert: w.responderCertDer, key: w.responderKeyPkcs8 } }); });
+  check("NC1. a requestorName whose UTF8String holds NUL -> ocsp/bad-input (got " + _rnNulCode + ")", _rnNulCode === "ocsp/bad-input");
+  var _rnNotName = await codeOfAsync(function () { return pki.ocsp.buildRequest({ cert: w.targetCertDer, issuer: w.issuerCertDer }, { requestorName: b.utf8("R"), signer: { cert: w.responderCertDer, key: w.responderKeyPkcs8 } }); });
+  check("NC2. a requestorName that is not a Name -> ocsp/bad-input (got " + _rnNotName + ")", _rnNotName === "ocsp/bad-input");
+  // A responder certificate whose subject holds DELETE is not written as a byName responderID. The
+  // certificate is the world's responder with its subject commonName rewritten in place as a
+  // UTF8String of the same length holding DELETE.
+  var _cnTlv = function (tag, text) { return Buffer.concat([Buffer.from([tag, text.length]), Buffer.from(text, "latin1")]).toString("hex"); };
+  var _respHex = w.responderCertDer.toString("hex");
+  var _cnFrom = [0x13, 0x0c].map(function (t) { return _cnTlv(t, "OCSP Responder"); }).filter(function (h) { return _respHex.indexOf(h) !== -1; })[0];
+  var _respDel = Buffer.from(_respHex.split(_cnFrom).join(_cnTlv(0x0c, "OCSP Res" + String.fromCharCode(0x7f) + "onder")), "hex");
+  var _byNameDel = await codeOfAsync(function () {
+    return pki.ocsp.sign({ responderID: "byName", responses: [{ cert: w.targetCertDer, issuer: w.issuerCertDer, status: "good", thisUpdate: TU, nextUpdate: NU }] },
+      { cert: _respDel, key: w.responderKeyPkcs8 });
+  });
+  check("NC3. a byName responderID from a responder subject holding DELETE -> ocsp/bad-input (got " + _byNameDel + ")", _byNameDel === "ocsp/bad-input");
   check("requestorName must be a DER Name Buffer or a parsed Name",
     (await codeOfAsync(function () { return pki.ocsp.buildRequest({ cert: w.targetCertDer, issuer: w.issuerCertDer }, { requestorName: 42 }); })) === "ocsp/bad-input");
   check("a signer cert given as a parsed certificate is rejected (needs DER/PEM to embed verbatim)",
@@ -571,6 +590,23 @@ async function run() {
   check("VR10. a non-certificate opts.certs entry -> ocsp/bad-input", (await codeOfAsync(function () { return pki.ocsp.verifyRequest(noCerts, { certs: [42] }); })) === "ocsp/bad-input");
   check("VR11. verifyRequest accepts a PEM OCSP REQUEST string", (await pki.ocsp.verifyRequest(await pki.ocsp.buildRequest({ cert: w.targetCertDer, issuer: w.issuerCertDer }, Object.assign({ pem: true }, reqSigner)))).signatureValid === true);
   check("VR12. a valid-DER but non-certificate signer (opts.certs) -> ocsp/bad-signer-cert", (await codeOfAsync(function () { return pki.ocsp.verifyRequest(noCerts, { certs: [Buffer.from([0x30, 0x03, 0x02, 0x01, 0x00])] }); })) === "ocsp/bad-signer-cert");
+  // VR12b/c: each opts.certs entry is size-checked, copied and parsed before the next slot is read.
+  function vrCountingList(first) {
+    var reads = { n: 0 }, list = [first];
+    for (var si = 1; si <= 4; si++) {
+      Object.defineProperty(list, si, { enumerable: true, configurable: true,
+        get: function () { reads.n += 1; return Buffer.alloc(1024 * 1024); } });
+    }
+    return { list: list, reads: reads };
+  }
+  var vrMal = vrCountingList(Buffer.from([0x30, 0x03, 0x02, 0x01, 0x00]));
+  var vrMalCode = await codeOfAsync(function () { return pki.ocsp.verifyRequest(noCerts, { certs: vrMal.list }); });
+  check("VR12b. a malformed opts.certs[0] is refused before opts.certs[1] is read (" + vrMalCode + ", " + vrMal.reads.n + " later reads)",
+    vrMalCode === "ocsp/bad-signer-cert" && vrMal.reads.n === 0);
+  var vrBig = vrCountingList(new Uint8Array(pki.C.LIMITS.DER_MAX_BYTES + 1));
+  var vrBigCode = await codeOfAsync(function () { return pki.ocsp.verifyRequest(noCerts, { certs: vrBig.list }); });
+  check("VR12c. an oversized opts.certs[0] is refused on its size before opts.certs[1] is read (" + vrBigCode + ", " + vrBig.reads.n + " later reads)",
+    vrBigCode === "ocsp/bad-input" && vrBig.reads.n === 0);
   // VR13: RFC 6960 sec. 4.1.1 certs is an unordered SEQUENCE OF Certificate. Rebuild the request so
   // its signer certificate is NOT first (a chain cert precedes it); the signer is still found.
   function reorderCerts(reqDer, certDers) {
@@ -647,6 +683,15 @@ async function run() {
   var vrPending2 = pki.ocsp.verifyRequest(noCerts, { certs: [certBuf] });
   certBuf.fill(0);   // mutate the caller-owned opts.certs buffer during the await window
   check("VR18. mutating an opts.certs buffer across the await does not change the verdict", (await vrPending2).signatureValid === true);
+  var certSlotZero = Buffer.from(w.issuerCertDer);
+  var certAccessorList = [certSlotZero];
+  Object.defineProperty(certAccessorList, 1, { enumerable: true, configurable: true,
+    get: function () { certSlotZero.fill(0); return w.targetCertDer; } });
+  var vr18aCode = "NO-THROW", vr18a = null;
+  try { vr18a = await pki.ocsp.verifyRequest(noCerts, { certs: certAccessorList }); }
+  catch (e) { vr18aCode = (e && e.code) || String(e); }
+  check("VR18a. an accessor at opts.certs[1] that zeroes the bytes of opts.certs[0] leaves [0] verifying the request (" + vr18aCode + ")",
+    vr18aCode === "NO-THROW" && vr18a.signatureValid === true);
   // VR19: several certificates in the (unordered) certs field share the signing key -- an expired
   // certificate beside its renewal. All verify; ALL are surfaced so the responder can pick a usable
   // one rather than being handed only whichever appears first.
@@ -741,6 +786,64 @@ async function run() {
       return pki.ocsp.sign({ responderID: "byName", responses: [{ certID: 20, status: "good", thisUpdate: recent, nextUpdate: new Date(Date.now() + 7 * 24 * 3600 * 1000) }] },
         { cert: w.responderCertDer, key: w.responderKeyPkcs8 });
     })) === "ocsp/bad-input");
+  // A pre-encoded CertID is held to the rule pki.schema.ocsp.parseResponse reads it under: exactly
+  // one canonical DER CertID. Any other is refused with ocsp/bad-input before anything is signed.
+  function certIdWith(params) {
+    var alg = pki.asn1.build.sequence([pki.asn1.build.oid("1.3.14.3.2.26"), params]);
+    return pki.asn1.build.sequence([alg, pki.asn1.build.octetString(Buffer.alloc(20, 1)),
+      pki.asn1.build.octetString(Buffer.alloc(20, 2)), pki.asn1.build.integer(5n)]);
+  }
+  async function signWithCertId(certID) {
+    var out = null;
+    var c = await codeOfAsync(async function () {
+      out = await pki.ocsp.sign({ responderID: "byName", responses: [{ certID: certID, status: "good", thisUpdate: recent,
+        nextUpdate: new Date(Date.now() + 7 * 24 * 3600 * 1000) }] }, { cert: w.responderCertDer, key: w.responderKeyPkcs8 });
+    });
+    return { code: c, readBack: out === null ? "NOT-BUILT" : codeOf(function () { pki.schema.ocsp.parseResponse(out); }) };
+  }
+  var ctlCertId = await signWithCertId(certIdWith(pki.asn1.build.nullValue()));
+  check("CONTROL a canonical pre-encoded CertID with NULL parameters is signed and read back",
+    ctlCertId.code === "NO-THROW" && ctlCertId.readBack === "NO-THROW");
+  var badCertIds = [
+    ["hash parameters that are a BOOLEAN whose TRUE is 0x01", certIdWith(Buffer.from([0x01, 0x01, 0x01]))],
+    ["hash parameters that are a GeneralString holding an escape, whose content the toolkit cannot prove canonical",
+      certIdWith(Buffer.from([0x1b, 0x01, 0x1b]))],
+    ["a CertID followed by trailing bytes, which splice a field into the signed SingleResponse",
+      Buffer.concat([certIdWith(pki.asn1.build.nullValue()), Buffer.from([0x05, 0x00])])],
+    ["bytes that are not a DER element", Buffer.from([0xff])],
+    ["a NULL rather than a CertID SEQUENCE", Buffer.from([0x05, 0x00])],
+    ["a CertID with three fields", pki.asn1.build.sequence([pki.asn1.build.sequence([pki.asn1.build.oid("1.3.14.3.2.26")]),
+      pki.asn1.build.octetString(Buffer.alloc(20, 1)), pki.asn1.build.integer(5n)])],
+  ];
+  for (var bci = 0; bci < badCertIds.length; bci++) {
+    var badCertId = await signWithCertId(badCertIds[bci][1]);
+    check("a pre-encoded CertID holding " + badCertIds[bci][0] + " -> ocsp/bad-input (" + badCertId.code +
+      ", read back: " + badCertId.readBack + ")", badCertId.code === "ocsp/bad-input");
+  }
+  // The nesting depth of a pre-encoded CertID is counted where it sits in the response: for every
+  // depth of its hash parameters, sign() either refuses with ocsp/bad-input or returns a response
+  // pki.schema.ocsp.parseResponse reads with its default caps.
+  var unreadableCertIds = [];
+  for (var cidDepth = 44; cidDepth <= 62; cidDepth++) {
+    var deepParams = pki.asn1.build.nullValue();
+    for (var cdk = 0; cdk < cidDepth; cdk++) deepParams = pki.asn1.build.sequence([deepParams]);
+    var deepCertId = await signWithCertId(certIdWith(deepParams));
+    if (deepCertId.code === "ocsp/bad-input") continue;
+    if (deepCertId.code !== "NO-THROW" || deepCertId.readBack !== "NO-THROW") {
+      unreadableCertIds.push(cidDepth + ":" + deepCertId.code + "/" + deepCertId.readBack);
+    }
+  }
+  check("no CertID parameters depth from 44 to 62 is signed into a response the toolkit cannot read back (" +
+    unreadableCertIds.join(", ") + ")", unreadableCertIds.length === 0);
+  // The pre-encoded CertID is copied when sign() is called: bytes the caller rewrites while the
+  // signature is pending are not the bytes the response carries.
+  var mutableCertId = Buffer.from(rawCertId);
+  var racedCertIdP = pki.ocsp.sign({ responderID: "byName", responses: [{ certID: mutableCertId, status: "good", thisUpdate: recent,
+    nextUpdate: new Date(Date.now() + 7 * 24 * 3600 * 1000) }] }, { cert: w.responderCertDer, key: w.responderKeyPkcs8 });
+  mutableCertId.fill(0x05);
+  var racedCertId = await racedCertIdP;
+  check("a pre-encoded CertID rewritten after sign() is called does not change the signed response",
+    (await pki.ocsp.verify(racedCertId, { cert: w.targetCertDer, issuer: w.issuerCertDer, time: new Date() })).status === "good");
   // The responder key is read several promise turns after sign() returns, so PKCS#8 bytes
   // stay caller-owned across that gap. Capturing only the reference stops responder.key =
   // other but not a rewrite of the bytes themselves, which yields a response carrying this
@@ -1212,8 +1315,54 @@ async function run() {
   check("...naming the clause", refusalMsg.indexOf("RFC 6960 4.4.6") > 0 || refusalMsg.indexOf("sec. 4.4.6") > 0);
 
   await testHttpRequest(w);
+  await testSingleExtensionNameFieldsRefused(w);
 
   console.log("CHECKS " + helpers.getChecks());
+}
+
+// CVE-2009-2408: a pre-encoded singleExtension carrying a certificateIssuer (RFC 6960 sec. 4.4.5) or a
+// CRL reference (sec. 4.4.2) is read by its syntax, so a directoryName, an otherName or a CRL URL
+// holding NUL is refused, as the object form's crlUrl is.
+async function testSingleExtensionNameFieldsRefused(w) {
+  var F = require("../helpers/name-control-fixtures");
+  var gn = F.gn, ext = F.ext, NUL = F.NUL;
+  function signWith(singleExtensions, status) {
+    return codeOfAsync(function () {
+      return pki.ocsp.sign({ responderID: "byName", responses: [{ cert: w.targetCertDer, issuer: w.issuerCertDer,
+        status: status || { revoked: new Date("2026-06-01T00:00:00Z") }, thisUpdate: TU, nextUpdate: NU, singleExtensions: singleExtensions }] },
+      { cert: w.responderCertDer, key: w.responderKeyPkcs8 });
+    });
+  }
+  var rows = [["a certificateIssuer directoryName holding NUL", [ext("certificateIssuer", b.sequence([gn.dirNul]), true)]],
+    ["a certificateIssuer otherName holding NUL", [ext("certificateIssuer", b.sequence([gn.otherNameNul]), true)]],
+    ["a pre-encoded CRL reference crlUrl holding NUL", [ext("ocspCrl", b.sequence([b.explicit(0, b.ia5("http://crl.example" + NUL + "/"))]))]],
+    ["an object-form CRL reference crlUrl holding NUL", { crlReferences: { crlUrl: "http://crl.example" + NUL + "/" } }]];
+  for (var i = 0; i < rows.length; i++) {
+    var got = await signWith(rows[i][1]);
+    check("PN1. ocsp.sign refuses " + rows[i][0] + " ocsp/bad-input (got " + got + ")", got === "ocsp/bad-input");
+  }
+  check("PN2. CONTROL ocsp.sign writes a certificateIssuer and a CRL reference of plain text",
+    (await signWith([ext("certificateIssuer", b.sequence([gn.dirOk]), true), ext("ocspCrl", b.sequence([b.explicit(0, b.ia5("http://crl.example/"))]))])) === "NO-THROW");
+  // A singleRequestExtension is read the way parseRequest reads it, and a ServiceLocator (sec. 4.4.6)
+  // carries an issuer Name and an AIA locator.
+  function requestWith(singles) {
+    return codeOfAsync(function () {
+      return pki.ocsp.buildRequest({ cert: w.targetCertDer, issuer: w.issuerCertDer, singleRequestExtensions: singles });
+    });
+  }
+  var reqRows = [["a serviceLocator issuer Name holding NUL", [ext("ocspServiceLocator", F.serviceLocator(F.nameOf(b.utf8("CA" + NUL + "x")), gn.uriOk))]],
+    ["a serviceLocator locator directoryName holding NUL", [ext("ocspServiceLocator", F.serviceLocator(F.nameOf(b.utf8("CA")), gn.dirNul))]],
+    ["a subjectAltName directoryName holding NUL", [ext("subjectAltName", b.sequence([gn.dirNul]))]],
+    ["an entry that is not an Extension", [b.utf8("x")]]];
+  for (var r = 0; r < reqRows.length; r++) {
+    var rg = await requestWith(reqRows[r][1]);
+    check("PN3. ocsp.buildRequest refuses " + reqRows[r][0] + " in singleRequestExtensions (got " + rg + ")",
+      typeof rg === "string" && rg.indexOf("ocsp/") === 0 && rg !== "NO-THROW");
+  }
+  var nulLocator = await requestWith([ext("ocspServiceLocator", F.serviceLocator(F.nameOf(b.utf8("CA" + NUL + "x")), gn.uriOk))]);
+  check("PN3. the serviceLocator Name refusal is ocsp/bad-input (got " + nulLocator + ")", nulLocator === "ocsp/bad-input");
+  var cleanReq = await requestWith([ext("ocspServiceLocator", F.serviceLocator(F.nameOf(b.utf8("CA")), gn.uriOk))]);
+  check("PN3. CONTROL ocsp.buildRequest writes a serviceLocator of plain text (got " + cleanReq + ")", cleanReq === "NO-THROW");
 }
 
 // RFC 6960 Appendix A.1 gives the request two HTTP shapes and RFC 5019 sec. 5 says which to use:

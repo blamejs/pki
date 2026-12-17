@@ -45,9 +45,85 @@ function install() {
 
 function b64(s) { return Buffer.from(s, "base64"); }
 
+// Every buffer node's private-key export returns, recorded before the toolkit captures the method.
+var privateExports = [];
+function installExportRecorder() {
+  var proto = Object.getPrototypeOf(require("node:crypto").generateKeyPairSync("ed25519").privateKey);
+  var realExport = proto.export;
+  Object.defineProperty(proto, "export", {
+    value: function () {
+      var out = realExport.apply(this, arguments);
+      if (out instanceof Uint8Array) privateExports.push(out);
+      return out;
+    },
+    writable: true, configurable: true,
+  });
+}
+
 function run(input) {
   var p = JSON.parse(input);
   install();
+  if (p.op === "key-export-raw") {
+    // `pki.key.export` of a private key as raw-private or raw-seed. The engine's export is the first
+    // copy of the secret; every buffer it returned is either the one the caller receives or cleared.
+    installExportRecorder();
+    var pkiX = require("../../index.js");
+    var der = b64(p.key);
+    pkiX.webcrypto.subtle.importKey("pkcs8", der, { name: p.algorithm }, true, ["sign"]).then(function (k) {
+      privateExports.length = 0;
+      return pkiX.key.export(k, { format: p.format });
+    }).then(function (out) {
+      var secret = Buffer.from(out);
+      var leftover = 0, returnedIsEngineCopy = false;
+      for (var i = 0; i < privateExports.length; i++) {
+        var b = privateExports[i];
+        if (b === out || (b.buffer === out.buffer && b.byteOffset === out.byteOffset)) { returnedIsEngineCopy = true; continue; }
+        if (Buffer.compare(Buffer.from(b), secret) === 0) leftover++;
+      }
+      process.stdout.write(JSON.stringify({ code: "NO-THROW", exports: privateExports.length, leftover: leftover,
+        returnedIsEngineCopy: returnedIsEngineCopy, wiped: records.length }) + "\n");
+    }, function (e) {
+      process.stdout.write(JSON.stringify({ code: (e && e.code) || ("RAW:" + (e && e.message)) }) + "\n");
+    });
+    return;
+  }
+  if (p.op === "private-export-leftover") {
+    // A verb that exports a private key as PKCS#8 on its way to something else: `exportKey("pkcs8")`,
+    // `wrapKey("pkcs8", ...)` accepted or refused, and `pki.ct.signSct`. Every buffer node's
+    // private-key export returned during the verb is the toolkit's own copy, and each must be all
+    // zero once the verb has settled, whether it returned or threw.
+    installExportRecorder();
+    var pkiE = require("../../index.js");
+    var subtleE = pkiE.webcrypto.subtle;
+    var keyDer = b64(p.key);
+    var importAlg = p.algorithm === "ECDSA" ? { name: "ECDSA", namedCurve: "P-256" } : { name: p.algorithm };
+    var usages = p.algorithm === "ECDSA" || p.algorithm.indexOf("ML-DSA") === 0 ? ["sign"] : ["deriveBits"];
+    Promise.all([
+      subtleE.importKey("pkcs8", keyDer, importAlg, true, usages),
+      subtleE.generateKey({ name: "AES-GCM", length: 256 }, true, ["wrapKey"]),
+      subtleE.generateKey({ name: "AES-KW", length: 256 }, true, ["wrapKey"]),
+    ]).then(function (ks) {
+      privateExports.length = 0;
+      if (p.verb === "export-pkcs8") return subtleE.exportKey("pkcs8", ks[0]);
+      if (p.verb === "wrap-pkcs8") return subtleE.wrapKey("pkcs8", ks[0], ks[1], { name: "AES-GCM", iv: new Uint8Array(12) });
+      if (p.verb === "wrap-pkcs8-refused-iv") return subtleE.wrapKey("pkcs8", ks[0], ks[1], { name: "AES-GCM", iv: new Uint8Array(0) });
+      if (p.verb === "wrap-pkcs8-refused-kw") return subtleE.wrapKey("pkcs8", ks[0], ks[2], { name: "AES-KW" });
+      if (p.verb === "ct-sign-sct") return pkiE.ct.signSct({ entryType: 0, leafCert: b64(p.cert) }, keyDer);
+      if (p.verb === "ct-sign-sct-refused") {
+        return pkiE.ct.signSct({ entryType: 0, leafCert: b64(p.cert) }, keyDer, { logId: Buffer.alloc(32) });
+      }
+      throw new Error("unknown verb " + p.verb);
+    }).then(function () { return "NO-THROW"; }, function (e) { return (e && e.code) || ("RAW:" + (e && e.message)); })
+      .then(function (outcome) {
+        var live = 0;
+        for (var i = 0; i < privateExports.length; i++) {
+          var x = privateExports[i];
+          for (var j = 0; j < x.length; j++) { if (x[j] !== 0) { live++; break; } }
+        }
+        process.stdout.write(JSON.stringify({ code: outcome, exports: privateExports.length, live: live }) + "\n");
+      });
+    return;
+  }
   var pki = require("../../index.js");
   var callerKey = b64(p.key);
   var keyBefore = Buffer.from(callerKey);
@@ -139,8 +215,8 @@ function run(input) {
       pop: { type: "keyAgreement", method: "agreeMAC", key: callerKey, caCert: b64(p.cert) },
     });
   } else if (p.op === "composite-kem-public-from-private") {
-    // The derivation re-encodes the ML-KEM seed as a OneAsymmetricKey for the key engine to read,
-    // which is a second copy of the seed alongside the caller's snapshot and the key octets.
+    // The derivation copies the caller's key and the key octets; the ML-KEM seed is imported as
+    // `raw-seed` straight from the key octets, with no re-encoded copy of its own.
     work = pki.key.publicFromPrivate(callerKey);
   } else if (p.op === "cmc-build-mac") {
     work = pki.cmc.build({ requests: [{ tcr: b64(p.csr) }] },

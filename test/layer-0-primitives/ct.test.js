@@ -620,6 +620,34 @@ async function testSignSct() {
   check("114c. a precert_entry carrying a leafCert -> ct/bad-input (that field belongs to x509_entry)", (await vres(function () { return pki.ct.signSct({ entryType: 1, tbsCertificate: Buffer.alloc(40, 0x33), issuerKeyHash: Buffer.alloc(32, 0x44), leafCert: leaf }, ecPriv); })) === "ct/bad-input");
   check("114d. verifySct refuses the same entry shape (one reader for both directions)", (await vres(function () { return pki.ct.verifySct({ entryType: 0, leafCert: leaf, leafcert: leaf }, sct, ecSpki); })) === "ct/bad-input");
   check("115. signSct accepts a PEM-string log key", (await pki.ct.verifySct(entry, await pki.ct.signSct(entry, ecPair.privateKey.export({ type: "pkcs8", format: "pem" })), ecSpki)) === true);
+  // A PEM log key is decoded by the toolkit's own reader, so it meets the same checks as DER: one DER
+  // value, and an elliptic-curve key's stored public points in a form RFC 5480 sec. 2.2 allows.
+  function pemOf(der, label) { return "-----BEGIN " + label + "-----\n" + der.toString("base64").match(/.{1,64}/g).join("\n") + "\n-----END " + label + "-----\n"; }
+  check("115a. signSct refuses a PEM log key whose PKCS#8 is followed by a trailing byte -> ct/bad-input",
+    (await vres(function () { return pki.ct.signSct(entry, pemOf(Buffer.concat([ecPriv, Buffer.from([0])]), "PRIVATE KEY")); })) === "ct/bad-input");
+  var ecJwk = ecPair.publicKey.export({ format: "jwk" });
+  var ecPub = Buffer.concat([Buffer.from([4]), Buffer.from(ecJwk.x, "base64url"), Buffer.from(ecJwk.y, "base64url")]);
+  var ecRoot = require("../../lib/asn1-der").decode(ecPriv);
+  function oneAsymmetricKey(form) {
+    var p = Buffer.from(ecPub); p[0] = form;
+    var bs = Buffer.concat([Buffer.from([0x81, p.length + 1, 0]), p]);
+    var body = Buffer.concat([Buffer.from([0x02, 0x01, 0x01]), ecRoot.children[1].bytes, ecRoot.children[2].bytes, bs]);
+    return Buffer.concat([Buffer.from([0x30, 0x81, body.length]), body]);
+  }
+  var hybridForm = (ecPub[64] & 1) ? 7 : 6;
+  check("115b. signSct refuses a PEM log key whose OneAsymmetricKey publicKey is in the hybrid form -> ct/bad-input",
+    (await vres(function () { return pki.ct.signSct(entry, pemOf(oneAsymmetricKey(hybridForm), "PRIVATE KEY")); })) === "ct/bad-input");
+  check("115c. CONTROL: the same OneAsymmetricKey with an uncompressed publicKey signs",
+    (await pki.ct.verifySct(entry, await pki.ct.signSct(entry, pemOf(oneAsymmetricKey(4), "PRIVATE KEY")), ecSpki)) === true);
+  check("115d. signSct accepts an EC PRIVATE KEY PEM log key",
+    (await pki.ct.verifySct(entry, await pki.ct.signSct(entry, ecPair.privateKey.export({ type: "sec1", format: "pem" })), ecSpki)) === true);
+  check("115e. signSct accepts an RSA PRIVATE KEY PEM log key",
+    (await pki.ct.verifySct(entry, await pki.ct.signSct(entry, rsaPair.privateKey.export({ type: "pkcs1", format: "pem" })),
+      rsaPair.publicKey.export({ type: "spki", format: "der" }))) === true);
+  check("115f. signSct refuses a key spec in the PEM format -> ct/bad-input",
+    (await vres(function () { return pki.ct.signSct(entry, { key: pemOf(Buffer.concat([ecPriv, Buffer.from([0])]), "PRIVATE KEY"), format: "pem", type: "pkcs8" }); })) === "ct/bad-input");
+  check("115g. signSct refuses an ENCRYPTED PRIVATE KEY PEM log key -> ct/bad-input",
+    (await vres(function () { return pki.ct.signSct(entry, ecPair.privateKey.export({ type: "pkcs8", format: "pem", cipher: "aes-256-cbc", passphrase: "pw" })); })) === "ct/bad-input");
   check("116. signSct rejects a public-key SPKI (needs the private key) -> ct/bad-input", (await vres(function () { return pki.ct.signSct(entry, ecSpki); })) === "ct/bad-input");
   check("117. signSct rejects a public KeyObject -> ct/bad-input", (await vres(function () { return pki.ct.signSct(entry, ecPair.publicKey); })) === "ct/bad-input");
   check("118. signSct accepts a private KeyObject", (await pki.ct.verifySct(entry, await pki.ct.signSct(entry, ecPair.privateKey), ecSpki)) === true);
@@ -651,6 +679,59 @@ async function run() {
   testEncodeSctList();
   await testSignSct();
   await testCapsPrecedeAllocation();
+  await testRsaLogKeyPrimalityTestedOnce();
+  testLogKeyExportCleared();
+}
+
+/* signSct exports the log key as PKCS#8 to import it for signing. That export is the module's own copy
+   of the private key, so it is all zero once the call has settled, whether the SCT was signed or the
+   call was refused after the export (a wrong opts.logId). Observed from a child process that records
+   every buffer node's private-key export returns, for the reason test/helpers/observe-secret-wipe.js
+   states. */
+function testLogKeyExportCleared() {
+  var nodeCrypto = require("crypto");
+  var ecPriv = nodeCrypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "der" });
+  var cases = [["ct-sign-sct", "NO-THROW"], ["ct-sign-sct-refused", "ct/bad-input"]];
+  for (var i = 0; i < cases.length; i++) {
+    var run = require("node:child_process").spawnSync(process.execPath,
+      [require("node:path").join(__dirname, "../helpers/observe-secret-wipe.js")],
+      { encoding: "utf8", input: JSON.stringify({ op: "private-export-leftover", verb: cases[i][0], algorithm: "ECDSA",
+        key: ecPriv.toString("base64"), cert: Buffer.alloc(50, 0x5A).toString("base64") }) });
+    var rep = null;
+    if (!run.error && run.status === 0) {
+      try { rep = JSON.parse(String(run.stdout).trim().split("\n").pop()); } catch (_e) { rep = null; }
+    }
+    check("signSct (" + cases[i][0] + ") leaves every PKCS#8 export of the log key cleared (" +
+      (rep ? rep.code + ", " + rep.live + " of " + rep.exports + " live" : "no report: " + String(run.stderr).slice(0, 300)) + ")",
+    rep !== null && rep.code === cases[i][1] && rep.exports >= 1 && rep.live === 0);
+  }
+}
+
+/* signSct imports a PEM or DER log key into a fresh key object on every call and derives its public
+   half, which runs the probable-prime test on each RSA factor: about 140 ms for an RSA-4096 key. The
+   verdict for a factor list that passed is kept, so a second call with the same key does not test
+   the factors again. MEASURED against the first call on the same machine: a later call takes less
+   than a third of it. */
+async function testRsaLogKeyPrimalityTestedOnce() {
+  var nodeCrypto = require("crypto");
+  var rsa = nodeCrypto.generateKeyPairSync("rsa", { modulusLength: 4096 });
+  var pem = rsa.privateKey.export({ format: "pem", type: "pkcs8" });
+  var der = rsa.privateKey.export({ format: "der", type: "pkcs8" });
+  var entry = { entryType: 0, leafCert: Buffer.alloc(50, 0x5A) };
+  function ms(t0) { return Number(process.hrtime.bigint() - t0) / 1e6; }
+  var t0 = process.hrtime.bigint();
+  var first = await pki.ct.signSct(entry, pem);
+  var firstMs = ms(t0);
+  var later = [];
+  for (var i = 0; i < 3; i++) {
+    t0 = process.hrtime.bigint();
+    await pki.ct.signSct(entry, i % 2 === 0 ? pem : der);
+    later.push(ms(t0));
+  }
+  later.sort(function (x, y) { return x - y; });
+  check("signSct with a PEM RSA-4096 log key returns an RSA SCT", first.sigAlg === 1);
+  check("a later signSct with the same RSA-4096 log key, as PEM or DER, takes under a third of the first call (first " +
+    firstMs.toFixed(1) + " ms, later median " + later[1].toFixed(1) + " ms)", later[1] < firstMs / 3);
 }
 
 /* A cap read AFTER the copy costs an allocation the size of a hostile input before the limit that

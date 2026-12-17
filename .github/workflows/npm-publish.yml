@@ -75,10 +75,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Node 26.13.1 LTS
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - name: Set up Node 26.15.0 LTS
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
-          node-version: '26.13.1'
+          node-version: '26.15.0'
 
       - name: Install devDependencies (lockfile-pinned)
         run: npm ci --no-audit --no-fund
@@ -103,10 +103,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Node 26.13.1 LTS
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - name: Set up Node 26.15.0 LTS
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
-          node-version: '26.13.1'
+          node-version: '26.15.0'
 
       - name: Compute version + is_tag flag
         id: version
@@ -347,10 +347,10 @@ jobs:
       id-token: write    # OIDC token for npm provenance + sigstore cosign
     timeout-minutes: 15
     steps:
-      - name: Set up Node 26.13.1 LTS + npm registry auth
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - name: Set up Node 26.15.0 LTS + npm registry auth
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
-          node-version: '26.13.1'
+          node-version: '26.15.0'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Download publish bundle (tarball + SBOM + CHANGELOG)
@@ -452,7 +452,7 @@ jobs:
         # with Sigstore's Fulcio for a short-lived cert bound to the
         # workflow identity, then cosign signs the SBOM. Verifiers reach
         # for the Rekor transparency-log entry.
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
 
       - name: Cosign sign-blob SBOM
         run: |

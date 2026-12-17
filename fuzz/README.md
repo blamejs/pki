@@ -32,6 +32,7 @@ wrapper, which does not support JavaScript targets.
 | File                       | Target                                                |
 | -------------------------- | ----------------------------------------------------- |
 | `x509-parse.fuzz.js`       | `pki.schema.x509.parse`                               |
+| `x509-node-oracle.fuzz.js` | `pki.schema.x509.parse`, differential against the Node.js `X509Certificate` getters (`tbs`, `version`, `signature`, `issuerName`, `subjectName`, `extensions`, added in Node.js 26.14.0). A field that differs fails the run. So does a certificate that one reader accepts and the other refuses, unless a strict DER reader inside the harness finds the X.690, RFC 5280 or OpenSSL attribute-type rule that the certificate breaks, and so does a certificate the toolkit accepts while that DER reader rejects it. A Node getter that throws with no explanation is written to stderr and does not fail the run when it is the only problem found |
 | `c509-parse.fuzz.js`       | `pki.schema.c509.parse` (draft-ietf-cose-cbor-encoded-cert) |
 | `crl-parse.fuzz.js`        | `pki.schema.crl.parse`                                |
 | `csr-parse.fuzz.js`        | `pki.schema.csr.parse`                                |
@@ -72,8 +73,10 @@ wrapper, which does not support JavaScript targets.
 | `webauthn-parse.fuzz.js`   | `pki.webauthn.parseAttestationObject` + `verify` + `parseAuthenticatorData` + `parseClientData` + `verifyAssertion` |
 | `webauthn-mds.fuzz.js`     | `pki.webauthn.verifyMetadataBlob` + `metadataFor` + `metadataAnchors` |
 | `key-decrypt.fuzz.js`      | `pki.key.decrypt` (RFC 5958 / RFC 8018 EncryptedPrivateKeyInfo) |
+| `key-import-raw.fuzz.js`   | `pki.key.import` / `export` with `raw-public`, `raw-private` and `raw-seed` over every family that has a raw form |
 | `hpke-open.fuzz.js`        | `pki.hpke.setupR` + `open` (RFC 9180 recipient path)  |
 | `trust-certdata.fuzz.js`   | `pki.trust.parseCertdata` + `parseCcadbCsv` (NSS certdata + CCADB CSV text) |
+| `mcp-line.fuzz.js`         | `pki.mcp.serve` fed hostile stdin lines: framing, the strict JSON reader, the envelope and era checks, and every built-in tool |
 
 ### Issuance and producing paths
 

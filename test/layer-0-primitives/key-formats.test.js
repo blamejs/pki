@@ -53,8 +53,9 @@ async function testPkcs1() {
   check("7. and the public half exports to the PKCS#1 public encoding",
     (await pki.key.export(pub, { format: "pkcs1" })).equals(RSA_PKCS1_PUB));
 
-  // Multi-prime is readable as a structure and not usable as a key (RFC 7518 sec. 6.3.2.7 refuses
-  // it for JWK, and this toolkit's crypto engine has no multi-prime arm).
+  // A multi-prime key (RFC 8017 App. A.1.2, version 1) imports from PKCS#1 as it does from PKCS#8,
+  // and is held to RFC 8017 sec. 3.2 for every prime: one whose third prime is not a factor of n is
+  // refused.
   var b = pki.asn1.build;
   var k = pki.schema.pkcs1.parse(RSA_PKCS1);
   var multi = b.sequence([b.integer(1n), b.integer(k.modulus), b.integer(k.publicExponent),
@@ -63,9 +64,34 @@ async function testPkcs1() {
     b.sequence([b.sequence([b.integer(3n), b.integer(1n), b.integer(1n)])])]);
   check("8. a multi-prime key parses as a structure",
     pki.schema.pkcs1.parse(multi).otherPrimeInfos.length === 1);
-  check("9. and is refused on import, the engine having no arm for it",
+  check("9. a multi-prime PKCS#1 key whose third prime does not divide n is refused on import",
     (await codeOf(pki.key.import(multi, { format: "pkcs1", algorithm: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" } }))) ===
-      "key/unsupported-key");
+      "webcrypto/data");
+  await testPkcs1MultiPrime(wc, msg);
+}
+
+// The OpenSSL 3- and 4-prime keys of test/fixtures/rsa-multiprime, unwrapped to their PKCS#1 form.
+async function testPkcs1MultiPrime(wc, msg) {
+  var alg = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+  for (var name of ["rsa-3prime.pem", "rsa-4prime.pem"]) {
+    var pem = require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "fixtures", "rsa-multiprime", name), "utf8");
+    var node = crypto.createPrivateKey(pem);
+    var p1 = node.export({ type: "pkcs1", format: "der" });
+    var p1pem = node.export({ type: "pkcs1", format: "pem" });
+    var pub = await pki.key.import(crypto.createPublicKey(node).export({ type: "spki", format: "der" }), { algorithm: alg });
+    var verdicts = [];
+    for (var input of [p1, p1pem]) {
+      var r = await (async function () {
+        var priv = await pki.key.import(input, { format: "pkcs1", algorithm: alg, extractable: true });
+        var signs = await wc.subtle.verify(alg, pub, await wc.subtle.sign(alg, priv, msg), msg);
+        var back = await pki.key.export(priv, { format: "pkcs1" });
+        return signs === true && Buffer.from(back).equals(p1) ? "ok" : "mismatch";
+      })().catch(function (e) { return e.code || e.name; });
+      verdicts.push(r);
+    }
+    check("9a. the OpenSSL " + name + " key imports from PKCS#1 DER and PEM, signs under its public half, and " +
+      "exports to the same PKCS#1 bytes (" + verdicts.join(", ") + ")", verdicts[0] === "ok" && verdicts[1] === "ok");
+  }
 }
 
 // ---- SEC1 ---------------------------------------------------------------
@@ -126,6 +152,12 @@ async function testJwk() {
     typeof ecJwk.y === "string" && typeof ecJwk.d === "string");
   check("20. and imports back on the curve its crv names",
     (await pki.key.import(ecJwk, { format: "jwk", algorithm: { name: "ECDSA", namedCurve: "P-256" } })).algorithm.namedCurve === "P-256");
+  var es256Jwk = Object.assign({}, ecJwk, { alg: "ES256" });
+  var es256Back = await pki.key.import(es256Jwk, { format: "jwk", algorithm: "ECDSA" });
+  check("20a. a P-256 JWK labeled ES256 imports under algorithm \"ECDSA\" on the curve its crv names",
+    es256Back.type === "private" && es256Back.algorithm.namedCurve === "P-256");
+  check("20b. and the same JWK labeled ES384 is refused",
+    (await codeOf(pki.key.import(Object.assign({}, ecJwk, { alg: "ES384" }), { format: "jwk", algorithm: "ECDSA" }))) === "webcrypto/data");
 
   var rsa = await pki.key.generate({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, hash: "SHA-256" }, { extractable: true });
   var rsaJwk = await pki.key.export(rsa.privateKey, { format: "jwk" });

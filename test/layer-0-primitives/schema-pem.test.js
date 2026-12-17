@@ -141,6 +141,11 @@ function testRefusals() {
       pem.decodeBundle("-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123\n\n" +
         wrap(CERT_DER) + "\n-----END RSA PRIVATE KEY-----\n");
     }) === "pem/legacy-headers");
+  check("16b. the single-object reader names an RFC 1421 encrypted body the same way",
+    code(function () {
+      pki.schema.x509.pemDecode("-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123\n\n" +
+        wrap(CERT_DER) + "\n-----END CERTIFICATE-----\n");
+    }) === "pem/legacy-headers");
   check("17. a body carrying a character outside the alphabet is a base64 fault naming its object",
     code(function () {
       pem.decodeBundle(block("CERTIFICATE", CERT_DER) + "-----BEGIN CERTIFICATE-----\n**\n-----END CERTIFICATE-----\n");
@@ -472,9 +477,9 @@ function testBoundaryTrailingWhitespace() {
 function testOversizedInputIsRefusedBeforeItIsRead() {
   var cap = pki.constants.LIMITS.PEM_MAX_BYTES;
   var oversized = Buffer.alloc(cap + (1024 * 1024), 0x2d);
-  var started = Date.now();
+  var started = helpers.monotonicNow();
   var got = code(function () { pki.schema.x509.parse(oversized); });
-  var took = Date.now() - started;
+  var took = helpers.monotonicNow() - started;
   check("50. a buffer past the ceiling is refused for its size", got === "x509/too-large");
   // The bound is one large input against a wall-clock ceiling rather than a ratio, which a
   // loaded machine makes meaningless. Reading 17 MiB of printable bytes took seconds.

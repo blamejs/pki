@@ -129,6 +129,15 @@ function testSmimeCapabilities() {
   // an unknown capability OID surfaces with a null name, not rejected
   var unk = smime.parseSmimeCapabilities(b.sequence([b.sequence([b.oid("1.2.3.4.5")])]));
   check("19. unknown capability OID surfaced (null name)", unk.capabilities[0].capabilityID === "1.2.3.4.5" && unk.capabilities[0].name === null);
+  // The parameters are an open type in a DER attribute value, so a non-DER value is refused.
+  function withParams(hex) {
+    return code(function () {
+      smime.parseSmimeCapabilities(b.sequence([b.sequence([b.oid("1.2.3.4.5"), Buffer.from(hex, "hex")])]));
+    });
+  }
+  check("19b. CONTROL: BOOLEAN FF capability parameters are accepted", withParams("0101ff") === "NO-THROW");
+  check("19b. BOOLEAN 01 capability parameters -> smime/bad-capability", withParams("010101") === "smime/bad-capability");
+  check("19b. a non-minimal INTEGER as capability parameters -> smime/bad-capability", withParams("02020001") === "smime/bad-capability");
 }
 
 // ---- decodeAttribute dispatch ----------------------------------------
@@ -250,6 +259,18 @@ function testBuildSigningCertificateV2() {
     two.certs.length === 2 &&
     two.certs[0].certHash.equals(crypto.createHash("sha256").update(certA).digest()) &&
     two.certs[1].certHash.equals(crypto.createHash("sha256").update(certB).digest()));
+
+  // Each certificate is hashed before the next slot is read: an accessor at certs[1] that zeroes the
+  // bytes of certs[0] runs after certs[0] was hashed, so the binding names the certificate as passed.
+  var slotZero = Buffer.from(certA);
+  var accessorCerts = [slotZero];
+  Object.defineProperty(accessorCerts, 1, { enumerable: true, configurable: true,
+    get: function () { slotZero.fill(0); return certB; } });
+  var accessorTwo = smime.parseSigningCertificateV2(smime.buildSigningCertificateV2(accessorCerts));
+  check("48a. an accessor at certs[1] that zeroes the bytes of certs[0] leaves certs[0] hashed as passed",
+    accessorTwo.certs.length === 2 &&
+    accessorTwo.certs[0].certHash.equals(crypto.createHash("sha256").update(certA).digest()) &&
+    accessorTwo.certs[1].certHash.equals(crypto.createHash("sha256").update(certB).digest()));
 
   check("49. the value is what decodeAttribute dispatches as signingCertificateV2",
     smime.decodeAttribute({ type: O("signingCertificateV2"), values: [av] }).kind === "signingCertificateV2");

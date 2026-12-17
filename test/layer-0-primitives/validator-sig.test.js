@@ -84,6 +84,24 @@ function run() {
   check("ecdsaDerToP1363 s == n (order) -> out of range (CVE-2022-21449 upper bound)", code(function () { sig.ecdsaDerToP1363(bld.sequence([bld.integer(1n), bld.integer(N_P256)]), "P-256", E, CODE); }) === CODE);
   check("ecdsaDerToP1363 r == n (order) -> out of range", code(function () { sig.ecdsaDerToP1363(bld.sequence([bld.integer(N_P256), bld.integer(1n)]), "P-256", E, CODE); }) === CODE);
   check("ecdsaDerToP1363 not a SEQUENCE(r,s) -> rejected", code(function () { sig.ecdsaDerToP1363(bld.sequence([bld.integer(1n)]), "P-256", E, CODE); }) === CODE);
+
+  // The same bound on the other two curves, with each order written out from FIPS 186-5 sec. 3.2.1
+  // (as OpenSSL prints it with `ecparam -param_enc explicit -text`) rather than read from the table
+  // under test.
+  var orders = [
+    ["P-384", 48, BigInt("0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")],
+    ["P-521", 66, BigInt("0x01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409")],
+  ];
+  orders.forEach(function (row) {
+    var n = row[2];
+    check("ecdsaDerToP1363 " + row[0] + " r == n and s == n -> out of range",
+      code(function () { sig.ecdsaDerToP1363(bld.sequence([bld.integer(n), bld.integer(1n)]), row[0], E, CODE); }) === CODE &&
+      code(function () { sig.ecdsaDerToP1363(bld.sequence([bld.integer(1n), bld.integer(n)]), row[0], E, CODE); }) === CODE);
+    check("ecdsaDerToP1363 " + row[0] + " r == n + 1 -> out of range",
+      code(function () { sig.ecdsaDerToP1363(bld.sequence([bld.integer(n + 1n), bld.integer(1n)]), row[0], E, CODE); }) === CODE);
+    check("ecdsaDerToP1363 " + row[0] + " r == s == n - 1 -> accepted at the field width",
+      sig.ecdsaDerToP1363(bld.sequence([bld.integer(n - 1n), bld.integer(n - 1n)]), row[0], E, CODE).length === 2 * row[1]);
+  });
 }
 
 module.exports = { run: run };

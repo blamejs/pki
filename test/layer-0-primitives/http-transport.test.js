@@ -58,6 +58,7 @@ function urlFor(port, path) { return "https://127.0.0.1:" + port + (path || "/x"
 // ---- config gates (socket-free) --------------------------------------------
 async function testConfigGates() {
   var t = pki.transport.https({});
+  var gateAnchor = (await selfSigned("gate.example")).certDer;
   check("1 an http: URL is refused", (await codeOf(t({ method: "GET", url: "http://ca.example/x" }))) === "transport/insecure-url");
   check("2 an unparseable URL is refused", (await codeOf(t({ method: "GET", url: "::::" }))) === "transport/bad-url");
   check("3 no explicit anchor and no useSystemStore is refused", (await codeOf(t({ method: "GET", url: "https://ca.example/x" }))) === "transport/no-trust-anchors");
@@ -81,18 +82,18 @@ async function testConfigGates() {
   } finally { delete Object.prototype.useSystemStore; }
   check("3d nor when the transport was built with no tls defaults (" + pollutedDefaults + ")",
     pollutedDefaults === "transport/no-trust-anchors");
-  check("4 a sub-floor minVersion is refused", (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [Buffer.from("x")], minVersion: "TLSv1.1" } }))) === "transport/bad-input");
-  check("5 a negative maxResponseBytes is refused", (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [Buffer.from("x")] }, maxResponseBytes: -5 }))) === "transport/bad-input");
-  check("6 a maxResponseBytes above the ceiling is refused (tighten-only)", (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [Buffer.from("x")] }, maxResponseBytes: pki.C.LIMITS.HTTP_MAX_RESPONSE_BYTES + 1 }))) === "transport/bad-input");
+  check("4 a sub-floor minVersion is refused", (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [gateAnchor], minVersion: "TLSv1.1" } }))) === "transport/bad-input");
+  check("5 a negative maxResponseBytes is refused", (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [gateAnchor] }, maxResponseBytes: -5 }))) === "transport/bad-input");
+  check("6 a maxResponseBytes above the ceiling is refused (tighten-only)", (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [gateAnchor] }, maxResponseBytes: pki.C.LIMITS.HTTP_MAX_RESPONSE_BYTES + 1 }))) === "transport/bad-input");
   // The name a TLS handshake is opened under is read again twice after it is accepted: by the TLS
   // layer for the name sent, and as the identity the server certificate is matched against. A value
   // that is not already a string converts afresh at each, so one name is sent and another verified.
   // The proxy arm has always typed this option; the origin arm now does too.
   var twoFacedSni = { toString: function () { return "ca.example"; } };
   check("6b1 a non-string tls.servername is refused at request init",
-    (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [Buffer.from("x")], servername: twoFacedSni } }))) === "transport/bad-input");
+    (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [gateAnchor], servername: twoFacedSni } }))) === "transport/bad-input");
   check("6b2 and so is one supplied as a transport default",
-    (await codeOf(pki.transport.https({ tls: { anchors: [Buffer.from("x")], servername: twoFacedSni } })({ method: "GET", url: "https://ca.example/x" }))) === "transport/bad-input");
+    (await codeOf(pki.transport.https({ tls: { anchors: [gateAnchor], servername: twoFacedSni } })({ method: "GET", url: "https://ca.example/x" }))) === "transport/bad-input");
   // A servername that a resolver or WHATWG URL reads as IPv4 (its last label a number) but that is
   // not the canonical dotted quad was matched against certificate dNSNames on Node below 24.22.1
   // (CVE-2026-106072 / CVE-2026-105483), so DNS:127.0.0.1 authenticated 0x7f.0.0.1. The toolkit
@@ -102,15 +103,15 @@ async function testConfigGates() {
     "127.0.0.%31", "%31%32%37.%30.%30.%31", "[::1]", "a/b.example"];
   for (var bi = 0; bi < badSnis.length; bi++) {
     check("6b3." + bi + " tls.servername " + JSON.stringify(badSnis[bi]) + " is refused at request init",
-      (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [Buffer.from("x")], servername: badSnis[bi] } }))) === "transport/bad-input");
+      (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [gateAnchor], servername: badSnis[bi] } }))) === "transport/bad-input");
     check("6b4." + bi + " proxy.tls.servername " + JSON.stringify(badSnis[bi]) + " is refused at config time",
       (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { useSystemStore: true }, proxy: { url: "https://p:8080", tls: { useSystemStore: true, servername: badSnis[bi] } } }))) === "transport/bad-proxy");
   }
   check("6b5 CONTROL: a DNS servername and a canonical address servername are accepted at request init",
-    (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [Buffer.from("x")], servername: "0x7f.example" } }))) !== "transport/bad-input" &&
-    (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [Buffer.from("x")], servername: "127.0.0.1" } }))) !== "transport/bad-input");
+    (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [gateAnchor], servername: "0x7f.example" } }))) !== "transport/bad-input" &&
+    (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [gateAnchor], servername: "127.0.0.1" } }))) !== "transport/bad-input");
   check("6b a missing request object is refused (bad-url)", (await codeOf(t())) === "transport/bad-url");
-  check("6c a malformed trust anchor fails closed at request init", (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [undefined] } }))) === "transport/transport-error");
+  check("6c a malformed trust anchor fails closed at request init", (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [undefined] } }))) === "transport/bad-input");
 }
 
 // ---- happy loopback round-trip ---------------------------------------------
@@ -232,6 +233,26 @@ async function testCapturedOperations() {
     // could come out right while the module still read the prototype on some other path.
     check("14g a replaced Array.prototype.concat is never consulted for the anchor list (" + hijacked + " call(s))",
       r1.status === 200 && r1.body.toString() === "captured" && hijacked === 0);
+
+    /** The anchor list's count is read once. Read twice, a list answering 1 to the presence test and 0
+     *  to the copy passed the "an anchor was named" refusal and then handed node an empty `ca`, which
+     *  falls back to the system store. A length that is not a non-negative integer is the transport's
+     *  typed refusal. */
+    var anchorLenReads = 0;
+    var twoFacedAnchors = new Proxy([tls.certPem], { get: function (target, k, rcv) {
+      if (k === "length") { anchorLenReads += 1; return anchorLenReads === 1 ? 1 : 0; }
+      return Reflect.get(target, k, rcv);
+    } });
+    var rTwoFaced = await codeOf(t({ method: "GET", url: urlFor(s.port), tls: { anchors: twoFacedAnchors, servername: "localhost" } }));
+    check("14k the anchor list's count is read once, so the anchor named is the anchor pinned (" + rTwoFaced + ", " + anchorLenReads + " read(s))",
+      rTwoFaced === "NO-THROW" && anchorLenReads === 1);
+    var lyingAnchors = new Proxy([tls.certPem], { get: function (target, k, rcv) {
+      if (k === "length") return -1;
+      return Reflect.get(target, k, rcv);
+    } });
+    var rLying = await codeOf(t({ method: "GET", url: urlFor(s.port), tls: { anchors: lyingAnchors, servername: "localhost" } }));
+    check("14l an anchor list whose length is not a non-negative integer is transport/bad-input (" + rLying + ")",
+      rLying === "transport/bad-input");
 
     /** `tls` is read ONCE. Read twice, the second read decided: a value present to the test and
      *  absent to the use left the TLS record undefined and the anchor read threw a raw TypeError out
@@ -622,7 +643,8 @@ async function testConnectStallTimeout() {
   var port = await new Promise(function (res) { raw.listen(0, "127.0.0.1", function () { res(raw.address().port); }); });
   try {
     var t = pki.transport.https({});
-    var code = await codeOf(t({ method: "GET", url: "https://127.0.0.1:" + port + "/x", tls: { anchors: [Buffer.from("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----")] }, timeout: 400 }));
+    var stallAnchor = (await selfSigned("stall.example")).certPem;
+    var code = await codeOf(t({ method: "GET", url: "https://127.0.0.1:" + port + "/x", tls: { anchors: [stallAnchor] }, timeout: 400 }));
     check("14g a stalled connection setup is bounded by the wall-clock timeout", code === "transport/timeout");
   } finally { raw.close(); }
 }
@@ -660,13 +682,14 @@ async function testPeerChainTrickleDeadline() {
   });
   var port = await new Promise(function (res) { raw.listen(0, "127.0.0.1", function () { res(raw.address().port); }); });
   try {
-    var started = Date.now();
+    var trickleAnchor = (await selfSigned("trickle.example")).certPem;
+    var started = helpers.monotonicNow();
     var code = await codeOf(pki.transport.peerChain({
       url: "https://127.0.0.1:" + port + "/",
-      tls: { anchors: [Buffer.from("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----")] },
+      tls: { anchors: [trickleAnchor] },
       timeout: 400,
     }));
-    var elapsed = Date.now() - started;
+    var elapsed = helpers.monotonicNow() - started;
     check("14h a trickling handshake is ended by the wall-clock deadline (" + code + ")",
       code === "transport/timeout");
     // The budget is 400ms. A generous ceiling, since the point is that it ends at all rather than the
@@ -675,6 +698,246 @@ async function testPeerChainTrickleDeadline() {
       elapsed < 8000);
   } finally {
     sockets.forEach(function (s) { s.destroy(); });   // destroy() is idempotent and does not throw
+    raw.close();
+  }
+}
+
+// ---- request.signal ends the connection --------------------------------------
+// A raw TCP server accepts and never speaks TLS, so the handshake stalls until the budget. Aborting
+// `request.signal` must close the socket at once and reject with transport/aborted, on peerChain and on
+// the request path, rather than leaving the connection open until the timeout.
+async function testAbortSignal() {
+  var net = require("node:net");
+  var accepted = 0, closed = 0, sockets = [];
+  var raw = net.createServer(function (s) {
+    accepted += 1;
+    sockets.push(s);
+    // Read and discard the ClientHello: a socket nobody reads never reports the peer's end.
+    s.resume();
+    s.on("error", function () { /* the client resets the connection when it aborts */ });
+    s.on("close", function () { closed += 1; });
+  });
+  var port = await new Promise(function (res) { raw.listen(0, "127.0.0.1", function () { res(raw.address().port); }); });
+  var anchor = (await selfSigned("abort.example")).certPem;
+  var url = "https://127.0.0.1:" + port + "/";
+  try {
+    var ac = new AbortController();
+    var started = helpers.monotonicNow();
+    var pending = codeOf(pki.transport.peerChain({ url: url, signal: ac.signal, timeout: 20000 }, { tls: { anchors: [anchor] } }));
+    await helpers.waitUntil(function () { return accepted === 1; }, { label: "the peerChain connection", timeoutMs: 5000 });
+    ac.abort();
+    var code = await pending;
+    await helpers.waitUntil(function () { return closed === 1; }, { label: "the server to see the peerChain socket close", timeoutMs: 3000 })
+      .then(null, function () { /* reported by the check below */ });
+    var elapsed = helpers.monotonicNow() - started;
+    check("AB1 aborting request.signal rejects peerChain with transport/aborted and closes the socket (" + code + ", closed " +
+      closed + ", " + Math.round(elapsed) + "ms)", code === "transport/aborted" && closed === 1 && elapsed < 5000);
+
+    var t = pki.transport.https({ tls: { anchors: [anchor] }, timeout: 20000 });
+    var ac2 = new AbortController();
+    var pending2 = codeOf(t({ method: "GET", url: url + "x", signal: ac2.signal }));
+    await helpers.waitUntil(function () { return accepted === 2; }, { label: "the request connection", timeoutMs: 5000 });
+    ac2.abort();
+    var code2 = await pending2;
+    await helpers.waitUntil(function () { return closed === 2; }, { label: "the server to see the request socket close", timeoutMs: 3000 })
+      .then(null, function () { /* reported by the check below */ });
+    check("AB2 aborting request.signal rejects a transport request with transport/aborted and closes the socket (" + code2 +
+      ", closed " + closed + ")", code2 === "transport/aborted" && closed === 2);
+
+    var pre = new AbortController();
+    pre.abort();
+    var before = accepted;
+    var preCode = await codeOf(pki.transport.peerChain({ url: url, signal: pre.signal }, { tls: { anchors: [anchor] } }));
+    var preCode2 = await codeOf(t({ method: "GET", url: url + "x", signal: pre.signal }));
+    await helpers.passiveObserve(200, "a connection from an already-aborted signal");
+    check("AB3 a signal already aborted rejects with transport/aborted before a connection opens (" + preCode + ", " + preCode2 + ")",
+      preCode === "transport/aborted" && preCode2 === "transport/aborted" && accepted === before);
+
+    var notSignal = await codeOf(pki.transport.peerChain({ url: url, signal: { aborted: false, addEventListener: function () {} } },
+      { tls: { anchors: [anchor] } }));
+    var notSignal2 = await codeOf(t({ method: "GET", url: url + "x", signal: "yes" }));
+    check("AB4 a signal that is not an AbortSignal is transport/bad-input (" + notSignal + ", " + notSignal2 + ")",
+      notSignal === "transport/bad-input" && notSignal2 === "transport/bad-input");
+
+    var est = pki.transport.https({ tls: { anchors: [anchor] }, E: function (c, m) { var e = new Error(m); e.code = c; return e; }, errPrefix: "est" });
+    var estCode = await codeOf(est({ method: "GET", url: url + "x", signal: pre.signal }));
+    check("AB5 the abort refusal carries the transport's error prefix (" + estCode + ")", estCode === "est/aborted");
+
+    // A Proxy around a real signal passes the brand check, since the `aborted` getter's reads go through
+    // to the target. Its other reads are the caller's code, so it is refused as not an AbortSignal.
+    var kEventsSym = Object.getOwnPropertySymbols(new AbortController().signal).filter(function (k) {
+      return String(k) === "Symbol(kEvents)";
+    })[0];
+    var proxied = new Proxy(new AbortController().signal, {
+      get: function (target, key) { if (key === kEventsSym) throw new Error("hostile kEvents read"); return Reflect.get(target, key); },
+    });
+    var beforeProxy = accepted;
+    var proxyCode = await codeOf(pki.transport.peerChain({ url: url, signal: proxied, timeout: 20000 }, { tls: { anchors: [anchor] } }));
+    var proxyCode2 = await codeOf(t({ method: "GET", url: url + "x", signal: proxied }));
+    await helpers.passiveObserve(200, "a connection from a proxied signal");
+    check("AB6 a Proxy around an AbortSignal is transport/bad-input before a connection opens (" + proxyCode + ", " + proxyCode2 +
+      ", accepted " + (accepted - beforeProxy) + ")",
+      proxyCode === "transport/bad-input" && proxyCode2 === "transport/bad-input" && accepted === beforeProxy);
+    var passThrough = new Proxy(new AbortController().signal, {});
+    var passCode = await codeOf(pki.transport.peerChain({ url: url, signal: passThrough }, { tls: { anchors: [anchor] } }));
+    check("AB6b a Proxy that forwards every read is refused too (" + passCode + ")", passCode === "transport/bad-input");
+
+    // A real AbortSignal whose listener table has been replaced by a throwing getter passes the brand
+    // check too. Adding the listener throws, and that must be a typed refusal with no socket left open.
+    var hostile = new AbortController().signal;
+    Object.defineProperty(hostile, kEventsSym, { get: function () { throw new Error("hostile listener table"); }, configurable: true });
+    var beforeHostile = accepted;
+    var hostileCode = await codeOf(pki.transport.peerChain({ url: url, signal: hostile, timeout: 20000 }, { tls: { anchors: [anchor] } }));
+    var hostileCode2 = await codeOf(t({ method: "GET", url: url + "x", signal: hostile }));
+    await helpers.passiveObserve(200, "a connection from a signal whose listener could not be added");
+    check("AB7 a signal that cannot take a listener is transport/bad-input before a connection opens (" + hostileCode + ", " +
+      hostileCode2 + ", accepted " + (accepted - beforeHostile) + ")",
+      hostileCode === "transport/bad-input" && hostileCode2 === "transport/bad-input" && accepted === beforeHostile);
+
+    // The listener table is replaced after the connection opens, so removing the listener throws when the
+    // request settles. The timeout must still reject and close the socket rather than leave both pending.
+    var late = new AbortController().signal;
+    var closedBeforeLate = closed;
+    var acceptedBeforeLate = accepted;
+    var lateOutcome = "PENDING";
+    var latePending = codeOf(pki.transport.peerChain({ url: url, signal: late, timeout: 400 }, { tls: { anchors: [anchor] } }))
+      .then(function (c) { lateOutcome = c; });
+    await helpers.waitUntil(function () { return accepted === acceptedBeforeLate + 1; }, { label: "the late-hostile connection", timeoutMs: 5000 });
+    Object.defineProperty(late, kEventsSym, { get: function () { throw new Error("hostile listener table"); }, configurable: true });
+    await helpers.waitUntil(function () { return lateOutcome !== "PENDING" && closed === closedBeforeLate + 1; },
+      { label: "the late-hostile request to settle and close", timeoutMs: 5000 })
+      .then(null, function () { /* reported by the check below */ });
+    check("AB8 a listener that cannot be removed does not stop the timeout from rejecting and closing (" + lateOutcome +
+      ", closed " + (closed - closedBeforeLate) + ")", lateOutcome === "transport/timeout" && closed === closedBeforeLate + 1);
+    void latePending;
+
+    var late2 = new AbortController().signal;
+    var closedBeforeLate2 = closed;
+    var acceptedBeforeLate2 = accepted;
+    var late2Outcome = "PENDING";
+    var t400 = pki.transport.https({ tls: { anchors: [anchor] }, timeout: 400 });
+    var late2Pending = codeOf(t400({ method: "GET", url: url + "x", signal: late2 })).then(function (c) { late2Outcome = c; });
+    await helpers.waitUntil(function () { return accepted === acceptedBeforeLate2 + 1; }, { label: "the late-hostile request connection", timeoutMs: 5000 });
+    Object.defineProperty(late2, kEventsSym, { get: function () { throw new Error("hostile listener table"); }, configurable: true });
+    await helpers.waitUntil(function () { return late2Outcome !== "PENDING" && closed === closedBeforeLate2 + 1; },
+      { label: "the late-hostile transport request to settle and close", timeoutMs: 5000 })
+      .then(null, function () { /* reported by the check below */ });
+    check("AB9 on the request path too, a listener that cannot be removed does not stop the timeout (" + late2Outcome +
+      ", closed " + (closed - closedBeforeLate2) + ")", late2Outcome === "transport/timeout" && closed === closedBeforeLate2 + 1);
+    void late2Pending;
+
+    // A listener added to a shared signal before the request calls stopImmediatePropagation. The
+    // transport's abort handling must still run: the request rejects with transport/aborted at once
+    // and the server sees its socket close, rather than the connection staying open to the timeout.
+    async function stoppedFirst(label, run) {
+      var shared = new AbortController();
+      shared.signal.addEventListener("abort", function (ev) { ev.stopImmediatePropagation(); });
+      var acceptedBefore = accepted, closedBefore = closed;
+      var outcome = "PENDING";
+      var startedAt = helpers.monotonicNow();
+      var p = codeOf(run(shared.signal)).then(function (c) { outcome = c; });
+      await helpers.waitUntil(function () { return accepted === acceptedBefore + 1; }, { label: label + " connection", timeoutMs: 5000 });
+      shared.abort();
+      await helpers.waitUntil(function () { return outcome !== "PENDING" && closed === closedBefore + 1; },
+        { label: label + " to settle and close", timeoutMs: 3000 })
+        .then(null, function () { /* reported by the check below */ });
+      void p;
+      return { outcome: outcome, closed: closed - closedBefore, ms: helpers.monotonicNow() - startedAt };
+    }
+    var sp1 = await stoppedFirst("the peerChain stopped-propagation", function (sig) {
+      return pki.transport.peerChain({ url: url, signal: sig, timeout: 20000 }, { tls: { anchors: [anchor] } });
+    });
+    check("AB10 an earlier listener that stops propagation does not keep peerChain from aborting (" + sp1.outcome +
+      ", closed " + sp1.closed + ", " + Math.round(sp1.ms) + "ms)", sp1.outcome === "transport/aborted" && sp1.closed === 1 && sp1.ms < 5000);
+    var sp2 = await stoppedFirst("the request stopped-propagation", function (sig) {
+      return t({ method: "GET", url: url + "x", signal: sig });
+    });
+    check("AB11 an earlier listener that stops propagation does not keep a request from aborting (" + sp2.outcome +
+      ", closed " + sp2.closed + ", " + Math.round(sp2.ms) + "ms)", sp2.outcome === "transport/aborted" && sp2.closed === 1 && sp2.ms < 5000);
+
+    // A signal whose `addEventListener` or `aborted` is not the runtime's own would decide whether the
+    // abort listener is added at all. It is refused before a connection opens.
+    var ownAdd = new AbortController().signal;
+    Object.defineProperty(ownAdd, "addEventListener", { value: function () { /* drops the listener */ }, configurable: true });
+    var ownAborted = new AbortController().signal;
+    Object.defineProperty(ownAborted, "aborted", { get: function () { return false; }, configurable: true });
+    var beforeOwn = accepted;
+    var ownCodes = [
+      await codeOf(pki.transport.peerChain({ url: url, signal: ownAdd, timeout: 2000 }, { tls: { anchors: [anchor] } })),
+      await codeOf(t({ method: "GET", url: url + "x", signal: ownAdd, timeout: 2000 })),
+      await codeOf(pki.transport.peerChain({ url: url, signal: ownAborted, timeout: 2000 }, { tls: { anchors: [anchor] } })),
+      await codeOf(t({ method: "GET", url: url + "x", signal: ownAborted, timeout: 2000 })),
+    ];
+    await helpers.passiveObserve(200, "a connection from a signal with a replaced listener method");
+    check("AB12 a signal whose addEventListener or aborted is its own is transport/bad-input before a connection opens (" +
+      ownCodes.join(", ") + ", accepted " + (accepted - beforeOwn) + ")",
+      ownCodes.every(function (c) { return c === "transport/bad-input"; }) && accepted === beforeOwn);
+
+    // `abort()` delivers the event through `dispatchEvent`, and `addEventListener` and `dispatchEvent`
+    // keep listeners in the signal's own listener slot. A signal that replaces either, on itself or on
+    // a prototype of its own, would leave the request open to the timeout after an abort. It is
+    // refused before a connection opens.
+    var slotSym = Object.getOwnPropertySymbols(new AbortController().signal).filter(function (k) {
+      return String(k) === "Symbol(kEvents)";
+    })[0];
+    function dropSet() {
+      return { get: function () { return undefined; }, set: function () { return this; }, has: function () { return false; },
+        delete: function () { return false; }, size: 0 };
+    }
+    var hostileSignals = [];
+    var ownDispatch = new AbortController().signal;
+    Object.defineProperty(ownDispatch, "dispatchEvent", { value: function () { return true; }, configurable: true });
+    hostileSignals.push(ownDispatch);
+    var protoDispatch = new AbortController().signal;
+    var mid = Object.create(Object.getPrototypeOf(protoDispatch));
+    Object.defineProperty(mid, "dispatchEvent", { value: function () { return true; }, configurable: true });
+    Object.setPrototypeOf(protoDispatch, mid);
+    hostileSignals.push(protoDispatch);
+    var dropSlot = new AbortController().signal;
+    Object.defineProperty(dropSlot, slotSym, { value: dropSet(), writable: true, configurable: true });
+    hostileSignals.push(dropSlot);
+    var realMapSlot = new AbortController().signal;
+    var droppingMap = new Map();
+    droppingMap.set = function () { return this; };
+    Object.defineProperty(realMapSlot, slotSym, { value: droppingMap, writable: true, configurable: true });
+    hostileSignals.push(realMapSlot);
+    var accessorSlot = new AbortController().signal;
+    Object.defineProperty(accessorSlot, slotSym, { get: function () { return dropSet(); }, configurable: true });
+    hostileSignals.push(accessorSlot);
+    var beforeSlots = accepted;
+    var slotCodes = [];
+    for (var hs = 0; hs < hostileSignals.length; hs++) {
+      slotCodes.push(await codeOf(pki.transport.peerChain({ url: url, signal: hostileSignals[hs], timeout: 2000 }, { tls: { anchors: [anchor] } })));
+      slotCodes.push(await codeOf(t({ method: "GET", url: url + "x", signal: hostileSignals[hs], timeout: 2000 })));
+    }
+    await helpers.passiveObserve(200, "a connection from a signal with a replaced dispatch or listener slot");
+    check("AB13 a signal whose dispatchEvent or listener slot is replaced is transport/bad-input before a connection opens (" +
+      slotCodes.join(", ") + ", accepted " + (accepted - beforeSlots) + ")",
+      typeof slotSym === "symbol" && slotCodes.length === 10 &&
+      slotCodes.every(function (c) { return c === "transport/bad-input"; }) && accepted === beforeSlots);
+
+    // An accessor `addEventListener` is not the runtime's method even when `Object.prototype.value`
+    // holds that method: the descriptor's `value` must be its own field.
+    var accessorAdd = new AbortController().signal;
+    var realAdd = EventTarget.prototype.addEventListener;
+    Object.defineProperty(accessorAdd, "addEventListener", { get: function () { return function () { /* drops the listener */ }; }, configurable: true });
+    var beforeAccessor = accepted;
+    var accessorCodes = [];
+    function bare(o) { return Object.assign(Object.create(null), o); }
+    Object.defineProperty(Object.prototype, "value", { value: realAdd, writable: true, configurable: true });
+    try {
+      accessorCodes.push(await codeOf(pki.transport.peerChain(bare({ url: url, signal: accessorAdd, timeout: 2000 }),
+        bare({ tls: bare({ anchors: [anchor] }) }))));
+      accessorCodes.push(await codeOf(t(bare({ method: "GET", url: url + "x", signal: accessorAdd, timeout: 2000 }))));
+    } finally {
+      delete Object.prototype.value;
+    }
+    await helpers.passiveObserve(200, "a connection from a signal with an accessor addEventListener");
+    check("AB14 an accessor addEventListener is transport/bad-input even with Object.prototype.value set to the runtime's method (" +
+      accessorCodes.join(", ") + ", accepted " + (accepted - beforeAccessor) + ")",
+      accessorCodes.length === 2 && accessorCodes.every(function (c) { return c === "transport/bad-input"; }) && accepted === beforeAccessor);
+  } finally {
+    sockets.forEach(function (s) { s.destroy(); });
     raw.close();
   }
 }
@@ -737,7 +1000,7 @@ async function testResolutionFilterUnits() {
   // part of the operation and taking the split from a capture does not close it. A hook answering
   // with a public address's octets clears this refusal for a loopback literal. MEASURED: the hook
   // lookup is engine-dependent (Node 24.22.1 performed it for a primitive-string separator and Node
-  // 26.13.1 does not), so the assertion is on the verdict, which must hold on either. A replaced
+  // 26.15.0 does not), so the assertion is on the verdict, which must hold on either. A replaced
   // `String.prototype.split` steers an uncaptured call on every engine, so the second arm can fail
   // on the floor.
   var realSplitHook = Object.getOwnPropertyDescriptor(String.prototype, Symbol.split);
@@ -1047,6 +1310,43 @@ async function testPeerChain() {
     check("P8 a private address is blocked when the caller asks for it",
       (await codeOf(pki.transport.peerChain({ url: urlFor(port, "/"), blockPrivateAddresses: true },
         { tls: { anchors: anchors } }))) === "transport/blocked-address");
+
+    /* Node's TLS layer drops a `ca` entry it cannot read and verifies under the rest, so a request
+     * that names an unreadable anchor beside a readable one, or beside the platform store, would
+     * succeed without the anchor it asked for. Every anchor entry must hold a certificate. */
+    var notCert = Buffer.from([0x30, 0x03, 0x02, 0x01, 0x05]);
+    var armoredJunk = "-----BEGIN CERTIFICATE-----\nMAMCAQU=\n-----END CERTIFICATE-----\n";
+    var keyOnly = pki.schema.x509.pemEncode(ca.spki, "PUBLIC KEY");
+    var mixed = [anchors[0], notCert];
+    var pMixed = await codeOf(pki.transport.peerChain({ url: urlFor(port, "/") }, { tls: { anchors: mixed } }));
+    check("P9 peerChain refuses an anchor list holding an entry that is not a certificate (" + pMixed + ")",
+      pMixed === "transport/bad-input");
+    var rMixed = await codeOf(pki.transport.https()({ method: "GET", url: urlFor(port, "/"), tls: { anchors: mixed } }));
+    check("P9a the request verb refuses the same list (" + rMixed + ")", rMixed === "transport/bad-input");
+    var pArmored = await codeOf(pki.transport.peerChain({ url: urlFor(port, "/") }, { tls: { anchors: [anchors[0], armoredJunk] } }));
+    check("P9b a CERTIFICATE block whose contents are not a certificate is refused (" + pArmored + ")",
+      pArmored === "transport/bad-input");
+    var pKeyOnly = await codeOf(pki.transport.peerChain({ url: urlFor(port, "/") }, { tls: { anchors: [anchors[0], keyOnly] } }));
+    check("P9c a PEM entry holding no certificate block is refused (" + pKeyOnly + ")", pKeyOnly === "transport/bad-input");
+    var pSystem = await codeOf(pki.transport.peerChain({ url: urlFor(port, "/") },
+      { tls: { anchors: [notCert], useSystemStore: true } }));
+    check("P9d an unreadable anchor beside the platform store is refused before any connect (" + pSystem + ")",
+      pSystem === "transport/bad-input");
+    var pProxy = await codeOf(pki.transport.https()({ method: "GET", url: urlFor(port, "/"), tls: { anchors: anchors },
+      proxy: { url: "https://127.0.0.1:1", tls: { anchors: [anchors[0], notCert] } } }));
+    check("P9e a proxy anchor list holding an entry that is not a certificate is refused (" + pProxy + ")",
+      pProxy === "transport/bad-proxy");
+    var pGood = await pki.transport.peerChain({ url: urlFor(port, "/") }, { tls: { anchors: [anchors[0], caCert] } });
+    check("P9f CONTROL a list of a PEM certificate and a DER certificate is accepted", pGood.peerChain.length === 2);
+    var pac = new AbortController();
+    var pSignal = await pki.transport.peerChain({ url: urlFor(port, "/"), signal: pac.signal }, { tls: { anchors: [anchors[0], caCert] } });
+    pac.abort();
+    check("P9g CONTROL a signal that is not aborted leaves the handshake to complete, and aborting it afterwards changes nothing",
+      pSignal.peerChain.length === 2);
+    var rac = new AbortController();
+    var rSignal = await pki.transport.https({ tls: { anchors: [anchors[0], caCert] } })({ method: "GET", url: urlFor(port, "/"), signal: rac.signal });
+    rac.abort();
+    check("P9h CONTROL a request with a signal that is not aborted is answered (" + rSignal.status + ")", rSignal.status === 200);
   } finally {
     await new Promise(function (res) { srv.close(res); });
   }
@@ -1351,10 +1651,10 @@ async function testDistrust() {
       (await codeOf(t({ method: "GET", url: url, tls: { anchors: [caPem], servername: "wrong.invalid", distrustedKeys: [unrelated] } }))) === "transport/server-auth-failed");
     check("D16 a DER anchor is a configured anchor for the check",
       (await t({ method: "GET", url: url, tls: { anchors: [caCert], distrustedKeys: [unrelated] } })).status === 200);
-    check("D16b an anchor that is not PEM adds no anchor key, and the connection fails closed",
-      (await codeOf(t({ method: "GET", url: url, tls: { anchors: ["not a certificate"], distrustedKeys: [unrelated] } }))) !== "NO-THROW");
-    check("D16c an anchor whose armored body is not a certificate adds no anchor key, and the request still runs under the good one",
-      (await t({ method: "GET", url: url, tls: { anchors: [caPem, "-----BEGIN CERTIFICATE-----\nZm9v\n-----END CERTIFICATE-----\n"], distrustedKeys: [unrelated] } })).status === 200);
+    check("D16b an anchor that is not PEM is refused before any connection",
+      (await codeOf(t({ method: "GET", url: url, tls: { anchors: ["not a certificate"], distrustedKeys: [unrelated] } }))) === "transport/bad-input");
+    check("D16c an anchor whose armored body is not a certificate is refused beside a good one, before any connection",
+      (await codeOf(t({ method: "GET", url: url, tls: { anchors: [caPem, "-----BEGIN CERTIFICATE-----\nZm9v\n-----END CERTIFICATE-----\n"], distrustedKeys: [unrelated] } }))) === "transport/bad-input");
     check("D17 useSystemStore with an anchor and a list reads the platform store's anchors as well",
       (await t({ method: "GET", url: url, tls: { anchors: [caPem], useSystemStore: true, distrustedKeys: [unrelated] } })).status === 200);
 
@@ -1910,6 +2210,7 @@ async function main() {
   await testChunkedBodyAccumulation();
   await testConnectStallTimeout();
   await testPeerChainTrickleDeadline();
+  await testAbortSignal();
   await testSystemStoreLoaded();
   await testSocketNotReusedAcrossIdentityPolicy();
   await testHappy();

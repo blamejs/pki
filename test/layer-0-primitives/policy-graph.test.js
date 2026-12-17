@@ -330,6 +330,8 @@ async function testTheNodeCapRemains() {
   var tiny = await validate(await fanOutChain(4, 3), { maxPolicyNodes: 4 });
   check("30. a caller may tighten it, and the refusal keeps its frozen code",
     tiny.valid === false && codesOf(tiny).indexOf("path/policy-tree-cap") !== -1);
+  check("30a. certificates below the one that hit the cap are still checked against their issuer's name (" + codesOf(tiny).join(",") + ")",
+    codesOf(tiny).indexOf("path/name-chaining") === -1 && codesOf(tiny).indexOf("path/bad-signature") === -1);
   var ample = await validate(await fanOutChain(4, 3));
   check("31. CONTROL: the same chain under the default cap validates", ample.valid === true);
 

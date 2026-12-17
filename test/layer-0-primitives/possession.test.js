@@ -550,9 +550,9 @@ async function testSanComparisonIsBounded() {
   var flood = await askFor(4000);
   check("DOS1: the flood request is built and large, so a refusal below is about the comparison",
     Buffer.isBuffer(flood) && flood.length > 40000);
-  var t0 = Date.now();
+  var t0 = helpers.monotonicNow();
   var outcome = await codeAsync(pki.possession.verifyRequest(flood, { trustAnchors: [w.caDer], time: AT }));
-  var elapsed = Date.now() - t0;
+  var elapsed = helpers.monotonicNow() - t0;
   check("DOS2: the comparison is bounded and the request is refused by the cap (" + outcome + ", " +
     elapsed + "ms)", outcome === "possession/too-many-names");
   // The control: the same shape asking for ONE name walks 201 pairs, under the cap, so DOS2 is the

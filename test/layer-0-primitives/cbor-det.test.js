@@ -424,6 +424,89 @@ function testBuildEncoder() {
   check("build-map bytewise output decodes (matches the strict decoder's ordering)", r.uint(r.mapGet(dm, 24)) === 1n && r.uint(r.mapGet(dm, -1)) === 0n);
   check("build-map round-trips both entries", r.mapGet(d(m), 1) !== null && r.mapGet(d(m), 2) !== null);
   check("build-map rejects a duplicate key", code(function () { b.map([[b.uint(1n), b.uint(1n)], [b.uint(1n), b.uint(2n)]]); }) === "cbor/duplicate-map-key");
+  // A string leaf is measured before it is encoded: text whose UTF-8 form exceeds the size cap is
+  // refused without allocating those bytes, and a byte string is refused before it is concatenated.
+  var bigText = new Array(CBOR_CAP + 2).join("a");
+  var abText0 = process.memoryUsage().arrayBuffers;
+  var bigTextCode = code(function () { b.textString(bigText); });
+  var abTextGrowth = process.memoryUsage().arrayBuffers - abText0;
+  check("build-textString refuses text over the size cap before encoding it (" + (abTextGrowth / 1048576).toFixed(1) + " MiB)",
+    bigTextCode === "cbor/too-large" && abTextGrowth < 1048576);
+  var bigBytes = Buffer.alloc(CBOR_CAP + 1);
+  var abBytes0 = process.memoryUsage().arrayBuffers;
+  var bigBytesCode = code(function () { b.byteString(bigBytes); });
+  var abBytesGrowth = process.memoryUsage().arrayBuffers - abBytes0;
+  check("build-byteString refuses bytes over the size cap before concatenating them (" + (abBytesGrowth / 1048576).toFixed(1) + " MiB)",
+    bigBytesCode === "cbor/too-large" && abBytesGrowth < 1048576);
+  // array and map take their count once: a length that lies is cbor/bad-argument, and the head
+  // carries the count of the children encoded.
+  function lyingItems(len, base) {
+    return new Proxy(base, { get: function (t, k, rcv) {
+      if (k === "length") { if (len === "throw") throw new Error("length read"); return len; }
+      return Reflect.get(t, k, rcv);
+    } });
+  }
+  [-1, "3", 1.5, Math.pow(2, 53), "throw"].forEach(function (len) {
+    check("build-array refuses a length of " + String(len), code(function () { b.array(lyingItems(len, [b.uint(1n)])); }) === "cbor/bad-argument");
+    check("build-map refuses a length of " + String(len), code(function () { b.map(lyingItems(len, [[b.uint(1n), b.uint(1n)]])); }) === "cbor/bad-argument");
+  });
+  var itemReads = 0;
+  var twoCounts = new Proxy([b.uint(1n)], { get: function (t, k, rcv) {
+    if (k === "length") { itemReads++; return itemReads === 1 ? 1 : 2; }
+    return Reflect.get(t, k, rcv);
+  } });
+  var twoCountsCode = code(function () { b.array(twoCounts); });
+  check("build-array reads its count once (" + itemReads + " reads, " + twoCountsCode + ")", itemReads === 1 && twoCountsCode === "NO-THROW");
+  // A count past the decoder's item cap is refused before any entry is read: a Proxy reporting
+  // 2^32 items that answers every index with a valid item would otherwise be walked.
+  function countingHuge(len, item) {
+    var reads = { n: 0 };
+    var p = new Proxy([], { get: function (t, k, rcv) {
+      if (k === "length") return len;
+      if (typeof k === "string" && k !== "" && k.charCodeAt(0) >= 48 && k.charCodeAt(0) <= 57) { reads.n++; return item; }
+      return Reflect.get(t, k, rcv);
+    }, getOwnPropertyDescriptor: function (t, k) {
+      if (typeof k === "string" && k !== "" && k.charCodeAt(0) >= 48 && k.charCodeAt(0) <= 57) { reads.n++; return { value: item, writable: true, enumerable: true, configurable: true }; }
+      return Reflect.getOwnPropertyDescriptor(t, k);
+    } });
+    return { list: p, reads: reads };
+  }
+  var hugeA = countingHuge(Math.pow(2, 32), b.uint(1n));
+  var hugeACode = code(function () { b.array(hugeA.list); });
+  check("build-array refuses a count past CBOR_MAX_ITEMS before reading an entry (" + hugeACode + ", " + hugeA.reads.n + " reads)",
+    hugeACode === "cbor/bad-argument" && hugeA.reads.n === 0);
+  var hugeM = countingHuge(Math.pow(2, 31), [b.uint(1n), b.uint(2n)]);
+  var hugeMCode = code(function () { b.map(hugeM.list); });
+  check("build-map refuses a pair count past the item cap before reading an entry (" + hugeMCode + ", " + hugeM.reads.n + " reads)",
+    hugeMCode === "cbor/bad-argument" && hugeM.reads.n === 0);
+  var atCap = countingHuge(pki.C.LIMITS.CBOR_MAX_ITEMS + 1, b.uint(1n));
+  check("build-array refuses CBOR_MAX_ITEMS + 1 entries before reading one", code(function () { b.array(atCap.list); }) === "cbor/bad-argument" && atCap.reads.n === 0);
+  // Each entry is checked as it is copied: an invalid first entry is refused before any later entry
+  // is read, under its own index.
+  function badFirst(len, bad, good) {
+    var reads = { n: 0 };
+    var p = new Proxy([], { get: function (t, k, rcv) {
+      if (k === "length") return len;
+      if (typeof k === "string" && k !== "" && k.charCodeAt(0) >= 48 && k.charCodeAt(0) <= 57) { if (k !== "0") reads.n++; return k === "0" ? bad : good; }
+      return Reflect.get(t, k, rcv);
+    }, getOwnPropertyDescriptor: function (t, k) {
+      if (typeof k === "string" && k !== "" && k.charCodeAt(0) >= 48 && k.charCodeAt(0) <= 57) {
+        if (k !== "0") reads.n++;
+        return { value: k === "0" ? bad : good, writable: true, enumerable: true, configurable: true };
+      }
+      return Reflect.getOwnPropertyDescriptor(t, k);
+    } });
+    return { list: p, reads: reads };
+  }
+  var firstA = badFirst(500000, "not an item", b.uint(1n));
+  var firstAErr = null; try { b.array(firstA.list); } catch (e) { firstAErr = e; }
+  check("build-array refuses an invalid first entry before reading a later one (" + (firstAErr && firstAErr.code) + ", " + firstA.reads.n + " reads)",
+    firstAErr !== null && firstAErr.code === "cbor/not-buffer" && firstA.reads.n === 0 && firstAErr.message.indexOf("build.array[0]") !== -1);
+  var firstM = badFirst(250000, "not a pair", [b.uint(1n), b.uint(2n)]);
+  var firstMErr = null; try { b.map(firstM.list); } catch (e) { firstMErr = e; }
+  check("build-map refuses an invalid first pair before reading a later one (" + (firstMErr && firstMErr.code) + ", " + firstM.reads.n + " reads)",
+    firstMErr !== null && firstMErr.code === "cbor/bad-argument" && firstM.reads.n === 0 && firstMErr.message.indexOf("build.map[0]") !== -1);
+  runContainerItemBudget(b, countingHuge);
   // tag composition + the biguint preferred-serialization guard.
   check("build-tag-2 biguint (>8 bytes)", r.biguint(d(b.biguint(1n << 100n))) === (1n << 100n));
   check("build-biguint rejects a <=8-byte value (use uint)", code(function () { b.biguint(255n); }) === "cbor/bad-argument");
@@ -441,6 +524,37 @@ function testBuildEncoder() {
   check("build-array rejects output beyond the decoder depth cap", code(function () { var cur = b.uint(1n); for (var i = 0; i < 66; i++) cur = b.array([cur]); }) === "cbor/bad-item");
   var deep = b.uint(1n); for (var k = 0; k < 10; k++) deep = b.array([deep]);
   check("build-array within the depth cap decodes", d(deep).majorType === 4);
+}
+
+/* The decoder counts a container as one item and each entry as another, so an array holds at most
+   CBOR_MAX_ITEMS - 1 entries and a map at most (CBOR_MAX_ITEMS - 1) / 2 pairs, rounded down. A
+   builder refuses a larger count with cbor/bad-argument before it reads an entry. A container nested
+   in another counts toward the outer container's total, which the strict decoder checks. */
+function runContainerItemBudget(b, countingHuge) {
+  var d = pki.cbor.decode;
+  var MAX = pki.C.LIMITS.CBOR_MAX_ITEMS;
+  var maxPairs = (MAX - 1 - (MAX - 1) % 2) / 2;
+  var one = b.uint(1n);
+  function filled(n) { var list = new Array(n); for (var i = 0; i < n; i++) list[i] = one; return list; }
+  var atMax = countingHuge(MAX, one);
+  check("build-array refuses CBOR_MAX_ITEMS entries, one more than the decoder admits beside the array, before reading one (" +
+    code(function () { b.array(atMax.list); }) + ", " + atMax.reads.n + " reads)",
+    code(function () { b.array(countingHuge(MAX, one).list); }) === "cbor/bad-argument" && atMax.reads.n === 0);
+  var arr = b.array(filled(MAX - 1));
+  check("build-array builds CBOR_MAX_ITEMS - 1 entries, which the decoder reads back", d(arr).children.length === MAX - 1);
+  var pairOver = countingHuge(maxPairs + 1, [one, one]);
+  var pairOverCode = code(function () { b.map(pairOver.list); });
+  check("build-map refuses " + (maxPairs + 1) + " pairs, one more than the decoder admits beside the map, before reading one (" +
+    pairOverCode + ", " + pairOver.reads.n + " reads)", pairOverCode === "cbor/bad-argument" && pairOver.reads.n === 0);
+  var pairs = new Array(maxPairs);
+  for (var i = 0; i < maxPairs; i++) pairs[i] = [b.uint(BigInt(i)), one];
+  check("build-map builds " + maxPairs + " pairs, which the decoder reads back", d(b.map(pairs)).children.length === maxPairs);
+  check("build-array refuses an array holding a CBOR_MAX_ITEMS - 1 entry array, one item over the decoder's total",
+    code(function () { b.array([arr]); }) === "cbor/bad-item");
+  check("build-array builds an array holding a CBOR_MAX_ITEMS - 2 entry array",
+    d(b.array([b.array(filled(MAX - 2))])).children[0].children.length === MAX - 2);
+  check("build-tag refuses a tag over a CBOR_MAX_ITEMS - 1 entry array, one item over the decoder's total",
+    code(function () { b.tag(24, arr); }) === "cbor/bad-item");
 }
 
 // An integer argument to a builder is authoring-tier input: it is what the

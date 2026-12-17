@@ -1257,6 +1257,71 @@ async function testEnrollSecurity() {
     return buildCertRep({ statusCode: "0", transactionId: p.transactionId, recipientNonce: p.senderNonce, content: env });
   });
   check("enroll: two certificates carrying the requested key are refused as ambiguous", (await codeOf(pki.scep.enroll("http://ca.example/scep", Object.assign({ transport: ambigT }, base)))) === "scep/ambiguous-issued-cert");
+  // A CA may write the requested RSA key into the certificate under rsaEncryption with its NULL
+  // parameters absent. The certificate still certifies that key, so it is the issued certificate.
+  var clBits = pki.asn1.read.bitString(pki.asn1.decode(cl.pub).children[1]).bytes;
+  var noNullSpki = pki.asn1.build.sequence([pki.asn1.build.sequence([pki.asn1.build.oid(pki.oid.byName("rsaEncryption"))]), pki.asn1.build.bitString(clBits, 0)]);
+  var reencoded = await pki.x509.sign({ subject: "device.example", subjectPublicKey: noNullSpki, notBefore: new Date("2026-01-01"), notAfter: new Date("2027-01-01") }, { key: F.caKey, cert: F.caCert });
+  var reencT = caTransport(async function (p) {
+    var env = await cmsEncrypt.encrypt(certsOnly([reencoded]), [{ cert: cl.cert }], { contentEncryptionAlgorithm: "aes-128-cbc" });
+    return buildCertRep({ statusCode: "0", transactionId: p.transactionId, recipientNonce: p.senderNonce, content: env });
+  });
+  var reencOut;
+  try { reencOut = await pki.scep.enroll("http://ca.example/scep", Object.assign({ transport: reencT }, base)); }
+  catch (e) { reencOut = { status: e.code }; }
+  check("enroll: a certificate carrying the requested key in another SPKI encoding is the issued one (" + reencOut.status + ")",
+    reencOut.status === "SUCCESS" && Buffer.compare(reencOut.certificate, reencoded) === 0);
+  // An id-RSASSA-PSS key's parameters restrict the hash and mask generator it signs with (RFC 4055
+  // sec. 3.1 and 3.3). A certificate carrying the requested modulus and exponent under a different
+  // restriction certifies a key the holder cannot use as requested, so it is not the issued one.
+  // Equivalent encodings (a larger salt floor, no parameters, rsaEncryption) still match.
+  var pss256 = signing.pssRestrictedSpki(cl.pub, { name: "sha256", salt: 32 });
+  var pssCsr = await pki.csr.sign({ subject: "device.example", subjectPublicKey: pss256 }, { key: cl.key });
+  var pssBase = Object.assign({}, base, { csr: pssCsr });
+  var pssCases = [
+    ["a SHA-512 restriction", signing.pssRestrictedSpki(cl.pub, { name: "sha512", salt: 64 }), "scep/no-issued-cert"],
+    ["an MGF1-SHA-512 mask restriction", signing.pssRestrictedSpki(cl.pub, { name: "sha256", mgf1: "sha512", salt: 32 }), "scep/no-issued-cert"],
+    ["the same restriction with a larger salt floor", signing.pssRestrictedSpki(cl.pub, { name: "sha256", salt: 64 }), "SUCCESS"],
+    ["id-RSASSA-PSS with no parameters", signing.pssRestrictedSpki(cl.pub, null), "SUCCESS"],
+    ["rsaEncryption", cl.pub, "SUCCESS"],
+    // RFC 8017 sec. 9.1.1 step 3: a 2048-bit modulus holds at most ceil(2047 / 8) - 32 - 2 = 222 salt
+    // octets under SHA-256, so a floor above that names a key that cannot sign.
+    ["the largest salt floor the modulus holds", signing.pssRestrictedSpki(cl.pub, { name: "sha256", salt: 222 }), "SUCCESS"],
+    ["a salt floor one octet past the modulus", signing.pssRestrictedSpki(cl.pub, { name: "sha256", salt: 223 }), "scep/no-issued-cert"],
+    ["a salt floor of 300", signing.pssRestrictedSpki(cl.pub, { name: "sha256", salt: 300 }), "scep/no-issued-cert"],
+  ];
+  for (var pc = 0; pc < pssCases.length; pc++) {
+    var pssIssued = signing.minimalCert(pssCases[pc][1], { cn: "device.example", serial: 0x80 + pc });
+    var pssT = caTransport(async function (p) {
+      var env = await cmsEncrypt.encrypt(certsOnly([pssIssued]), [{ cert: cl.cert }], { contentEncryptionAlgorithm: "aes-128-cbc" });
+      return buildCertRep({ statusCode: "0", transactionId: p.transactionId, recipientNonce: p.senderNonce, content: env });
+    });
+    var pssOut;
+    try { pssOut = await pki.scep.enroll("http://ca.example/scep", Object.assign({ transport: pssT }, pssBase)); }
+    catch (e) { pssOut = { status: e.code }; }
+    check("enroll: a SHA-256-restricted PSS request against a certificate carrying " + pssCases[pc][0] + " -> " + pssCases[pc][2] + " (" + pssOut.status + ")",
+      pssOut.status === pssCases[pc][2]);
+  }
+  // The engine reads a restriction pinning a SHA-3 hash as pinning SHA-1, and a trailerField of 2 as
+  // absent. Neither key can sign, so a certificate carrying one is not the one issued for the
+  // rsaEncryption request.
+  var engineCases = [
+    ["a SHA-3-256 restriction", signing.pssRestrictedSpki(cl.pub, { name: "sha3-256", salt: 32 })],
+    ["a SHA-3-512 restriction with a salt floor of 20", signing.pssRestrictedSpki(cl.pub, { name: "sha3-512", salt: 20 })],
+    ["a trailerField of 2", signing.pssRestrictedSpki(cl.pub, { name: "sha256", salt: 32, trailer: 2 })],
+  ];
+  for (var ecx = 0; ecx < engineCases.length; ecx++) {
+    var engIssued = signing.minimalCert(engineCases[ecx][1], { cn: "device.example", serial: 0x90 + ecx });
+    var engT = caTransport(async function (p) {
+      var env = await cmsEncrypt.encrypt(certsOnly([engIssued]), [{ cert: cl.cert }], { contentEncryptionAlgorithm: "aes-128-cbc" });
+      return buildCertRep({ statusCode: "0", transactionId: p.transactionId, recipientNonce: p.senderNonce, content: env });
+    });
+    var engOut;
+    try { engOut = await pki.scep.enroll("http://ca.example/scep", Object.assign({ transport: engT }, base)); }
+    catch (e) { engOut = { status: e.code }; }
+    check("enroll: an rsaEncryption request against a certificate carrying " + engineCases[ecx][0] + " -> scep/no-issued-cert (" + engOut.status + ")",
+      engOut.status === "scep/no-issued-cert");
+  }
 }
 
 async function testClientInputGuards() {
@@ -1764,8 +1829,39 @@ async function testInjectedTransportMustReturnAPromise() {
     (await codeOf(pki.scep.getCACaps("http://ca.example/scep", { transport: function () { return { status: 200, headers: {}, body: "" }; } }))) === "scep/bad-input");
 }
 
+/** CVE-2009-2408: every Name a request message writes, given as DER, read from the recipient, copied out
+ *  of a certificate or carried in the PKCS#10, is held to the rule a builder applies to a Name. */
+async function testNameControlCharacters() {
+  var NC = require("../helpers/name-control-fixtures");
+  var nulName = NC.nameOf(b.utf8("a" + NC.NUL + "b")), okName = NC.nameOf(b.utf8("ok"));
+  var base = { recipient: F.caCert, signer: F.signer, transactionId: "txn-nc" };
+  function build(extra) { return codeOf(pki.scep.build(Object.assign({}, base, extra))); }
+  var issuerKp = nodeCrypto.generateKeyPairSync("ed25519");
+  var csrKp = nodeCrypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  var nulIssuerCert = signing.rawSignedCert({ subject: "leaf", issuerName: nulName,
+    spki: csrKp.publicKey.export({ format: "der", type: "spki" }), issuerKey: issuerKp.privateKey });
+  var cri = b.sequence([b.integer(0n), nulName, b.raw(csrKp.publicKey.export({ format: "der", type: "spki" })), b.contextConstructed(0, Buffer.alloc(0))]);
+  var nulCsr = b.sequence([cri, b.sequence([b.oid(O("ecdsaWithSHA256"))]), b.bitString(nodeCrypto.sign("sha256", cri, csrKp.privateKey), 0)]);
+  var rows = [
+    ["a CertPoll requestSubject holding NUL", { messageType: "CertPoll", requestSubject: nulName }],
+    ["a CertPoll issuer override holding NUL", { messageType: "CertPoll", requestSubject: okName, issuer: nulName }],
+    ["a GetCert explicit issuer holding NUL", { messageType: "GetCert", issuer: nulName, serialNumber: 1 }],
+    ["a GetCRL explicit issuer holding NUL", { messageType: "GetCRL", issuer: nulName, serialNumber: 1 }],
+    ["a GetCert certificate whose issuer holds NUL", { messageType: "GetCert", certificate: nulIssuerCert }],
+    ["a PKCSReq whose PKCS#10 subject holds NUL", { messageType: "PKCSReq", messageData: nulCsr }],
+  ];
+  for (var i = 0; i < rows.length; i++) {
+    var got = await build(rows[i][1]);
+    check("NC" + (i + 1) + ". scep.build refuses " + rows[i][0] + " scep/bad-input (got " + got + ")", got === "scep/bad-input");
+  }
+  check("NC7. CONTROL a CertPoll and a GetCert naming plain Names build",
+    (await build({ messageType: "CertPoll", requestSubject: okName, issuer: okName })) === "NO-THROW" &&
+    (await build({ messageType: "GetCert", issuer: okName, serialNumber: 1 })) === "NO-THROW");
+}
+
 async function main() {
   await setup();
+  await testNameControlCharacters();
   await testInjectedTransportMustReturnAPromise();
   await testPkcsReqRoundTrip();
   await testRenewalReqRoundTrip();

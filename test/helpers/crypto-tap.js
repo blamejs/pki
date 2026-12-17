@@ -20,12 +20,12 @@ var nodeCrypto = require("node:crypto");
 
 /** Every operation lib/guard-crypto.js captures at load. A name node's version does not carry is
  *  skipped rather than refused, so this list can name an operation a newer Node adds. */
-var OPS = ["createHash", "createHmac", "sign", "verify", "timingSafeEqual",
+var OPS = ["createHash", "createHmac", "createMac", "sign", "verify", "timingSafeEqual",
   "createPublicKey", "createPrivateKey", "createSecretKey",
   "diffieHellman", "generateKeyPairSync", "encapsulate", "decapsulate",
   "createCipheriv", "createDecipheriv", "createECDH",
   "randomBytes", "randomFillSync", "randomUUID",
-  "pbkdf2", "pbkdf2Sync", "hkdfSync", "publicEncrypt", "privateDecrypt"];
+  "pbkdf2", "pbkdf2Sync", "hkdfSync", "publicEncrypt", "privateDecrypt", "checkPrimeSync"];
 
 var real = Object.create(null);
 var hooks = Object.create(null);
@@ -68,6 +68,7 @@ var _sampleKey = Buffer.alloc(32);
 var _sampleIv = Buffer.alloc(12);
 wrapProto("Hash", Object.getPrototypeOf(nodeCrypto.createHash("sha256")), ["update", "digest"]);
 wrapProto("Hmac", Object.getPrototypeOf(nodeCrypto.createHmac("sha256", "k")), ["update", "digest"]);
+wrapProto("Mac", Object.getPrototypeOf(nodeCrypto.createMac("kmac128", Buffer.alloc(32))), ["update", "final"]);
 wrapProto("Cipheriv", Object.getPrototypeOf(nodeCrypto.createCipheriv("aes-256-gcm", _sampleKey, _sampleIv)),
   ["update", "final", "setAAD", "getAuthTag", "setAutoPadding"]);
 wrapProto("Decipheriv", Object.getPrototypeOf(nodeCrypto.createDecipheriv("aes-256-gcm", _sampleKey, _sampleIv)),

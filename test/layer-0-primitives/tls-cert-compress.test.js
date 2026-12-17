@@ -59,7 +59,16 @@ var SAFE = require("../../lib/guard-all").compress.algorithms();
 var ALGS = REGISTERED.filter(function (a) { return SAFE.indexOf(a.name) !== -1; });
 var UNSAFE = REGISTERED.filter(function (a) { return SAFE.indexOf(a.name) === -1; });
 
-function run() {
+// opts.allowedAlgorithms is counted before it is walked: a `map` over a sparse array of length 2^32-1
+// visits four billion indices.
+async function testAllowedAlgorithmsCappedBeforeWalk() {
+  await helpers.checkRefusedOnCount("LC1. pki.tls.decompressCertificate opts.allowedAlgorithms", function () {
+    return pki.tls.decompressCertificate(pki.tls.compressCertificate(MSG), { allowedAlgorithms: helpers.hugeSparseList() });
+  }, "tls/bad-input");
+}
+
+async function run() {
+  await testAllowedAlgorithmsCappedBeforeWalk();
   // ==== accept: every registered algorithm round-trips, structure fully decoded ==============
   ALGS.forEach(function (a, i) {
     var wire = pki.tls.compressCertificate(MSG, { algorithm: a.name });
@@ -229,6 +238,14 @@ function run() {
     pki.tls.decompressCertificate(pki.tls.compressCertificate(MSG), { allowedAlgorithms: [1] }).algorithmName === "zlib");
   check("7f. allowedAlgorithms naming an unknown algorithm is refused at config time",
     codeOf(function () { return pki.tls.decompressCertificate(pki.tls.compressCertificate(MSG), { allowedAlgorithms: ["lzma"] }); }) === "tls/bad-input");
+  var holedAlgs = ["zlib", "zlib"]; delete holedAlgs[1];
+  var holeMsg;
+  Array.prototype[1] = "zlib";
+  try { pki.tls.decompressCertificate(pki.tls.compressCertificate(MSG), { allowedAlgorithms: holedAlgs }); holeMsg = "accepted"; }
+  catch (e) { holeMsg = e.code + " " + e.message; }
+  finally { delete Array.prototype[1]; }
+  check("7f2. a hole in allowedAlgorithms is refused as opts.allowedAlgorithms[1], not read from Array.prototype (" + holeMsg + ")",
+    holeMsg.indexOf("tls/bad-input ") === 0 && holeMsg.indexOf("opts.allowedAlgorithms[1]") !== -1);
   check("7g. allowedAlgorithms must be an array",
     codeOf(function () { return pki.tls.decompressCertificate(pki.tls.compressCertificate(MSG), { allowedAlgorithms: "zlib" }); }) === "tls/bad-input");
   check("7h. compressing under an algorithm this toolkit lacks -> tls/unsupported-algorithm",

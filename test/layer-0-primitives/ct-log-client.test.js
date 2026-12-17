@@ -1440,7 +1440,18 @@ function testSurface() {
   });
 }
 
+// The submitted chain and an SCT list are counted before their first entry is read: a walk over a
+// sparse array of length 2^32-1 visits four billion indices.
+async function runCallerListsCappedBeforeWalk() {
+  var f = opts(makeLog(), {});
+  await helpers.checkRefusedOnCount("LC1. pki.ct.addChain opts.chain",
+    function () { return pki.ct.addChain(Object.assign(f.o, { chain: helpers.hugeSparseList() })); }, "ct/bad-input");
+  await helpers.checkRefusedOnCount("LC2. pki.ct.encodeSctList",
+    function () { return pki.ct.encodeSctList(helpers.hugeSparseList()); }, "ct/bad-input");
+}
+
 async function run() {
+  await runCallerListsCappedBeforeWalk();
   testSurface();
   await runGetSth();
   await runGetProof();

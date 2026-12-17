@@ -72,6 +72,7 @@ var trustanchorBuild = require("./lib/trustanchor-build");
 var inspect    = require("./lib/inspect");
 var lint       = require("./lib/lint");
 var webauthn   = require("./lib/webauthn");
+var mcp        = require("./lib/mcp");
 
 /* Every value in the export object below is a bare identifier, and the ten `var`s here are what make
  * that true. Node detects a CommonJS module's named exports with `cjs-module-lexer`, which follows
@@ -117,6 +118,7 @@ var _lintNs = {
   profiles:    lint.profiles,
 };
 var _webcryptoNs = _webcryptoNamespace();
+var _mcpNs = { serve: mcp.serve, tools: mcp.tools };
 
 module.exports = {
   version:   _version,
@@ -289,6 +291,10 @@ module.exports = {
   // attestation object + authenticatorData + COSE key over the strict pki.cbor codec.
   // A verifier, not a ceremony client; fail-closed.
   webauthn:  webauthn,
+  // `mcp` is a Model Context Protocol server -- pki.mcp.serve speaks newline-delimited JSON-RPC over a
+  // caller's streams (`pki mcp` runs it on stdin and stdout) and offers read-only tools that inspect,
+  // lint, convert and path-validate PKI structures; pki.mcp.tools lists their descriptors.
+  mcp:       _mcpNs,
   // A ready W3C Crypto instance (globalThis.crypto shape) with the classes for
   // constructing more attached under the same namespace (pki.webcrypto.CryptoKey,
   // .SubtleCrypto, .Crypto, .WebCryptoError). PQC-first, classical-capable, zero-dep.

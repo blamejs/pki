@@ -276,9 +276,11 @@ function testCompleteness() {
 
   // 26d. content-type value is OID-TAGGED but its payload is malformed (a
   //      truncated base-128 subidentifier: 0x06 0x01 0x80) — the tag passes, the
-  //      OID content does not; must reject at parse, not verify (§11.1).
+  //      OID content does not; must reject at parse, not verify (§11.1). Every
+  //      attribute value is held to DER where the Attribute is read, so the
+  //      refusal names the attribute values rather than the content-type rule.
   check("26d. content-type malformed OID payload rejected",
-    parseCode(cms({ signers: b.set([signerInfo({ signedAttrs: [attribute(CT_ATTR, [Buffer.from([0x06, 0x01, 0x80])]), messageDigestAttr([1])] })]) })) === "cms/bad-content-type-attr");
+    parseCode(cms({ signers: b.set([signerInfo({ signedAttrs: [attribute(CT_ATTR, [Buffer.from([0x06, 0x01, 0x80])]), messageDigestAttr([1])] })]) })) === "cms/bad-attribute-values");
 
   // 25b. two instances of the SAME non-mandatory attribute type (signingTime,
   //      each a valid single Time) -> reject; §5.3 forbids any repeated
@@ -692,6 +694,26 @@ function testDerAttrsUnderBer() {
   var n3 = pki.asn1.decode(signedData({ signers: b.set([si3]) }), { ber: true });
   var ok3 = cmsLib.walkSignedData(n3);
   check("ber walkSignedData: DER signedAttrs accepted", ok3.signerInfos[0].signedAttrs.length === 2);
+  // An attribute value that is valid BER and not DER: BOOLEAN TRUE as 01 01 01 (X.690 sec. 8.2.2, 11.1).
+  // An unsigned attribute follows the enclosing encoding, and a signed attribute is DER on every path.
+  var BER_TRUE = Buffer.from([0x01, 0x01, 0x01]);
+  var PRIV = "1.3.6.1.4.1.55555.9.2";
+  var siU = signerInfo({ signedAttrs: [ctA, mdA], unsignedAttrs: [attribute(PRIV, [BER_TRUE])] });
+  var nU = pki.asn1.decode(signedData({ signers: b.set([siU]) }), { ber: true });
+  var gotU = code(function () { cmsLib.walkSignedData(nU); });
+  check("ber walkSignedData: a BER-only unsigned attribute value is kept (got " + gotU + ")", gotU === "NO-THROW");
+  if (gotU === "NO-THROW") {
+    check("ber walkSignedData: and comes back as its encoded octets",
+      Buffer.from(cmsLib.walkSignedData(nU).signerInfos[0].unsignedAttrs[0].values[0]).equals(BER_TRUE));
+  }
+  var siS = signerInfo({ signedAttrs: [ctA, mdA, attribute(PRIV, [BER_TRUE])] });
+  var nS = pki.asn1.decode(signedData({ signers: b.set([siS]) }), { ber: true });
+  var gotS = code(function () { cmsLib.walkSignedData(nS); });
+  check("ber walkSignedData: the same value in a signed attribute is refused (got " + gotS + ")", gotS === "cms/bad-signed-attrs");
+  check("der parse: the same value in an unsigned attribute is refused",
+    parseCode(cms({ signers: b.set([siU]) })) === "cms/bad-attribute-values");
+  check("der parse: the same value in a signed attribute is refused",
+    parseCode(cms({ signers: b.set([siS]) })) === "cms/bad-attribute-values");
 }
 
 // ---- §11 attribute placement + signing-time syntax + countersignature ----
@@ -1032,6 +1054,19 @@ function testCmsFailClosedBranches() {
   var encNode = pki.asn1.decode(encryptedData({ version: 0 }));
   var encR = cmsLib.walkEncryptedData(encNode);
   check("walkEncryptedData accepts a bare EncryptedData node", encR.version === 0);
+  // An EncryptedData a BER format carries (a PKCS#12 privacy safe) follows that encoding in its open
+  // values; one carried by a DER format, or with no carrying context, is DER throughout.
+  var berUnprot = pki.asn1.decode(encryptedData({ version: 2,
+    unprotectedAttrs: [attribute("1.3.6.1.4.1.55555.9.4", [Buffer.from([0x01, 0x01, 0x01])])] }), { ber: true });
+  var pkixLib = require("../../lib/schema-pkix.js");
+  var berCtx = pkixLib.berContext({ prefix: "pkcs12", E: function (c, m) { var e = new Error(m); e.code = c; return e; } });
+  check("walkEncryptedData under a BER context keeps a BER-only unprotected attribute value",
+    code(function () { cmsLib.walkEncryptedData(berUnprot, berCtx); }) === "NO-THROW");
+  check("walkEncryptedData with no carrying context refuses it",
+    code(function () { cmsLib.walkEncryptedData(berUnprot); }) === "cms/bad-attribute-values");
+  var inherited = Object.create({ berOpenValues: true });
+  check("a BER flag inherited from a prototype does not turn the BER context on",
+    code(function () { cmsLib.walkEncryptedData(berUnprot, inherited); }) === "cms/bad-attribute-values");
 
   // assertAttachedCiphertext with NO label falls back to the default
   // "encrypted content" phrasing in its fail-closed message (per-profile
@@ -1084,7 +1119,39 @@ function run() {
   testCmsFailClosedBranches();
   testCmsPemRoundTrip();
   testDigestedData();
+  testOpenAttributeValues();
   return testOtherRevocationInfo();
+}
+
+// An attribute under a private OID is an open type (RFC 5652 sec. 5.3): a value whose TLV is DER is
+// kept, including one of a universal type the toolkit has no content reader for, and a value that
+// breaks the DER rule of its type is refused.
+function testOpenAttributeValues() {
+  var PRIVATE_ATTR = "1.3.6.1.4.1.55555.9.1";
+  var REAL_3 = Buffer.from("0903800003", "hex");           // REAL 3, base 2, odd mantissa
+  var REAL_DEC = Buffer.from("090603312e452b30", "hex");   // REAL "1.E+0", NR3
+  var GENERAL = Buffer.from("1b03616263", "hex");          // GeneralString "abc"
+  function withPrivate(values) {
+    return cms({ signers: b.set([signerInfo({ signedAttrs: [contentTypeAttr(ID_DATA), messageDigestAttr([1]),
+      attribute(PRIVATE_ATTR, values)] })]) });
+  }
+  var parsed = code(function () { parse(withPrivate([REAL_3, REAL_DEC, GENERAL])); });
+  check("a signed attribute under a private OID holding canonical REAL and GeneralString values parses (got " + parsed + ")",
+    parsed === "NO-THROW");
+  if (parsed === "NO-THROW") {
+    var attr = parse(withPrivate([REAL_3, GENERAL])).signerInfos[0].signedAttrs.filter(function (a) { return a.type === PRIVATE_ATTR; })[0];
+    check("and its values come back as the encoded octets",
+      !!attr && attr.values.length === 2 && Buffer.from(attr.values[0]).equals(REAL_3) && Buffer.from(attr.values[1]).equals(GENERAL));
+  }
+  check("a REAL with an even base-2 mantissa (X.690 sec. 11.3.1) is refused",
+    parseCode(withPrivate([Buffer.from("0903800006", "hex")])) === "cms/bad-attribute-values");
+  check("a REAL decimal value in NR1 form (X.690 sec. 11.3.2) is refused",
+    parseCode(withPrivate([Buffer.from("09020131", "hex")])) === "cms/bad-attribute-values");
+  var cons = "NO-THROW";
+  try { parse(withPrivate([Buffer.from("3b051b03616263", "hex")])); }
+  catch (e) { cons = e.code + "<-" + (e.cause && e.cause.code); }
+  check("a constructed GeneralString (X.690 sec. 10.2) is refused (got " + cons + ")",
+    cons === "cms/bad-der<-asn1/constructed-primitive-type");
 }
 
 // RFC 5940: an OCSP response carried in the `crls` field, as the `other` arm of RevocationInfoChoice.

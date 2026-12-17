@@ -337,7 +337,20 @@ function testNamesRoundTrip() {
     pki.oid.name("2.5.1.5.55") === "clearance" && pki.oid.byName("clearance") === "2.5.4.55");
 }
 
-function run() {
+// An arc list is counted before it is walked: `map`, `every` and `join` over a sparse array of length
+// 2^32-1 visit four billion indices.
+async function testArcListsCappedBeforeWalk() {
+  var H = helpers.hugeSparseList;
+  await helpers.checkRefusedOnCount("LC1. pki.oid.fromArcs arcs",
+    function () { return pki.oid.fromArcs(H()); }, "oid/bad-input");
+  await helpers.checkRefusedOnCount("LC2. pki.oid.registerFamily base",
+    function () { return pki.oid.registerFamily(H(), { capListProbeA: 1 }); }, "oid/bad-input");
+  await helpers.checkRefusedOnCount("LC3. pki.oid.registerFamily a member's arcs",
+    function () { return pki.oid.registerFamily([1, 3, 6, 1, 4, 1, 99999, 77], { capListProbeB: H() }); }, "oid/bad-input");
+}
+
+async function run() {
+  await testArcListsCappedBeforeWalk();
   testRegistry();
   testNamesRoundTrip();
   testEcCurveNames();

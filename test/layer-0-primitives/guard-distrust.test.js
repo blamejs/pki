@@ -54,9 +54,9 @@ function testSmallScalarTable() {
   // Ten fresh P-521 tables. Measured: about 50 ms built by point addition (4 to 6 ms each on Node
   // 26.12.1, 26.13.1 and 24.22.1), against 241 to 277 ms EACH built by 255 scalar multiplications, about 2.5 s
   // for ten. The bound sits twenty times above the first and well below the second.
-  var t0 = Date.now();
+  var t0 = helpers.monotonicNow();
   for (var k = 0; k < 10; k++) distrust.smallScalarXs("P-521");
-  var ms = Date.now() - t0;
+  var ms = helpers.monotonicNow() - t0;
   check("SS4. ten P-521 tables build in under 1000 ms (took " + ms + " ms)", ms < 1000);
 }
 
@@ -198,7 +198,44 @@ function run() {
         distrust.has(keys([distrust.keyDigest(pair[1])]), plain) === true);
     });
   });
-  var ecmqv = b.sequence([b.sequence([b.oid("1.3.132.1.13"), b.raw(asn1d.decode(algOf(ecSpki)).children[1].bytes)]), b.bitString(pointOf(ecSpki), 0)]);
+  // A point in the hybrid or the compressed form under explicit curve parameters. node imports both,
+  // and the import guard refuses the hybrid form, so the digest is taken over the point converted to
+  // the uncompressed form before the import reads it.
+  function explicitForm(spki, curve, form) {
+    var params = asn1d.decode(nodeCrypto.generateKeyPairSync("ec", { namedCurve: curve, paramEncoding: "explicit",
+      publicKeyEncoding: { type: "spki", format: "der" }, privateKeyEncoding: { type: "pkcs8", format: "der" } }).publicKey).children[0].children[1].bytes;
+    var p = nodeCrypto.ECDH.convertKey(pointOf(spki), curve, undefined, undefined, form);
+    return b.sequence([b.sequence([b.oid("1.2.840.10045.2.1"), b.raw(params)]), b.bitString(p, 0)]);
+  }
+  ["prime256v1", "secp384r1", "secp256k1"].forEach(function (curve) {
+    var plain = nodeCrypto.generateKeyPairSync("ec", { namedCurve: curve }).publicKey.export({ type: "spki", format: "der" });
+    ["hybrid", "compressed"].forEach(function (form) {
+      var spki = explicitForm(plain, curve, form);
+      check("CONTROL node imports the " + form + " point of a " + curve + " key under explicit parameters",
+        nodeCrypto.createPublicKey({ key: spki, format: "der", type: "spki" }).asymmetricKeyType === "ec");
+      check("keyDigest() of the " + form + " point of a " + curve + " key under explicit parameters is the named uncompressed digest",
+        distrust.keyDigest(spki) === distrust.digest(plain));
+      check("has() matches the " + form + " point of a " + curve + " key under explicit parameters against the listed named key",
+        distrust.has(keys([distrust.digest(plain)]), spki) === true);
+    });
+    var small = require("../helpers/signing").smallScalarKey(curve, 5n);
+    ["hybrid", "compressed"].forEach(function (form) {
+      check("smallEcScalar() names the curve of a " + curve + " key with private key 5 as a " + form + " point under explicit parameters",
+        distrust.smallEcScalar(explicitForm(small.spki, curve, form)) === curve);
+    });
+  });
+  // A hybrid point whose first octet states the wrong parity of y is not a point node reads, so it is
+  // digested as given, as is any other encoding node refuses.
+  var parityPlain = nodeCrypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey.export({ type: "spki", format: "der" });
+  var parityHyb = Buffer.from(nodeCrypto.ECDH.convertKey(pointOf(parityPlain), "prime256v1", undefined, undefined, "hybrid"));
+  parityHyb[0] ^= 1;
+  var parityBad = b.sequence([b.raw(algOf(parityPlain)), b.bitString(parityHyb, 0)]);
+  var parityRefused = false;
+  try { nodeCrypto.createPublicKey({ key: parityBad, format: "der", type: "spki" }); } catch (_e) { parityRefused = true; }
+  check("CONTROL node refuses a hybrid point whose first octet states the wrong parity of y", parityRefused);
+  check("keyDigest() of a hybrid point with the wrong parity is its raw digest", distrust.keyDigest(parityBad) === distrust.digest(parityBad));
+
+  var ecmqv = b.sequence([b.sequence([b.oid("1.3.132.1.13"),b.raw(asn1d.decode(algOf(ecSpki)).children[1].bytes)]), b.bitString(pointOf(ecSpki), 0)]);
   check("keyDigest() of the id-ecMQV form of a P-384 key is its ecPublicKey digest", distrust.keyDigest(ecmqv) === distrust.digest(ecSpki));
   var oaepSpki = b.sequence([b.sequence([b.oid("1.2.840.113549.1.1.7")]), b.raw(rsaKeyBits)]);
   check("keyDigest() of the RSAES-OAEP form of an RSA key is its rsaEncryption digest", distrust.keyDigest(oaepSpki) === distrust.digest(rsaSpki));

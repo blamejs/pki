@@ -511,7 +511,14 @@ async function testSignedAttributes() {
   // An attribute entry reads two fields; a third is a request that would never be carried out.
   async function cmsCode(fn) { try { await fn(); return "NO-THROW"; } catch (e) { return e.code; } }
   check("an additional signed attribute entry with an unknown field -> cms/bad-input", (await cmsCode(function () { return pki.cms.sign(CONTENT, signing.signerOf(makeSigner("ec-p256")), { additionalSignedAttributes: [{ type: "1.2.840.113549.1.9.16.2.4", values: [attrVal], critical: true }] }); })) === "cms/bad-input");
-  check("an unsigned attribute entry with an unknown field -> cms/bad-input", (await cmsCode(function () { return pki.cms.sign(CONTENT, signing.signerOf(makeSigner("ec-p256")), { unsignedAttributes: [{ type: "1.2.840.113549.1.9.16.2.4", value: attrVal }] }); })) === "cms/bad-input");
+  var attrSlotZero = Buffer.from(attrVal);
+  var attrAccessorValues = [attrSlotZero];
+  Object.defineProperty(attrAccessorValues, 1, { enumerable: true, configurable: true,
+    get: function () { attrSlotZero.fill(0); return pki.asn1.build.printable("other"); } });
+  var attrAccessorCode = await cmsCode(function () { return pki.cms.sign(CONTENT, signing.signerOf(makeSigner("ec-p256")), { additionalSignedAttributes: [{ type: "1.2.840.113549.1.9.16.2.4", values: attrAccessorValues }] }); });
+  check("an accessor at an attribute's values[1] that zeroes values[0] leaves [0] in the attribute (" + attrAccessorCode + ")",
+    attrAccessorCode === "NO-THROW");
+  check("an unsigned attribute entry with an unknown field -> cms/bad-input",(await cmsCode(function () { return pki.cms.sign(CONTENT, signing.signerOf(makeSigner("ec-p256")), { unsignedAttributes: [{ type: "1.2.840.113549.1.9.16.2.4", value: attrVal }] }); })) === "cms/bad-input");
 
   // An unsigned attribute TYPE may repeat, and RFC 5652 is the authority for that rather than against
   // it. `UnsignedAttributes ::= SET SIZE (1..MAX) OF Attribute` imposes no per-type uniqueness, clause
@@ -534,6 +541,43 @@ async function testSignedAttributes() {
     (await cmsCode(function () {
       return pki.cms.sign(CONTENT, signing.signerOf(makeSigner("ec-p256")), { unsignedAttributes: [{ type: "contentType", values: [attrVal] }] });
     })) === "cms/bad-input");
+
+  // A pre-encoded attribute value of a universal type with no DER content check is refused on write,
+  // at any depth, in the signed attributes, the unsigned attributes and a countersignature's.
+  var unchecked = [["DATE", "1f1f00"], ["GeneralString holding an escape", "1b011b"],
+    ["ObjectDescriptor holding DELETE", "07017f"], ["VideotexString", "150161"],
+    ["DATE nested in a SEQUENCE", "30031f1f00"]];
+  var ovSigner = signing.signerOf(makeSigner("ec-p256"));
+  var ovBase = await pki.cms.sign(CONTENT, ovSigner, {});
+  for (var u = 0; u < unchecked.length; u++) {
+    var ovAttr = [{ type: "1.3.6.1.4.1.99999.5", values: [Buffer.from(unchecked[u][1], "hex")] }];
+    var sgot = await cmsCode(function () { return pki.cms.sign(CONTENT, ovSigner, { additionalSignedAttributes: ovAttr }); });
+    check("OV1. a signed attribute value of " + unchecked[u][0] + " -> cms/bad-input (got " + sgot + ")", sgot === "cms/bad-input");
+    var ugot = await cmsCode(function () { return pki.cms.sign(CONTENT, ovSigner, { unsignedAttributes: ovAttr }); });
+    check("OV2. an unsigned attribute value of " + unchecked[u][0] + " -> cms/bad-input (got " + ugot + ")", ugot === "cms/bad-input");
+    var cgot = await cmsCode(function () { return pki.cms.countersign(ovBase, ovSigner, { additionalSignedAttributes: ovAttr }); });
+    check("OV3. a countersignature attribute value of " + unchecked[u][0] + " -> cms/bad-input (got " + cgot + ")", cgot === "cms/bad-input");
+  }
+  check("OV4. CONTROL a signed attribute value of a UTF8String is written",
+    (await cmsCode(function () {
+      return pki.cms.sign(CONTENT, ovSigner, { additionalSignedAttributes: [{ type: "1.3.6.1.4.1.99999.5", values: [Buffer.from("0c03616263", "hex")] }] });
+    })) === "NO-THROW");
+  // The value the writer refuses is the value the reader refuses: a signed attribute value that is an
+  // ASCII GeneralString is written and read back, and the same SignedData with the content swapped for
+  // an escape sequence of equal length is refused by pki.schema.cms.parse.
+  var gsCms = await pki.cms.sign(CONTENT, ovSigner, { additionalSignedAttributes: [{ type: "1.3.6.1.4.1.99999.5",
+    values: [Buffer.from("1b03616263", "hex")] }] });
+  var gsRead = "NO-THROW";
+  try { pki.schema.cms.parse(gsCms); } catch (e) { gsRead = e.code; }
+  check("OV5. CONTROL a signed attribute value of an ASCII GeneralString is written and read back (got " + gsRead + ")",
+    gsRead === "NO-THROW");
+  var gsAt = Buffer.from(gsCms).indexOf(Buffer.from("1b03616263", "hex"));
+  var escCms = Buffer.from(gsCms);
+  Buffer.from("1b031b2842", "hex").copy(escCms, gsAt);
+  var escRead = "NO-THROW";
+  try { pki.schema.cms.parse(escCms); } catch (e) { escRead = e.code; }
+  check("OV6. schema.cms.parse refuses a signed attribute value that is a GeneralString holding an escape (got " +
+    escRead + ")", gsAt > 0 && escRead === "cms/bad-attribute-values");
 
   // signing-time omitted on request.
   var noTime = pki.schema.cms.parse(await pki.cms.sign(CONTENT, signing.signerOf(makeSigner("ec-p256")), { signingTime: false }));
@@ -580,6 +624,25 @@ async function testOutputForms() {
 }
 
 // ---- config-time misuse fails closed with a typed cms/* error ----
+// An attribute list is counted before it is walked: a sparse array whose length is 2^32-1 holds no
+// element, and a walk over it visits four billion indices.
+async function testAttributeListsCappedBeforeWalk() {
+  var s = makeSigner("ec-p256");
+  function hugeSparse() { var a = []; a.length = 4294967295; return a; }
+  var cases = [
+    ["unsignedAttributes", function () { return { unsignedAttributes: hugeSparse() }; }],
+    ["additionalSignedAttributes", function () { return { additionalSignedAttributes: hugeSparse() }; }],
+    ["an attribute's values", function () { return { unsignedAttributes: [{ type: "1.3.6.1.4.1.99999.7", values: hugeSparse() }] }; }],
+  ];
+  for (var i = 0; i < cases.length; i++) {
+    var t0 = helpers.monotonicNow(), c;
+    try { await pki.cms.sign(CONTENT, signing.signerOf(s), cases[i][1]()); c = "NO-THROW"; } catch (e) { c = e.code || e.name; }
+    var ms = helpers.monotonicNow() - t0;
+    check("AC" + (i + 1) + ". " + cases[i][0] + " of length 2^32-1 is refused on its count in under a second (" + c + ", " + ms + " ms)",
+      c === "cms/bad-input" && ms < 1000);
+  }
+}
+
 async function testBadInput() {
   var s = makeSigner("ec-p256");
   await rejects("options not an object", function () { return pki.cms.sign(CONTENT, signing.signerOf(s), "nope"); }, "cms/bad-input");
@@ -666,7 +729,7 @@ async function testBadInput() {
      module produces, and what this file produces -- owns neither `arguments` nor `caller`, and
      `Function.prototype` carries both as the restricted accessors, so a check that walks the
      prototype chain finds them there. On Node 24 every non-strict function owned both outright,
-     which is the shape minted below; on the Node 26.13.1 floor no function owns either, and a
+     which is the shape minted below; on the Node 26.15.0 floor no function owns either, and a
      caller can still define both. Measured: the minted shape passed while the plain
      one was refused for `arguments` at both direct `pki.cms` doors, and the first version of this
      vector minted and so never asked.
@@ -1346,7 +1409,234 @@ async function testKeyOnlySigner() {
     })()) === "cms/bad-input");
 }
 
+/** CVE-2009-2408: a pre-encoded signed or unsigned attribute value, and the issuer the signer identifier
+ *  copies out of the signer certificate, are held to the rule a builder applies to a Name. */
+async function testNameControlCharacters() {
+  var F = require("../helpers/name-control-fixtures");
+  var s = makeSigner("ec-p256");
+  var nulName = F.nameOf(b.utf8("a" + F.NUL + "b"));
+  var PRIV = "1.3.6.1.4.1.99999.9.2";
+  await rejects("NC1. additionalSignedAttributes whose value is a Name holding NUL", function () {
+    return pki.cms.sign(CONTENT, { cert: s.cert, key: s.key }, { additionalSignedAttributes: [{ type: PRIV, values: [nulName] }] });
+  }, "cms/bad-input");
+  await rejects("NC2. additionalSignedAttributes whose role dNSName holds NUL", function () {
+    return pki.cms.sign(CONTENT, { cert: s.cert, key: s.key }, { additionalSignedAttributes: [{ type: "role", values: [F.roleSyntax(null, F.gn.dnsNul)] }] });
+  }, "cms/bad-input");
+  await rejects("NC3. unsignedAttributes whose value is a Name holding NUL", function () {
+    return pki.cms.sign(CONTENT, { cert: s.cert, key: s.key }, { unsignedAttributes: [{ type: PRIV, values: [nulName] }] });
+  }, "cms/bad-input");
+  var issuerKp = crypto.generateKeyPairSync("ed25519");
+  function signerCert(issuerName) {
+    return signing.rawSignedCert({ subject: "signer", issuerName: issuerName, spki: s.spki, issuerKey: issuerKp.privateKey,
+      exts: [signing.keyUsageExt("digitalSignature")] });
+  }
+  await rejects("NC4. a signer certificate whose issuer holds NUL, named by an IssuerAndSerialNumber sid", function () {
+    return pki.cms.sign(CONTENT, { cert: signerCert(nulName), key: s.key }, {});
+  }, "cms/bad-name");
+  var ok = await pki.cms.sign(CONTENT, { cert: signerCert(F.nameOf(b.utf8("ok"))), key: s.key },
+    { additionalSignedAttributes: [{ type: PRIV, values: [F.nameOf(b.utf8("ok"))] }], unsignedAttributes: [{ type: PRIV, values: [F.nameOf(b.utf8("ok"))] }] });
+  check("NC5. CONTROL the same attributes and a plain issuer sign", Buffer.isBuffer(ok) || typeof ok === "string");
+  await testRegisteredAttributeSyntaxes(s, F);
+}
+
+/** CVE-2009-2408: each registered attribute type whose syntax carries a Name or a GeneralName (the ESS
+ *  attributes of RFC 2634 and RFC 5035, and the RFC 9763 relatedCertRequest) is read by that syntax, so
+ *  a dNSName, rfc822Name or URI under its context tag, and a Name attribute value encoded as an OCTET
+ *  STRING, are refused as the object form refuses them. */
+async function testRegisteredAttributeSyntaxes(s, F) {
+  var okName = F.nameOf(b.utf8("ok"));
+  var octetNulName = F.nameOf(b.octetString(Buffer.from("a" + F.NUL + "b", "latin1")));
+  var CID = b.octetString(Buffer.from("content-id"));
+  var WHEN = b.generalizedTime(new Date(Date.UTC(2026, 0, 1)));
+  function receiptsTo(gn) { return b.sequence([b.sequence([gn])]); }
+  function receiptAll(gn) { return b.sequence([CID, b.contextPrimitive(0, Buffer.from([0])), receiptsTo(gn)]); }
+  function receiptList(fromGn, toGn) {
+    return b.sequence([CID, b.contextConstructed(1, b.sequence([fromGn])), receiptsTo(toGn)]);
+  }
+  function issuerSerial(gn) { return b.sequence([b.sequence([gn]), b.integer(1n)]); }
+  function signingCertV1(gn) { return b.sequence([b.sequence([b.sequence([b.octetString(Buffer.alloc(20, 1)), issuerSerial(gn)])])]); }
+  function signingCertV2(gn) {
+    return b.sequence([b.sequence([b.sequence([b.sequence([b.oid(pki.oid.byName("sha384"))]),
+      b.octetString(Buffer.alloc(48, 1)), issuerSerial(gn)])])]);
+  }
+  function mlByName(nameDer, policyGn) {
+    var parts = [b.sequence([nameDer, b.integer(1n)]), WHEN];
+    if (policyGn) parts.push(b.contextConstructed(1, b.sequence([policyGn])));
+    return b.sequence([b.sequence(parts)]);
+  }
+  function mlBySki(tag, gn) { return b.sequence([b.sequence([b.octetString(Buffer.alloc(20, 3)), WHEN, b.contextConstructed(tag, b.sequence([gn]))])]); }
+  function ia5Raw(text) { var t = Buffer.from(text, "latin1"); return Buffer.concat([Buffer.from([0x16, t.length]), t]); }
+  // locationInfo in the RFC 9763 Appendix A form the toolkit writes: SEQUENCE SIZE (1..MAX) OF URI.
+  function relatedCert(nameDer, location) {
+    return b.sequence([b.sequence([nameDer, b.integer(1n)]), b.integer(1700000000n), b.sequence([ia5Raw(location)]), b.bitString(Buffer.alloc(64, 4), 0)]);
+  }
+  // EncryptedPOP (RFC 5272 sec. 6.7) quotes a TaggedRequest: tcr [0], crm [1] or orm [2], IMPLICIT.
+  var spki = crypto.generateKeyPairSync("ed25519").publicKey.export({ format: "der", type: "spki" });
+  function tcr(nameDer) {
+    var csrDer = b.sequence([b.sequence([b.integer(0n), nameDer, b.raw(spki), b.contextConstructed(0, Buffer.alloc(0))]),
+      b.sequence([b.oid(pki.oid.byName("Ed25519"))]), b.bitString(Buffer.alloc(64, 5), 0)]);
+    return b.contextConstructed(0, Buffer.concat([b.integer(1n), csrDer]));
+  }
+  function crm(nameDer) {
+    return b.contextConstructed(1, b.sequence([b.integer(2n), b.sequence([b.explicit(5, nameDer), b.implicit(6, spki)])]));
+  }
+  function orm(valueDer) { return b.contextConstructed(2, Buffer.concat([b.integer(3n), b.oid("1.3.6.1.4.1.99999.9.7"), valueDer])); }
+  function encryptedPop(tagged) {
+    var alg = b.sequence([b.oid(pki.oid.byName("sha256"))]);
+    return b.sequence([tagged, b.sequence([b.oid(pki.oid.byName("data")), b.explicit(0, b.octetString(Buffer.from("x")))]),
+      alg, alg, b.octetString(Buffer.alloc(32, 2))]);
+  }
+  var nulName = F.nameOf(b.utf8("a" + F.NUL + "b"));
+  var rows = [
+    ["id-cmc-encryptedPOP tcr subject", "id-cmc-encryptedPOP", encryptedPop(tcr(nulName))],
+    ["id-cmc-encryptedPOP crm template subject", "id-cmc-encryptedPOP", encryptedPop(crm(nulName))],
+    ["id-cmc-encryptedPOP orm value", "id-cmc-encryptedPOP", encryptedPop(orm(nulName))],
+    ["id-cmc-encryptedPOP request under a tag TaggedRequest does not define, with", "id-cmc-encryptedPOP",
+      encryptedPop(b.contextConstructed(3, b.integer(1n)))],
+    ["receiptRequest receiptsTo dNSName", "receiptRequest", receiptAll(F.gn.dnsNul)],
+    ["receiptRequest receiptsTo rfc822Name", "receiptRequest", receiptAll(F.gn.rfc822Nul)],
+    ["receiptRequest receiptList dNSName", "receiptRequest", receiptList(F.gn.dnsNul, F.gn.dnsOk)],
+    ["signingCertificate issuerSerial URI", "signingCertificate", signingCertV1(F.gn.uriNul)],
+    ["signingCertificateV2 issuerSerial dNSName", "signingCertificateV2", signingCertV2(F.gn.dnsNul)],
+    ["mlExpansionHistory insteadOf dNSName", "mlExpansionHistory", mlBySki(1, F.gn.dnsNul)],
+    ["mlExpansionHistory inAdditionTo rfc822Name", "mlExpansionHistory", mlBySki(2, F.gn.rfc822Nul)],
+    ["mlExpansionHistory issuerAndSerialNumber issuer with an OCTET STRING value", "mlExpansionHistory", mlByName(octetNulName)],
+    ["relatedCertRequest certID issuer with an OCTET STRING value", "relatedCertRequest", relatedCert(octetNulName, "http://ca.example/c.crt")],
+    ["relatedCertRequest locationInfo", "relatedCertRequest", relatedCert(okName, "http://ca.example" + F.NUL + ".evil.org/c.crt")],
+  ];
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    var got = await (async function () {
+      try {
+        await pki.cms.sign(CONTENT, { cert: s.cert, key: s.key }, { additionalSignedAttributes: [{ type: row[1], values: [row[2]] }] });
+        return "NO-THROW";
+      } catch (e) { return e.code; }
+    })();
+    check("RA" + (i + 1) + ". additionalSignedAttributes " + row[0] + " holding NUL -> cms/bad-input (got " + got + ")", got === "cms/bad-input");
+  }
+  var controls = [
+    ["receiptRequest", receiptList(F.gn.dnsOk, F.gn.dnsOk)],
+    ["signingCertificate", signingCertV1(F.gn.uriOk)],
+    ["signingCertificateV2", signingCertV2(F.gn.dirOk)],
+    ["mlExpansionHistory", mlByName(okName, F.gn.dnsOk)],
+    ["relatedCertRequest", relatedCert(okName, "http://ca.example/c.crt")],
+    ["id-cmc-encryptedPOP", encryptedPop(tcr(okName))],
+    ["id-cmc-encryptedPOP", encryptedPop(crm(okName))],
+    ["id-cmc-encryptedPOP", encryptedPop(orm(okName))],
+  ];
+  for (var c = 0; c < controls.length; c++) {
+    var ctl = controls[c];
+    var res = await (async function () {
+      try {
+        await pki.cms.sign(CONTENT, { cert: s.cert, key: s.key }, { unsignedAttributes: [{ type: ctl[0], values: [ctl[1]] }] });
+        return "NO-THROW";
+      } catch (e) { return e.code + " " + e.message; }
+    })();
+    check("RA" + (rows.length + c + 1) + ". CONTROL " + ctl[0] + " holding plain text signs (got " + res + ")", res === "NO-THROW");
+  }
+
+  // A value whose structure is not the one its registered type names is refused, since no other
+  // reader on this route reads it; the optional and alternative fields each syntax allows are written.
+  var OS = b.octetString(Buffer.alloc(20, 6)), INT = b.integer(1n), DN_OK = F.gn.dnsOk;
+  function popoCrm(popo, regInfo) {
+    var kids = [b.sequence([b.integer(2n), b.sequence([b.implicit(6, spki)])])];
+    if (popo) kids.push(popo);
+    if (regInfo) kids.push(regInfo);
+    return b.contextConstructed(1, Buffer.concat(kids));
+  }
+  function signingKey(input) {
+    var parts = input ? [input] : [];
+    parts.push(b.sequence([b.oid(pki.oid.byName("Ed25519"))]), b.bitString(Buffer.alloc(64, 1), 0));
+    return b.contextConstructed(1, Buffer.concat(parts));
+  }
+  var shapes = [
+    ["confirmCertAcceptance without a serial", "id-cmc-confirmCertAcceptance", b.sequence([okName])],
+    ["receiptRequest with two fields", "receiptRequest", b.sequence([CID, receiptsTo(DN_OK)])],
+    ["receiptRequest whose receiptsFrom is [2]", "receiptRequest", b.sequence([CID, b.contextPrimitive(2, Buffer.from([0])), receiptsTo(DN_OK)])],
+    ["receiptRequest with an empty receiptsTo", "receiptRequest", b.sequence([CID, b.contextPrimitive(0, Buffer.from([0])), b.sequence([])])],
+    ["receiptRequest whose receiptsTo member is not GeneralNames", "receiptRequest",
+      b.sequence([CID, b.contextPrimitive(0, Buffer.from([0])), b.sequence([OS])])],
+    ["mlExpansionHistory MLData with one field", "mlExpansionHistory", b.sequence([b.sequence([OS])])],
+    ["mlExpansionHistory whose mlReceiptPolicy is [3]", "mlExpansionHistory", b.sequence([b.sequence([OS, WHEN, b.contextPrimitive(3, Buffer.alloc(0))])])],
+    ["signingCertificate ESSCertID with a field after its issuerSerial, whose issuer dNSName holds NUL", "signingCertificate",
+      b.sequence([b.sequence([b.sequence([OS, issuerSerial(F.gn.dnsNul), INT])])])],
+    ["signingCertificateV2 IssuerSerial without a serial, whose issuer dNSName holds NUL", "signingCertificateV2",
+      b.sequence([b.sequence([b.sequence([OS, b.sequence([b.sequence([INT, F.gn.dnsNul])])])])])],
+    ["relatedCertRequest with three fields", "relatedCertRequest", b.sequence([b.sequence([okName, INT]), INT, INT])],
+    ["id-cmc-revokeRequest with two fields", "id-cmc-revokeRequest", b.sequence([okName, INT])],
+    ["id-cmc-publishCert with two fields", "id-cmc-publishCert", b.sequence([b.sequence([]), b.sequence([])])],
+    ["id-cmc-changeSubjectName with no field", "id-cmc-changeSubjectName", b.sequence([])],
+    ["id-cmc-changeSubjectName whose field is not a SEQUENCE", "id-cmc-changeSubjectName", b.sequence([OS])],
+    ["id-cmc-encryptedPOP with four fields", "id-cmc-encryptedPOP", b.sequence([OS, OS, OS, OS])],
+    ["id-cmc-encryptedPOP whose request is primitive", "id-cmc-encryptedPOP", encryptedPop(b.contextPrimitive(1, Buffer.from([1])))],
+    ["id-cmc-encryptedPOP whose tcr has one field", "id-cmc-encryptedPOP", encryptedPop(b.contextConstructed(0, INT))],
+    ["id-cmc-encryptedPOP whose crm has four fields", "id-cmc-encryptedPOP",
+      encryptedPop(b.contextConstructed(1, Buffer.concat([b.sequence([INT, b.sequence([])]), INT, INT, INT])))],
+    ["id-cmc-encryptedPOP whose crm POPOSigningKey is empty", "id-cmc-encryptedPOP", encryptedPop(popoCrm(b.contextConstructed(1, Buffer.alloc(0))))],
+    ["id-cmc-encryptedPOP whose crm poposkInput is empty", "id-cmc-encryptedPOP",
+      encryptedPop(popoCrm(signingKey(b.contextConstructed(0, Buffer.alloc(0)))))],
+    ["id-cmc-encryptedPOP whose crm sender wraps two GeneralNames", "id-cmc-encryptedPOP",
+      encryptedPop(popoCrm(signingKey(b.contextConstructed(0, Buffer.concat([b.contextConstructed(0, Buffer.concat([DN_OK, DN_OK])), b.raw(spki)])))))],
+    ["id-cmc-encryptedPOP whose crm POPOSigningKey sender dNSName holds NUL", "id-cmc-encryptedPOP",
+      encryptedPop(popoCrm(signingKey(b.contextConstructed(0, Buffer.concat([b.explicit(0, F.gn.dnsNul), b.raw(spki)])))))],
+    ["id-cmc-encryptedPOP whose crm regInfo value is a Name holding NUL", "id-cmc-encryptedPOP",
+      encryptedPop(popoCrm(null, b.sequence([b.sequence([b.oid("1.3.6.1.4.1.99999.9.8"), nulName])])))],
+  ];
+  for (var h = 0; h < shapes.length; h++) {
+    var sh = shapes[h];
+    var shGot = await (async function () {
+      try {
+        await pki.cms.sign(CONTENT, { cert: s.cert, key: s.key }, { additionalSignedAttributes: [{ type: sh[1], values: [sh[2]] }] });
+        return "NO-THROW";
+      } catch (e) { return e.code; }
+    })();
+    check("RB" + (h + 1) + ". additionalSignedAttributes " + sh[0] + " -> cms/bad-input (got " + shGot + ")", shGot === "cms/bad-input");
+  }
+  var pkMac = b.sequence([b.sequence([b.oid(pki.oid.byName("sha256"))]), b.bitString(Buffer.alloc(32, 1), 0)]);
+  var accepted = [
+    ["confirmCertAcceptance IssuerAndSerialNumber", "id-cmc-confirmCertAcceptance", b.sequence([okName, INT])],
+    ["mlExpansionHistory with mlReceiptPolicy none", "mlExpansionHistory", b.sequence([b.sequence([OS, WHEN, b.contextPrimitive(0, Buffer.alloc(0))])])],
+    ["mlExpansionHistory without an mlReceiptPolicy", "mlExpansionHistory", b.sequence([b.sequence([OS, WHEN])])],
+    ["signingCertificate ESSCertID without an issuerSerial, with policies", "signingCertificate",
+      b.sequence([b.sequence([b.sequence([OS])]), b.sequence([b.sequence([b.oid("2.5.29.32.0")])])])],
+    // A signing-certificate value of another structure is written, so the CMS and TSP verifiers'
+    // grading of one can be driven; its issuer GeneralNames are read wherever an IssuerSerial stands.
+    ["signingCertificate that is not a SEQUENCE", "signingCertificate", b.oid(pki.oid.byName("sha256"))],
+    ["signingCertificateV2 whose certs is not a SEQUENCE", "signingCertificateV2", b.sequence([b.oid(pki.oid.byName("sha256"))])],
+    ["signingCertificate with no certs", "signingCertificate", b.sequence([])],
+    ["signingCertificate whose ESSCertID is primitive", "signingCertificate", b.sequence([b.sequence([INT])])],
+    ["signingCertificate ESSCertID without a certHash", "signingCertificate", b.sequence([b.sequence([b.sequence([INT, INT])])])],
+    ["signingCertificate ESSCertID whose IssuerSerial is not a SEQUENCE", "signingCertificate", b.sequence([b.sequence([b.sequence([OS, INT])])])],
+    ["signingCertificate ESSCertID whose IssuerSerial is empty", "signingCertificate", b.sequence([b.sequence([b.sequence([OS, b.sequence([])])])])],
+    ["signingCertificate IssuerSerial whose issuer is not GeneralNames", "signingCertificate",
+      b.sequence([b.sequence([b.sequence([OS, b.sequence([DN_OK, INT])])])])],
+    ["signingCertificate IssuerSerial whose issuer holds a member that is not a GeneralName", "signingCertificate",
+      b.sequence([b.sequence([b.sequence([OS, b.sequence([b.sequence([INT, DN_OK]), INT])])])])],
+    ["signingCertificateV2 ESSCertIDv2 with two fields before its certHash", "signingCertificateV2",
+      b.sequence([b.sequence([b.sequence([b.sequence([b.oid(pki.oid.byName("sha256"))]), INT, OS])])])],
+    ["id-cmc-changeSubjectName with a subject alone", "id-cmc-changeSubjectName", b.sequence([okName])],
+    ["id-cmc-encryptedPOP crm with raVerified", "id-cmc-encryptedPOP", encryptedPop(popoCrm(b.contextPrimitive(0, Buffer.alloc(0))))],
+    ["id-cmc-encryptedPOP crm whose POPOSigningKey has no poposkInput", "id-cmc-encryptedPOP", encryptedPop(popoCrm(signingKey(null)))],
+    ["id-cmc-encryptedPOP crm whose poposkInput names a publicKeyMAC", "id-cmc-encryptedPOP",
+      encryptedPop(popoCrm(signingKey(b.contextConstructed(0, Buffer.concat([pkMac, b.raw(spki)])))))],
+    ["id-cmc-encryptedPOP crm whose poposkInput names a plain sender, with regInfo", "id-cmc-encryptedPOP",
+      encryptedPop(popoCrm(signingKey(b.contextConstructed(0, Buffer.concat([b.explicit(0, DN_OK), b.raw(spki)]))),
+        b.sequence([b.sequence([b.oid("1.3.6.1.4.1.99999.9.8"), okName])])))],
+  ];
+  for (var a = 0; a < accepted.length; a++) {
+    var ac = accepted[a];
+    var acGot = await (async function () {
+      try {
+        await pki.cms.sign(CONTENT, { cert: s.cert, key: s.key }, { additionalSignedAttributes: [{ type: ac[1], values: [ac[2]] }] });
+        return "NO-THROW";
+      } catch (e) { return e.code + " " + e.message; }
+    })();
+    check("RB" + (shapes.length + a + 1) + ". CONTROL " + ac[0] + " signs (got " + acGot + ")", acGot === "NO-THROW");
+  }
+}
+
 async function run() {
+  await testNameControlCharacters();
   await testPssSpkiParams();
   await testSlhDsa();
   await testKeyOnlySigner();
@@ -1361,6 +1651,7 @@ async function run() {
   await testSignedAttributes();
   await testOutputForms();
   await testBadInput();
+  await testAttributeListsCappedBeforeWalk();
   await testMlDsa();
 }
 

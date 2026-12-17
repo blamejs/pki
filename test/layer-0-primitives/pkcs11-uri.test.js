@@ -545,7 +545,19 @@ function testCanonicalization() {
     pki.pkcs11.formatUri(parse("pkcs11:x-two=2;x-one=1")) === "pkcs11:x-one=1;x-two=2");
 }
 
-function run() {
+// A vendor attribute's value list is counted before it is copied: a copy that reads one slot per index
+// runs four billion reads over a sparse array of length 2^32-1, and allocates one entry per read.
+async function testVendorListsCappedBeforeCopy() {
+  await helpers.checkRefusedOnCount("LC1. pki.pkcs11.formatUri a vendorQuery value list", function () {
+    return pki.pkcs11.formatUri({ vendorQuery: { "vendor-q": helpers.hugeSparseList() } });
+  }, "pkcs11/bad-input");
+  await helpers.checkRefusedOnCount("LC2. pki.pkcs11.formatUri a vendorPath value list", function () {
+    return pki.pkcs11.formatUri({ vendorPath: { "vendor-p": helpers.hugeSparseList() } });
+  }, "pkcs11/bad-input");
+}
+
+async function run() {
+  await testVendorListsCappedBeforeCopy();
   testAcceptsTheAbnf();
   testNumericAttributes();
   testIdIsBytes();

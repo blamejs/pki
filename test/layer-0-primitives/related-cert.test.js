@@ -130,6 +130,14 @@ function testPreimage() {
     code(function () { pki.relatedCert.requestSignedData({ certID: certId, requestTime: -1 }); }) === "relatedcert/bad-input");
   check("P5: a fractional time is refused rather than truncated in silence",
     code(function () { pki.relatedCert.requestSignedData({ certID: certId, requestTime: 1.5 }); }) === "relatedcert/bad-input");
+  // CVE-2009-2408: the certID issuer is a Name this verb writes for signing, so a control character in
+  // it is refused as in any Name a builder writes.
+  var ncName = b.sequence([b.set([b.sequence([b.oid(O("commonName")), b.utf8("a" + String.fromCharCode(0) + "b")])])]);
+  var ncErr = null;
+  try { pki.relatedCert.requestSignedData({ certID: { issuer: ncName, serialNumber: 1 }, requestTime: CERT_TIME }); }
+  catch (e) { ncErr = e; }
+  check("P5b: a certID issuer holding NUL is refused as a control character (got " + (ncErr && ncErr.code) + ")",
+    ncErr !== null && ncErr.code === "relatedcert/bad-input" && ncErr.message.indexOf("control") >= 0);
   check("P6: a serial that is not a positive integer is refused",
     code(function () { pki.relatedCert.requestSignedData({ certID: { issuer: issuer.bytes, serialNumber: 0n }, requestTime: CERT_TIME }); }) === "relatedcert/bad-input");
   check("P7: a name that is not a Name SEQUENCE is refused",

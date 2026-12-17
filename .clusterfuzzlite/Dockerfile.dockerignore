@@ -1,0 +1,51 @@
+# Build context rules for .clusterfuzzlite/Dockerfile. BuildKit reads this file in place of the
+# repository-root .dockerignore when it builds this Dockerfile.
+#
+# The context is an allowlist: everything is excluded, then the toolkit entry point, lib/, the
+# harnesses under fuzz/, and test/ are added back. The harnesses load helpers from test/helpers/
+# and seed inputs from test/fixtures/, including PEM fixtures.
+
+*
+
+!index.js
+!package.json
+!package-lock.json
+!LICENSE
+!NOTICE
+!lib
+!fuzz
+!test
+!.clusterfuzzlite/build.sh
+
+# Dependency / build output inside the allowed directories (build.sh installs the fuzz toolchain
+# inside the image)
+**/node_modules
+**/coverage
+**/dist
+**/build
+**/data
+
+# Logs, editor scratch and backup / patch artifacts
+**/*.log
+**/*.pid
+**/*.pid.lock
+**/*.swp
+**/*.swo
+**/*~
+**/*.bak
+**/*.orig
+**/*.rej
+**/.DS_Store
+**/Thumbs.db
+**/desktop.ini
+
+# Credential / key material. The PEM fixtures the harnesses read stay in the context.
+**/*.key
+**/*.crt
+**/*.cert
+**/*.p12
+**/*.pfx
+**/id_rsa*
+**/id_ed25519*
+**/secrets.json
+**/credentials.json

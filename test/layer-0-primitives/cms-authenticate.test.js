@@ -341,7 +341,75 @@ async function testContentIsSnapshotAtEntry() {
     Buffer.compare(mdValue, nodeCrypto.createHash("sha256").update(original).digest()) === 0);
 }
 
+// ---- authAttrs: a value of a universal type with no DER content check is refused on write ----
+async function testAuthAttrsOpenValueWriter() {
+  var kek = nodeCrypto.randomBytes(32);
+  var recips = [{ kek: kek, kekId: Buffer.from("k") }];
+  var cases = [["DATE", "1f1f00"], ["GeneralString holding an escape", "1b011b"],
+    ["ObjectDescriptor holding DELETE", "07017f"], ["VideotexString", "150161"],
+    ["DATE nested in a SEQUENCE", "30031f1f00"]];
+  function attr(h) { return b.sequence([b.oid("1.3.6.1.4.1.99999.5"), b.set([b.raw(Buffer.from(h, "hex"))])]); }
+  for (var i = 0; i < cases.length; i++) {
+    var a = attr(cases[i][1]);
+    var mac = await codeOf(function () { return pki.cms.authenticate(MSG, recips, { authAttrs: [a] }); });
+    check("#OV1 authenticate refuses an authAttrs value of " + cases[i][0] + " cms/bad-input (got " + mac + ")", mac === "cms/bad-input");
+    var env = await codeOf(function () { return pki.cms.encrypt(MSG, recips, { authAttrs: [a] }); });
+    check("#OV2 encrypt (AuthEnvelopedData) refuses an authAttrs value of " + cases[i][0] + " cms/bad-input (got " + env + ")", env === "cms/bad-input");
+  }
+  var gs = attr("1b03616263");
+  check("#OV5 CONTROL authenticate writes an authAttrs value of an ASCII GeneralString",
+    (await codeOf(function () { return pki.cms.authenticate(MSG, recips, { authAttrs: [gs] }); })) === "NO-THROW");
+  var ok = attr("0c03616263");
+  check("#OV3 CONTROL authenticate writes an authAttrs value of a UTF8String",
+    (await codeOf(function () { return pki.cms.authenticate(MSG, recips, { authAttrs: [ok] }); })) === "NO-THROW");
+  check("#OV4 CONTROL encrypt writes an authAttrs value of a UTF8String",
+    (await codeOf(function () { return pki.cms.encrypt(MSG, recips, { authAttrs: [ok] }); })) === "NO-THROW");
+  // The nesting cap is counted from the value: an authAttrs value nesting 48 levels is written and read
+  // back by both verbs, and one nesting 49 is refused.
+  function nestedAttr(levels) {
+    var v = b.utf8("a");
+    for (var k = 0; k < levels; k++) v = b.sequence([v]);
+    return b.sequence([b.oid("1.3.6.1.4.1.99999.5"), b.set([v])]);
+  }
+  var verbs = [["authenticate", pki.cms.authenticate], ["encrypt", pki.cms.encrypt]];
+  for (var vi = 0; vi < verbs.length; vi++) {
+    var verb = verbs[vi][1];
+    var deepCode = "NO-THROW";
+    try { pki.schema.cms.parse(await verb(MSG, recips, { authAttrs: [nestedAttr(48)] })); } catch (e) { deepCode = e.code; }
+    check("#OV6 " + verbs[vi][0] + " writes an authAttrs value nesting 48 levels and schema.cms.parse reads it (got " +
+      deepCode + ")", deepCode === "NO-THROW");
+    var tooDeep = await codeOf(function () { return verb(MSG, recips, { authAttrs: [nestedAttr(49)] }); });
+    check("#OV7 " + verbs[vi][0] + " refuses an authAttrs value nesting 49 levels cms/bad-input (got " + tooDeep + ")",
+      tooDeep === "cms/bad-input");
+  }
+}
+
+// The recipient list is counted before it is walked: a walk over a sparse array of length 2^32-1
+// visits four billion indices.
+async function testRecipientsCappedBeforeWalk() {
+  await helpers.checkRefusedOnCount("LC1. pki.cms.authenticate recipients", function () {
+    return pki.cms.authenticate(MSG, helpers.hugeSparseList(), { macAlgorithm: "hmac-sha256" });
+  }, "cms/bad-input");
+}
+
+/** CVE-2009-2408: an authenticated attribute value is held to the rule a builder applies to the names in
+ *  it, read by the syntax its type registers or its universal strings scanned. */
+async function testAuthAttrsNameControls() {
+  var F = require("../helpers/name-control-fixtures");
+  var r = makeRecipient("rsa");
+  function auth(attr) { return codeOf(function () { return pki.cms.authenticate(MSG, [{ cert: r.cert }], { authAttrs: [attr] }); }); }
+  var nul = await auth(F.attribute("1.3.6.1.4.1.99999.9.3", F.nameOf(b.utf8("a" + F.NUL + "b"))));
+  check("NC1. authAttrs whose value is a Name holding NUL -> cms/bad-input (got " + nul + ")", nul === "cms/bad-input");
+  var role = await auth(F.attribute("role", F.roleSyntax(null, F.gn.dnsNul)));
+  check("NC2. authAttrs whose role dNSName holds NUL -> cms/bad-input (got " + role + ")", role === "cms/bad-input");
+  var ok = await auth(F.attribute("1.3.6.1.4.1.99999.9.3", F.nameOf(b.utf8("ok"))));
+  check("NC3. CONTROL the same attribute holding plain text authenticates (got " + ok + ")", ok === "NO-THROW");
+}
+
 async function run() {
+  await testAuthAttrsNameControls();
+  await testRecipientsCappedBeforeWalk();
+  await testAuthAttrsOpenValueWriter();
   await testNonAesMacKey();
   await testContentIsSnapshotAtEntry();
   await testRoundTripAndKat();

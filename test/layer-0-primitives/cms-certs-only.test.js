@@ -296,6 +296,37 @@ async function run() {
   check("40. isCertsOnly(a non-ContentInfo SEQUENCE) throws cms/not-a-content-info",
     code(function () { pki.cms.isCertsOnly(b.sequence([b.integer(1n)])); }) === "cms/not-a-content-info");
 
+  // ==== each list entry is copied before the next slot is read ====
+  // 41. an accessor at certificates[1] that zeroes the bytes of certificates[0] leaves [0] in the bundle.
+  var certSlotZero = Buffer.from(CERT_A);
+  var certAccessorList = [certSlotZero];
+  Object.defineProperty(certAccessorList, 1, { enumerable: true, configurable: true,
+    get: function () { certSlotZero.fill(0); return CERT_B; } });
+  var r41Code = code(function () { pki.cms.certsOnly(certAccessorList); });
+  check("41. an accessor at certificates[1] that zeroes certificates[0] leaves [0] in the bundle (" + r41Code + ")",
+    r41Code === "NO-THROW");
+  // 42. the same holds for opts.crls.
+  var crlSlotZero = Buffer.from(validCrl("CA-X"));
+  var crlAccessorList = [crlSlotZero];
+  Object.defineProperty(crlAccessorList, 1, { enumerable: true, configurable: true,
+    get: function () { crlSlotZero.fill(0); return validCrl("CA-Y"); } });
+  var r42Code = code(function () { pki.cms.certsOnly([], { crls: crlAccessorList }); });
+  check("42. an accessor at opts.crls[1] that zeroes opts.crls[0] leaves [0] in the bundle (" + r42Code + ")",
+    r42Code === "NO-THROW");
+
+  // 43: an entry is refused on its size before it is copied, and before a later slot is read.
+  var bigReads = { n: 0 };
+  var bigList = [new Uint8Array(pki.C.LIMITS.DER_MAX_BYTES + 1)];
+  Object.defineProperty(bigList, 1, { enumerable: true, configurable: true,
+    get: function () { bigReads.n += 1; return Buffer.alloc(1024 * 1024); } });
+  var r43Message = "";
+  var r43Code = code(function () {
+    try { pki.cms.certsOnly(bigList); }
+    catch (e) { r43Message = String(e.message); throw e; }
+  });
+  check("43. an oversized certificate entry is refused on its size before it is copied (" + r43Code + ", " + bigReads.n + " later reads)",
+    r43Code === "cms/bad-input" && r43Message.indexOf("byte cap") !== -1 && bigReads.n === 0);
+
   void acode;
   console.log("CHECKS " + helpers.getChecks());
 }

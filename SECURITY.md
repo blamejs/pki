@@ -78,6 +78,22 @@ security-only patches after the next major releases.
   table's reserved rows, not the set of types this codec has readers for, which is
   smaller: an assigned type with no reader here still decodes, since one can arrive
   inside an `ANY`, and `pki.asn1.reservedUniversalTag` answers which is which.
+- **Open-type values that are not DER.** AlgorithmIdentifier parameters, issuer
+  and subject AttributeValues read as `#hex`, every Attribute value, and
+  SMIMECapability parameters are `ANY` fields inside a structure that is DER
+  throughout. Each one is walked and every universal element in it is held to
+  its X.690 content rule: a BOOLEAN that is not `00` or `ff`, a non-minimal
+  INTEGER, an OBJECT IDENTIFIER that ends inside a subidentifier, a BIT STRING
+  with set padding bits, a NULL with content, an invalid time or string, or a SET
+  out of DER order is refused with the format's typed code and the codec's reason
+  as the cause. A GraphicString, ObjectDescriptor or GeneralString is accepted
+  only when it holds ASCII graphic characters and spaces; an escape sequence, a
+  control character such as NUL or a line feed, DELETE, or an octet of 0x80 or
+  above is refused in all three. A
+  VideotexString, TIME, OID-IRI or RELATIVE-OID-IRI is refused, as is a value
+  nesting more than 48 levels below itself. The writer applies the same rules to
+  a pre-encoded value. A context-, application- or private-class primitive inside
+  one is accepted as its octets.
 - **Adversarial CBOR crashing the parser.** The `pki.cbor` decoder applies the
   same posture to RFC 8949 core-deterministic CBOR: size, depth, and per-bignum
   byte caps before the walk, and a typed `CborError` on every non-canonical
@@ -293,7 +309,7 @@ security-only patches after the next major releases.
   collapses to a uniform per-domain code, with no per-errno telemetry.
 - **Compressed-stream malleability (CWE-20).** A zlib or brotli decompressor
   stops at the end of the first complete frame and silently ignores anything
-  after it. The zstd decompressor in Node 26.13.1, the engine floor, decodes every
+  after it. The zstd decompressor in Node 26.15.0, the engine floor, decodes every
   concatenated frame and skips skippable frames, so an empty frame or a skippable
   frame of arbitrary bytes before or after the real one adds no output. Either
   way, extra bytes or frames would recover identical content and give one content
@@ -310,7 +326,7 @@ security-only patches after the next major releases.
   processes a prefix as though it were the whole message. The shared primitive
   probes each algorithm once at startup, handing it a frame with the last two
   bytes cut, and drops any decompressor that returns anything at all rather than
-  faulting, so that algorithm is neither offered nor accepted. At the Node 26.13.1
+  faulting, so that algorithm is neither offered nor accepted. At the Node 26.15.0
   engine floor zlib, brotli and zstd all fault on a cut frame, so all three are
   offered; on a runtime where one returns instead, that algorithm is dropped.
 - **Unbounded certificate-entry allocation (CWE-770).** A TLS Certificate
@@ -637,7 +653,9 @@ security-only patches after the next major releases.
   naming where it came from. Neither path lets a bare type error naming an
   internal property escape from inside the crypto library, and neither ever
   substitutes a different key: a key created non-extractable is reachable by no
-  other implementation, and is refused with that as the reason.
+  other implementation, and is refused with that as the reason. This engine's
+  `CryptoKey` defines `extractable` and `usages` read-only and freezes `usages`,
+  so code holding a key cannot make it extractable or grant it an operation.
 - **Signing-key form and bare-name classification are fail-closed.** Every
   signing verb routes its key through one import gate. A WebCrypto `CryptoKey`
   is detected structurally, not by an `instanceof` a cross-realm or
@@ -737,6 +755,60 @@ security-only patches after the next major releases.
   otherwise accept is rejected, and an internally inconsistent seed or expanded
   key (FIPS 203 §7.3) is a typed `webcrypto/data` verdict rather than a raw
   engine error.
+- **ML-DSA private-key form (RFC 9881 §6).** An ML-DSA PKCS#8 is held to the
+  same CHOICE: the privateKey OCTET STRING carries `seed [0]` (32 octets),
+  `expandedKey` (2560, 4032 or 4896 octets for the parameter set) or `both`, and
+  the DER tag decides which. The OpenSSL `bare-seed` and `bare-priv` layouts,
+  which put the seed or the expanded key in the OCTET STRING with no tag of their
+  own, are refused with `webcrypto/data` by `pki.key.import` and
+  `pki.webcrypto.subtle.importKey("pkcs8", ...)`.
+- **Elliptic-curve private scalar range (SEC 1 v2 §3.2).** node imports an
+  elliptic-curve scalar of 0, of n and above n through PKCS#8, SEC1 and
+  `raw-private`, and signs with it. Every private-key import in the toolkit
+  reads the scalar back and refuses one outside [1, n - 1]: `pki.key.import` and
+  `pki.webcrypto.subtle.importKey` with `webcrypto/data` (or `key/bad-input`
+  through `raw-private`), `pki.hpke` with `hpke/bad-key`, and `pki.kem` with
+  `kem/bad-key`. The group orders of P-256, P-384, P-521, secp256k1 and the three
+  brainpool curves are held in one table, which the ECDSA signature range check
+  (CVE-2022-21449) reads as well.
+- **Hybrid elliptic-curve points (RFC 5480 §2.2).** RFC 5480 says a public key in
+  the hybrid form 0x06 / 0x07 MUST be rejected; node imports one through
+  SubjectPublicKeyInfo and `raw-public`. Every public-key import in the toolkit
+  refuses it: `pki.key.import` and `pki.webcrypto.subtle.importKey("spki", ...)`
+  with `webcrypto/data`, `raw-public` with `key/bad-input`, and every other verb
+  that imports a public key goes through the same import and refuses it too.
+  The compromised-key check still matches a listed key written in the hybrid
+  form against its digest.
+- **Stated public half of a private key (RFC 5915 §3, RFC 8017 §3.2, FIPS 205
+  §9.1, RFC 5958 §2).** A private-key structure carries its own public half,
+  and node returns that stated half for an EC, RSA, RSA-PSS or SLH-DSA key
+  without checking it against the private material. Every private-key import in
+  the toolkit refuses a key whose stated half disagrees: an EC `ECPrivateKey`
+  point that is not d·G, an RSA modulus, public exponent or CRT value
+  inconsistent with p, q and d (for a multi-prime key, also an `OtherPrimeInfo`
+  prime, exponent or coefficient inconsistent with them, a version that does not
+  match the prime count, or more than five primes),
+  and a PKCS#8 `OneAsymmetricKey` `[1] publicKey` that is not the key's own,
+  including on a composite ML-KEM key. `pki.key.import` and
+  `pki.webcrypto.subtle.importKey` refuse it with `webcrypto/data`,
+  `pki.key.publicFromPrivate` with `key/bad-input` (`kem/bad-key` for composite
+  ML-KEM). An SLH-DSA key whose PK.root its seeds do not generate imports, and
+  the toolkit refuses to derive its public half (`pki.key.publicFromPrivate`
+  answers `key/bad-input`); a signature made with it does not verify under its
+  stated public key. That check signs one fixed message, measured at 11 ms for
+  SHA2-128f and 0.86 s for SHAKE-192s, and runs once per key, the first time its
+  public half is taken.
+  A public-key import refuses a PKCS#8 or SEC1 private structure and a
+  JWK carrying `d` (or an AKP JWK carrying `priv`), own or inherited, so the
+  stated half of a private key is only read after this check.
+- **Raw key bytes (`raw-public`, `raw-private`, `raw-seed`).** The bytes name no
+  parameter set: a 32-octet ML-DSA seed and a 64-octet ML-KEM seed are a valid
+  key under every set (FIPS 203 §5.1). Every raw import requires the algorithm
+  and parameter set, holds the bytes to the exact length that set takes, copies
+  them once into storage of its own and imports that copy, refuses shared
+  memory, and clears the copy of a private key after the import.
+  `pki.key.correspondsTo` checks that a private key pairs with a given public
+  key.
 - **Key-establishment secret lifetime (CWE-226 / CWE-244).** Every secret the
   toolkit allocates during key establishment is wiped as soon as it stops being
   needed (NIST SP 800-227 RS5 / §4.2, RFC 9629 §7): a KEM shared secret and the
@@ -1253,6 +1325,29 @@ security-only patches after the next major releases.
   `requireAlgorithmProtection` makes absence a failure for a profile that needs one.
   A caller-supplied copy that contradicts the identifiers being emitted is refused at
   the signing door, so this toolkit cannot produce a message its own verifier rejects.
+- **KMAC output length chosen by the sender.** A KMAC AuthenticatedData (RFC 8702)
+  states its output length in `macAlgorithm`, which RFC 5652 sec. 9.2 leaves outside
+  the MAC input, so the sender picks it. At a length of 0 every key produces the same
+  empty tag, and a constant-time comparison of two empty values is true, so a
+  verifier that honored the stated length would accept a message under a key its
+  author never held. RFC 8702 sec. 3.4 fixes the CMS output length at 256 bits for
+  KMAC128 and 512 bits for KMAC256 and the customization string as empty.
+  `pki.schema.cms.parse` refuses KMAC parameters that name any other output length or
+  a customization string (`cms/bad-kmac-params`), on `macAlgorithm` and on its RFC
+  6211 copy, and a `mac` whose length is not that output length
+  (`cms/mac-length-mismatch`), before any key is unwrapped, and `pki.cms.decrypt` and
+  `pki.cmc.verify` read the message through it. `pki.cms.authenticate` writes the KMAC
+  identifier with its parameters absent.
+  `pki.webcrypto.subtle` refuses a KMAC `outputLength` below 32 bits (NIST SP 800-185
+  sec. 8.4.2) and computes the tag at the requested `outputLength` without truncating
+  it. Every
+  OpenSSL KMAC limit (a key of 4 to 512 octets, a customization string of at most 512
+  octets, an output of at most 2097151 octets) is checked before the call, and an
+  unwrapped MAC key outside the key range fails as the uniform `cms/decrypt-failed`
+  rather than as an OpenSSL error that would reveal its length. KMAC runs on
+  `crypto.createMac` rather than Node's experimental WebCrypto KMAC. When more than
+  two parties share a MAC key, a valid MAC does not show which of them sent the
+  message (RFC 8702 sec. 5).
 - **Merkle proof forgery.** `pki.merkle` verifies RFC 6962 / RFC 9162 inclusion
   and consistency proofs fail-closed. The leaf (`0x00`) and node (`0x01`)
   domain-separation prefixes stop the second-preimage swap, a proof whose node
@@ -1633,6 +1728,15 @@ security-only patches after the next major releases.
   that reaches any of them directly, including in a module not yet written. Where
   a key's type decides two things, the type is read once, so a `pki.key.export`
   PEM label cannot name one thing while the bytes in the block are another.
+- **PEM never reaches OpenSSL's reader (CWE-400, CVE-2026-143948).** OpenSSL's
+  PEM reader treats RFC 1421 `Proc-Type` and `DEK-Info` headers as an encrypted
+  body and, on Node below 26.15.0, waits for a passphrase on the terminal, which
+  blocks the process. It also derives a public key from a certificate or a private
+  key block. The library's public-key import takes DER, a JWK or a key object, and
+  refuses PEM text, a buffer, or a `pem` format. A PEM a caller or a document
+  supplies, such as a TUF key's `keyval.public`, is read by the toolkit's own PEM
+  reader, which refuses those headers as `pem/legacy-headers`, and only the DER it
+  yields is imported.
 - **Signed OCSP request verification (responder side).** `pki.ocsp.verifyRequest`
   lets a responder authenticate a client's signed request (RFC 6960 §4.1.1)
   through the same certification-path signature engine `pki.ocsp.verify` uses for
@@ -1804,14 +1908,14 @@ security-only patches after the next major releases.
   each other BEFORE the confirmation leg; a mismatch is `cmp/bad-key-package` and
   the transaction stops. The pair is proven by USING it,
   not by deriving the public half and comparing. A key structure states its own
-  public half and the key engine reads what it is told: RFC 5958 §2 gives a
-  `OneAsymmetricKey` an optional `publicKey`, an EC key's RFC 5915 `ECPrivateKey`
-  carries its own public point, and an RSA private key carries the modulus and
-  public exponent outright, so a structure whose private components were replaced
-  while its stored public ones were left alone derives to exactly the public key
-  planted in it. Instead the two halves perform whichever operation the key type
-  can: a signature the public half verifies, a Diffie-Hellman agreement reached
-  from both sides, or a key encapsulation the private half decapsulates. The delivered key is what binds
+  public half: RFC 5958 §2 gives a `OneAsymmetricKey` an optional `publicKey`, an
+  EC key's RFC 5915 `ECPrivateKey` carries its own public point, and an RSA
+  private key carries the modulus and public exponent outright. The key import
+  refuses a structure whose stated half its private material does not determine,
+  and the session reports such a key as `cmp/bad-key-package`. A pair that imports
+  is then proven by whichever operation the key type can perform: a signature
+  the public half verifies, a Diffie-Hellman agreement reached from both sides,
+  or a key encapsulation the private half decapsulates. The delivered key is what binds
   the grant for such a transaction, in place of the requested public key an
   ordinary enrollment is held to, and the resume token records which of the two
   applies, so a restart cannot drop to neither. The session also requires the
@@ -2164,16 +2268,38 @@ security-only patches after the next major releases.
 
 ### Network fetches that could widen trust
 
-- **The platform store means the platform store (CWE-295).** `tls.useSystemStore`
+- **What the platform store holds (CWE-295).** `tls.useSystemStore`
   trusts `tls.getCACertificates("system")` and nothing else; Node's compiled-in
-  root set is not added to it. When the platform store is empty, a request that
+  root set is not added to it. The transport hands TLS each certificate in that
+  list once and leaves out expired certificates and certificates with a
+  compromised key. When the platform store is empty, a request that
   names no `tls.anchors` is refused with `transport/no-trust-anchors` before a
-  socket opens. A TLS connection handed an empty CA list would otherwise use
-  Node's default store, which includes `NODE_EXTRA_CA_CERTS`. The same rules
-  apply to an https proxy's `proxy.tls`. `pki.trust.systemAnchors` returns only
-  self-issued certificates as anchors. The rest of a host store, such as the
-  Windows intermediate cache in a `certutil` export, comes back in
-  `intermediates` for `pki.path.build` to use as candidates.
+  socket opens. Without that refusal the connection would carry no CA list, and
+  Node would use its default store, which includes `NODE_EXTRA_CA_CERTS`. The same rules
+  apply to an https proxy's `proxy.tls`.
+
+  The list Node.js returns is not the platform's full trust decision. On Windows
+  it reads the Trusted Root, Intermediate Certification Authorities and Trusted
+  People stores into one list and drops a certificate only when Windows disables
+  it or its enhanced key usage excludes TLS server authentication. It does not
+  apply the Disallowed store or the distrust dates of the Microsoft root program.
+  A self-signed certificate in the intermediate store, or a root Windows has
+  distrusted, is therefore trusted by `useSystemStore` as a TLS anchor. On macOS
+  Node.js honors the user and admin trust settings and does not read the system
+  domain trust settings or a trust setting's key-usage limits. Pass the key of a
+  root to refuse in `tls.distrustedKeys`.
+
+  `pki.trust.systemAnchors({ systemStore: true })` reads the same list on Windows
+  and macOS, labels it `"node-system"`, and scopes every anchor to TLS server
+  authentication, so `pki.path.validate` refuses an S/MIME or code-signing chain
+  that ends at one with `path/purpose-not-trusted`. It returns only self-issued CA
+  certificates as anchors, lists each repeated or expired certificate in
+  `skipped`, and leaves out keys listed in `distrustedKeys`. Without the option,
+  `systemAnchors` refuses on Windows and macOS. From a bundle file it also returns
+  only self-issued certificates as anchors; the rest, such as the non-self-issued
+  part of the Windows intermediate cache in a `certutil` export, comes back in
+  `intermediates` for `pki.path.build` to use as candidates. A self-signed
+  certificate in that cache is self-issued and becomes an anchor.
 - **Distrusted keys on the TLS connection (CWE-295).** `tls.distrustedKeys`
   refuses a server whose verified chain carries a listed key, at any position
   including the root, with `transport/server-key-distrusted`. The transport checks
@@ -2283,6 +2409,124 @@ security-only patches after the next major releases.
   and the transport reads the scheme once and decides from that one string whether
   the request is allowed, whether a trust anchor is required and which port it
   defaults to.
+
+### The MCP server (`pki mcp`, `pki.mcp.serve`)
+
+A Model Context Protocol client hands the server's tools to a model, and the
+model chooses the arguments. Text inside a fetched page or a certificate field
+can steer that choice, so the server treats every argument as hostile.
+
+- **Private keys (CWE-200).** No tool generates, signs with or returns a private
+  key; `keygen`, `csr`, `issue` and `sign` are not tools. Every input is decoded
+  as strict DER at one point, and a PKCS#8, encrypted PKCS#8, PKCS#1, SEC 1,
+  OpenSSL traditional DSA or PKCS#12 structure is refused with
+  `mcp/private-key-refused`, whether it stands alone, sits inside another
+  structure, or sits in the content of any primitive value (an OCTET STRING, a
+  BIT STRING with or without unused bits, an INTEGER, a text string, or a
+  primitive with a context, application or private tag, read with and without a
+  leading unused-bits octet so an IMPLICIT BIT STRING is covered), up to
+  `C.LIMITS.MCP_MAX_ENCAPSULATION_DEPTH` levels down. A key structure is judged
+  by its fields, so one under a SET, context, APPLICATION or PRIVATE tag in place
+  of its SEQUENCE tag is refused. A primitive at that depth whose content still
+  decodes as DER is refused, and so is primitive content that reaches the DER
+  decoder's depth, size or item cap. A PKCS#8 (including an RFC 5958
+  OneAsymmetricKey with fields after `[0]` and `[1]`) or PKCS#1 RSAPrivateKey
+  (including a multi-prime key) is refused whatever its version number; a SEC 1
+  key is refused at version 1, or at any version when it carries its `[0]` or
+  `[1]` field. An `{ AlgorithmIdentifier, OCTET STRING }` pair is read as an
+  encrypted PKCS#8 unless the algorithm is MD2, MD4, MD5, SHA-1, RIPEMD, SM3,
+  GOST R 34.11, BLAKE2 or a hash under the NIST hash arc, its parameters are
+  absent or NULL, and the OCTET STRING holds exactly that hash's output length,
+  so an RFC 3161 MessageImprint is not refused. A digest AlgorithmIdentifier with
+  no parameters over an encrypted key of exactly that hash's output length (a
+  48-octet Ed25519 PKCS#8 encrypted under AES-CBC is 64 octets, the SHA-512
+  length) is read as a digest value. Key bytes in any other form, such as base64
+  or PEM text inside a string value, or DER with other octets before or after it
+  in the same primitive, are not recognized. A PEM block
+  whose label names a private key is refused before its body is decoded. The
+  refusal applies to `inspect` with `asn1: true`, which would otherwise print key
+  bytes, and to `convert`, which also refuses to write a private-key label. Bytes
+  that do not decode as strict DER are refused, so no tool renders a partial
+  structure that could hold a key. A raw key with no ASN.1 structure around it
+  cannot be recognized and is not covered.
+- **Network (CWE-918).** With no flags the server opens no connection, and no
+  tool reaches AIA, OCSP or CRL locations; `verify_path` reports
+  `revocationChecked: false`. `--allow-network` adds `fetch_chain`, which
+  connects over TLS only, only to a public address, and only to port 443. It
+  applies the private-key refusal to every certificate in the chain it returns.
+  `--allow-private-network` lifts the address block and `--allow-port N` replaces
+  the port list. The host name is still resolved before the address block
+  applies, so a name the model composes reaches the resolver.
+- **Files (CWE-22).** With no `--root` no tool takes a path. With `--root <dir>`
+  a `path` argument is refused when it is absolute, empty, holds a `.` or `..`
+  component, a colon, a control character, a character Windows does not allow in
+  a file name, a Windows device name, or a component ending in a dot or a space.
+  Before each walk the server runs `lstat` on the root and refuses the path with
+  `mcp/path-outside-root` when the root is a link or no longer has the device
+  and inode it had at startup, as happens when the root or a directory above it
+  is renamed and replaced by a link. The server then walks the path under the
+  root one component at a time with `lstat` and refuses it with
+  `mcp/path-outside-root` when a component is a symbolic link or a Windows
+  junction. It opens the file with `O_NOFOLLOW` where
+  the platform defines it. On Linux it reads the opened file's location from
+  `/proc/self/fd` and refuses a file outside the root, and it refuses a root
+  whose location `/proc/self/fd` cannot confirm. It then walks the path again,
+  and the opened descriptor must have the device and inode of that second walk.
+  A path that stops resolving after the open is `mcp/path-not-file`. On macOS,
+  Windows and other platforms Node cannot read a descriptor's path, so a process
+  that renames the root, a directory above it or a directory under it, and
+  replaces it with a link at the moment a file is opened, can get a file outside
+  the root opened there. On those platforms no untrusted process may be able to
+  rename the root, its parent directories or anything under it while the server
+  runs. On Windows, a folder created directly under the system drive's root,
+  such as `C:\certs`, inherits Modify access for Authenticated Users by default,
+  so choose a root under a profile directory or set its ACL. A file over
+  `C.LIMITS.MCP_MAX_LINE_BYTES`, a file holding no structure the toolkit
+  recognizes, and a file holding anything other than a certificate, CRL, request,
+  OCSP, timestamp, CMS or other public structure are refused.
+- **Resource use (CWE-400).** A line longer than `C.LIMITS.MCP_MAX_LINE_BYTES` is
+  refused before it is parsed, and the bytes up to the next newline are
+  discarded. The bytes of a line not yet ended are held in one buffer, however
+  many chunks they arrive in, and bytes after the last newline when the input
+  ends are discarded without being read as a message. In a 2025-11-25 or
+  2025-06-18 session the server records each request id, holding ids that extend
+  one run of consecutive integers in two numbers and the last
+  `C.LIMITS.MCP_MAX_SESSION_IDS` others; past that each new id is served and the
+  oldest recorded id is forgotten.
+  `C.LIMITS.MCP_EOF_DEADLINE_MS` after the input ends, the session ends even
+  when the output has not accepted every line, and those lines are abandoned. A result over `C.LIMITS.MCP_MAX_RESULT_BYTES` is refused rather
+  than cut short. At most `C.LIMITS.MCP_MAX_IN_FLIGHT` tool calls run at once.
+  A canceled call keeps its place until it settles or
+  `C.LIMITS.MCP_CANCEL_GRACE_MS` passes; a call still running then releases its
+  place, its result is discarded, and an extra tool's handler, whose `signal` was
+  aborted at the cancellation, may still be running. While
+  `C.LIMITS.MCP_MAX_ABANDONED` such calls are unsettled, a new tool call fails
+  with `mcp/busy`, so at most `C.LIMITS.MCP_MAX_IN_FLIGHT` plus
+  `C.LIMITS.MCP_MAX_ABANDONED` handlers run at once. At most `C.LIMITS.MCP_MAX_SUBSCRIPTIONS` subscriptions are open at once; a
+  `subscriptions/listen` beyond that is refused with `-32600` and
+  `data.code: "mcp/too-many-subscriptions"`. Tool calls and `subscriptions/listen`
+  requests count against one rate limit: beyond `C.LIMITS.MCP_RATE_BURST` of them
+  arriving faster than `C.LIMITS.MCP_RATE_PER_SECOND` a second, each is refused
+  with `mcp/rate-limited`. The server reads no further input while its output
+  stream is full, and when the full output accepts no line for
+  `C.LIMITS.MCP_OUTPUT_STALL_MS` the session ends and the lines it holds are
+  abandoned. `pki mcp` then exits. On Windows, `pki mcp` writes to a stdout
+  pipe asynchronously, so a client that stops reading stdout does not hold the
+  process in a write, and the stall time applies there too.
+- **Message parsing (CWE-1321).** Each line is parsed as strict UTF-8 JSON with
+  duplicate members and nesting past `C.LIMITS.JSON_MAX_DEPTH` refused, and every
+  object is built with no prototype, so a member the message does not carry reads
+  as absent whatever `Object.prototype` holds. A message carrying a `__proto__`,
+  `constructor` or `prototype` member anywhere is refused. A request `id` or a
+  cancellation's `requestId` spelled as a number that is not exactly a safe
+  integer, such as `1.0000000000000001`, is not read as the integer it rounds
+  to: the request is refused with `-32600` and the cancellation is ignored.
+- **Text from the input.** A tool result carries subject names, extension values
+  and report text taken from the input, and whoever made the input chose them.
+  `inspect` and `parse_certificate` show a carriage return or line feed in a name
+  as an escape, and every tool description tells the model that these fields are
+  data. A client still passes them to a model, so treat a result the way you
+  treat the input it came from.
 
 ### Supply chain
 
