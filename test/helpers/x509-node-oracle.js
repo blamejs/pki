@@ -45,6 +45,7 @@
  */
 
 var nodeCrypto = require("node:crypto");
+var isUtf8 = require("node:buffer").isUtf8;
 var pki = require("../../index.js");
 var pkix = require("../../lib/schema-pkix.js");
 
@@ -175,8 +176,8 @@ function _readNode(buf, pos, limit, depth, at, state) {
     if (buf[p] === 0x80) throw new DerReject(CLAUSE.STRUCTURE, "high tag number led by 0x80 (X.690 8.1.2.4.2)", at);
     tag = 0;
     for (var n = 0; ; n++) {
-      if (n >= MAX_TAG_OCTETS) throw new DerReject(CLAUSE.CAP, "tag number longer than " + MAX_TAG_OCTETS + " octets", at);
       if (p >= limit) throw new DerReject(CLAUSE.STRUCTURE, "truncated high tag number", at);
+      if (n >= MAX_TAG_OCTETS) throw new DerReject(CLAUSE.CAP, "tag number longer than " + MAX_TAG_OCTETS + " octets", at);
       var t = buf[p++];
       tag = tag * 128 + (t & 0x7f);
       if ((t & 0x80) === 0) break;
@@ -444,6 +445,7 @@ function _g0GraphicOk(c) { return c >= 0x20 && c <= 0x7e; }
 var CHARSET = { 18: ["NumericString", _numericOk, "X.680 Table 9"],
   19: ["PrintableString", _printableOk, "X.680 Table 10"],
   22: ["IA5String", _ia5Ok, "X.680 Table 8"],
+  26: ["VisibleString", _g0GraphicOk, "X.680 Table 8"],
   7: ["ObjectDescriptor ASCII G0 subset", _g0GraphicOk, "X.690 sec. 8.23.5.2 Table 3, 11.4"],
   25: ["GraphicString ASCII G0 subset", _g0GraphicOk, "X.690 sec. 8.23.5.2 Table 3, 11.4"],
   27: ["GeneralString ASCII G0 subset", _g0GraphicOk, "X.690 sec. 8.23.5.2 Table 3, 11.4"] };
@@ -737,8 +739,20 @@ function _openValueWitness(ctx, nodes, inScope) {
         if (!rule[1](c[k])) return rule[2] + ": 0x" + c[k].toString(16) + " is not in the " + rule[0] + " repertoire";
       }
     }
+    if (n.tag === 12 && !isUtf8(_content(ctx.buf, n))) return "X.690 sec. 8.23, RFC 3629: a UTF8String is not UTF-8";
+    if (n.tag === 28 && !_codePointsOk(_content(ctx.buf, n), 4)) return "X.690 sec. 8.23: a UniversalString is not four octets for each ISO/IEC 10646 character";
+    if (n.tag === 30 && !_codePointsOk(_content(ctx.buf, n), 2)) return "X.690 sec. 8.23: a BMPString is not two octets for each Basic Multilingual Plane character";
   }
   return null;
+}
+// Whether `c` is big-endian code points of `width` octets each, none a surrogate and none past U+10FFFF.
+function _codePointsOk(c, width) {
+  if (c.length % width !== 0) return false;
+  for (var i = 0; i < c.length; i += width) {
+    var cp = c.readUIntBE(i, width);
+    if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
+  }
+  return true;
 }
 
 // ---- the Node snapshot ----
@@ -834,7 +848,13 @@ function _hexStringText(type, v) {
   if (!w.ok || w.root.cls !== 0 || w.root.constructed) return null;
   var tag = w.root.tag;
   var body = buf.subarray(w.root.contentStart, w.root.end);
-  if (tag === 0x12 || tag === 0x13 || tag === 0x16 || tag === 0x1a) return body.toString("latin1");
+  // OpenSSL renders a TeletexString as Latin-1.
+  if (tag === 0x12 || tag === 0x13 || tag === 0x14 || tag === 0x16 || tag === 0x1a) return body.toString("latin1");
+  if (tag === 0x1c && _codePointsOk(body, 4)) {
+    var text = "";
+    for (var i = 0; i < body.length; i += 4) text += String.fromCodePoint(body.readUInt32BE(i));
+    return text;
+  }
   if (tag === 0x0c) return body.toString("utf8");
   if (tag === 0x1e && body.length % 2 === 0) return Buffer.from(body).swap16().toString("utf16le");
   return null;

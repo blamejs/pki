@@ -4188,20 +4188,26 @@ async function testFetchChainKeyScan() {
 function startOutputStallProbes() {
   var stall = pki.C.LIMITS.MCP_OUTPUT_STALL_MS;
   var limit = (typeof stall === "number" ? stall : 30000) * 3;
-  /** With stderrAfterExit, stderr is not read until the child exits, and the result is ready once
-   *  stderr ends. */
+  /** The result is ready once the child has exited and each stream read here has ended, since a child
+   *  can exit before its last output is delivered. With stderrAfterExit, stderr is not read until the
+   *  child exits. */
   function collect(child, readStdout, stderrAfterExit) {
     return new Promise(function (resolve) {
       var out = { code: null, stdout: "", stderr: "", exitedAt: null };
-      if (readStdout) child.stdout.on("data", function (c) { out.stdout += c.toString("utf8"); });
-      function readStderr() { child.stderr.on("data", function (c) { out.stderr += c.toString("utf8"); }); }
-      if (!stderrAfterExit) readStderr();
+      var waiting = 1;
+      function settle() { if (--waiting === 0) resolve(out); }
+      function read(name) {
+        waiting++;
+        child[name].on("data", function (c) { out[name] += c.toString("utf8"); });
+        child[name].on("end", settle);
+      }
+      if (readStdout) read("stdout");
+      if (!stderrAfterExit) read("stderr");
       var killer = setTimeout(function () { child.kill(); }, limit);
       child.on("exit", function (code) {
         clearTimeout(killer); out.code = code; out.exitedAt = Math.round(monotonicNow());
-        if (!stderrAfterExit) { resolve(out); return; }
-        child.stderr.on("end", function () { resolve(out); });
-        readStderr();
+        if (stderrAfterExit) read("stderr");
+        settle();
       });
     });
   }
@@ -5132,7 +5138,8 @@ async function testCallDeadline() {
   child.on("exit", function (c) { childExit.code = c; childExit.at = monotonicNow(); });
   var exitedSoon = true;
   try {
-    await waitUntil(function () { return childExit.code !== null; }, { timeoutMs: LIM.MCP_CANCEL_GRACE_MS + 15000, label: "the process to exit" });
+    await waitUntil(function () { return childExit.code !== null && child.stdout.readableEnded; },
+      { timeoutMs: LIM.MCP_CANCEL_GRACE_MS + 15000, label: "the process to exit and its output to end" });
   } catch (_e) { exitedSoon = false; child.kill(); }
   check("TO6: after a canceled call is abandoned and the session closes, the process exits without waiting for callTimeoutMs (" +
     (closedAt !== null && childExit.at !== null ? Math.round(childExit.at - closedAt) + " ms" : "did not exit") + ")",

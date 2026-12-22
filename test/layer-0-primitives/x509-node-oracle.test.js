@@ -418,6 +418,33 @@ function testNonDer() {
       " (" + oracle.describe(lr) + ")",
       lr.verdict === "N1" && lr.finding === false && lr.code === "x509/bad-der" && lr.causeCode === c[0]);
   });
+  // Each universal type below 31, holding each octet alone and a few longer values, inside opaque
+  // signature parameters and as a subject AttributeValue: the oracle explains every refusal.
+  var pssOid = oidTlv("1.2.840.113549.1.1.10");
+  var contents = [];
+  for (var octet = 0; octet < 256; octet++) contents.push(Buffer.from([octet]));
+  ["", "0041", "d800", "00000041", "00110000", "c328", "a10630", "41004100"].forEach(function (h) { contents.push(hex(h)); });
+  var unexplained = Object.create(null), swept = 0;
+  for (var tag = 1; tag < 31; tag++) {
+    contents.forEach(function (c) {
+      var value = T(tag === 16 || tag === 17 ? tag | 0x20 : tag, c);
+      [["parameters", cert(TBS, S(pssOid, S(value)), SV)], ["attribute", withSubject(oneAtv("2.5.4.3", value))],
+        ["unregistered attribute", withSubject(oneAtv("2.5.4.103", value))]].forEach(function (at) {
+        swept++;
+        var got = oracle.compare(at[1]);
+        if (got.finding && !got.getterOnly) unexplained[tag + " in " + at[0]] = value.toString("hex") + " " + got.code;
+      });
+    });
+  }
+  check("V4: every refusal of a universal type inside an open value is explained (" + swept + " values; " +
+    JSON.stringify(unexplained) + ")", swept === 30 * 264 * 3 && Object.keys(unexplained).length === 0);
+  // Identifier octets that end inside a high tag number, below, at and past the walker's tag cap.
+  var tagFindings = [];
+  ["ff", "ffff", "ffffff", "ffffff85", "ffffffff85", "ffffffffff85", "1fffffff85", "1fffffffff05", "bfffffff7f00"].forEach(function (h) {
+    var got = oracle.compare(cert(TBS, S(pssOid, S(hex("0400"), hex(h))), SV));
+    if (got.finding) tagFindings.push(h + " " + oracle.describe(got));
+  });
+  check("V4: a high tag number cut short inside opaque signature parameters is explained (" + tagFindings.join("; ") + ")", tagFindings.length === 0);
   var sigp = oracle.compare(CASES.sigAlgParamsBool01);
   check("V4: BOOLEAN 01 signature-algorithm parameters are the expected N1, explained by the walker",
     sigp.verdict === "N1" && sigp.finding === false && sigp.code === "x509/bad-algorithm-parameters" &&

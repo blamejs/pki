@@ -1647,6 +1647,7 @@ async function run() {
   await testForgedKeyHandle();
   await testMldsaContext();
   await testMlKemImport();
+  await testEndlessPrototypeChain();
   await testKeyKindComesFromKeyMaterial();
   await testHmacPartialOctetGenerateAndDerive();
   await testJwkUseKeyOpsExt();
@@ -2977,6 +2978,40 @@ async function testMldsaContext() {
     (await code(function () { return subtle.verify({ name: "ML-DSA-65", context: new Uint8Array(256) }, kp.publicKey, sig, msg); })) === "webcrypto/operation");
   check("ML-DSA accepts a 255-byte context (the boundary)",
     (await code(function () { return subtle.sign({ name: "ML-DSA-65", context: new Uint8Array(255) }, kp.privateKey, msg); })) === "NO-THROW");
+}
+
+// An algorithm whose prototype chain never ends is refused. The trap gives up after 1000 steps, so an
+// unbounded walk fails these checks instead of hanging the run.
+async function testEndlessPrototypeChain() {
+  function endless(kind, base) {
+    var steps = 0;
+    function make(b) {
+      var p = new Proxy(b, { getPrototypeOf: function () {
+        if (++steps > 1000) throw new Error("the prototype walk did not stop");
+        return kind === "cycle" ? p : make({});
+      } });
+      return p;
+    }
+    return make(base);
+  }
+  var data = Buffer.alloc(32);
+  for (var kind of ["cycle", "fresh"]) {
+    var k = kind;
+    check("digest refuses an algorithm with an endless prototype chain, " + k,
+      (await code(async function () { return subtle.digest(endless(k, {}), data); })) === "webcrypto/syntax");
+    check("generateKey refuses an endless chain where a member is absent, " + k,
+      (await code(async function () { return subtle.generateKey(endless(k, { name: "AES-GCM" }), true, ["encrypt"]); })) === "webcrypto/syntax");
+    check("a nested hash with an endless chain is refused, " + k,
+      (await code(async function () { return subtle.generateKey({ name: "HMAC", hash: endless(k, {}) }, true, ["sign"]); })) === "webcrypto/syntax");
+    check("pki.key.generate refuses an endless chain, " + k,
+      (await code(async function () { return pki.key.generate(endless(k, {})); })) === "key/bad-input");
+    check("pki.key.import refuses an endless chain, " + k,
+      (await code(async function () { return pki.key.import(data, { format: "raw-public", algorithm: endless(k, { name: "ECDSA" }) }); })) === "key/bad-input");
+  }
+  var inherited = { name: "AES-GCM", length: 256 };
+  for (var d = 0; d < 20; d++) inherited = Object.create(inherited);
+  check("an algorithm inherited through 20 prototypes is still read",
+    (await subtle.generateKey(inherited, true, ["encrypt"])).algorithm.length === 256);
 }
 
 // ML-KEM (RFC 9935 / FIPS 203) SPKI + PKCS#8 import: the three parameter sets accept in

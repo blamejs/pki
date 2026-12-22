@@ -93,7 +93,7 @@ var _onMcpStderrLost = null;
 // which does not wait on a stderr pipe the client is not reading, and the process then exits.
 var _mcpLogLine = null;
 function _onOutputError(stream, e) {
-  if (stream === "stderr" && _onMcpStderrLost !== null) { _onMcpStderrLost(e); return; }
+  if (stream === "stderr" && _onMcpStderrLost !== null) { _onMcpStderrLost(); return; }
   if (stream !== "stderr" && _mcpLogLine !== null) {
     _mcpLogLine(stream + " could not be written (" + e.message + ")");
     process.exit(1);
