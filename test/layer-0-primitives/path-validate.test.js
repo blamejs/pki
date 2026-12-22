@@ -502,6 +502,63 @@ async function testAcceptChains() {
   check("per-cert results present", res.results.length === 2);
   check("workingPublicKey is the leaf SPKI", Buffer.isBuffer(res.workingPublicKey) && res.workingPublicKey.equals(KEYS.ed25519leaf.spki));
 
+  // Each certificate's bytes are copied before the next slot is read. An accessor at path[1] that
+  // zeroes the bytes of path[0] runs after path[0] was copied, so the path validates as passed; the
+  // same holds for build's candidate pool.
+  var pathSlotZero = Buffer.from(inter);
+  var pathAccessorList = [pathSlotZero];
+  Object.defineProperty(pathAccessorList, 1, { enumerable: true, configurable: true,
+    get: function () { pathSlotZero.fill(0); return leaf; } });
+  var pathAccessorRes;
+  try { pathAccessorRes = await pki.path.validate(pathAccessorList, { time: T2027, trustAnchors: anchor }); }
+  catch (e) { pathAccessorRes = { valid: e.code || e.constructor.name }; }
+  check("an accessor at path[1] that zeroes the bytes of path[0] leaves the path validating (" + pathAccessorRes.valid + ")",
+    pathAccessorRes.valid === true);
+  var poolSlotZero = Buffer.from(inter);
+  var poolAccessorList = [poolSlotZero];
+  Object.defineProperty(poolAccessorList, 1, { enumerable: true, configurable: true,
+    get: function () { poolSlotZero.fill(0); return leaf; } });
+  var poolAccessorRes;
+  try { poolAccessorRes = await pki.path.build(leaf, { time: T2027, trustAnchors: [anchor], candidates: poolAccessorList }); }
+  catch (e) { poolAccessorRes = { valid: e.code || e.constructor.name }; }
+  check("an accessor at candidates[1] that zeroes the bytes of candidates[0] leaves the path building (" +
+    poolAccessorRes.valid + ")", poolAccessorRes.valid === true);
+
+  // Each certificate is size-checked, copied and parsed before the next slot is read. A malformed
+  // or oversized entry 0 is refused without any later slot being read, so a list of many large
+  // entries behind a bad first one is not copied.
+  function slotCountingList(first, tail) {
+    var reads = { n: 0 };
+    var list = [first];
+    for (var si = 1; si <= tail; si++) {
+      Object.defineProperty(list, si, { enumerable: true, configurable: true,
+        get: function () { reads.n += 1; return Buffer.alloc(1024 * 1024); } });
+    }
+    return { list: list, reads: reads };
+  }
+  async function refusal(p) {
+    try { await p; return { code: "NO-THROW", message: "" }; }
+    catch (e) { return { code: e.code || e.constructor.name, message: String(e.message) }; }
+  }
+  var malformed0 = Buffer.from([0x30, 0x03, 0x02, 0x01, 0x00]);
+  var vMal = slotCountingList(malformed0, 8);
+  var vMalRes = await refusal(pki.path.validate(vMal.list, { time: T2027, trustAnchors: anchor }));
+  check("validate: a malformed path[0] is refused before path[1] is read (" + vMalRes.code + ", " + vMal.reads.n + " later reads)",
+    vMalRes.code === "x509/not-a-certificate" && vMal.reads.n === 0);
+  var bMal = slotCountingList(malformed0, 8);
+  var bMalRes = await refusal(pki.path.build(leaf, { time: T2027, trustAnchors: [anchor], candidates: bMal.list }));
+  check("build: a malformed candidates[0] is refused before candidates[1] is read (" + bMalRes.code + ", " + bMal.reads.n + " later reads)",
+    bMalRes.code === "path/bad-input" && bMal.reads.n === 0);
+  var oversize0 = new Uint8Array(pki.C.LIMITS.DER_MAX_BYTES + 1);
+  var vBig = slotCountingList(oversize0, 8);
+  var vBigRes = await refusal(pki.path.validate(vBig.list, { time: T2027, trustAnchors: anchor }));
+  check("validate: an oversized path[0] is refused on its size before it is copied (" + vBigRes.code + ", " + vBig.reads.n + " later reads)",
+    vBigRes.code === "path/bad-input" && vBigRes.message.indexOf("byte cap") !== -1 && vBig.reads.n === 0);
+  var bBig = slotCountingList(oversize0, 8);
+  var bBigRes = await refusal(pki.path.build(leaf, { time: T2027, trustAnchors: [anchor], candidates: bBig.list }));
+  check("build: an oversized candidates[0] is refused on its size before it is copied (" + bBigRes.code + ", " + bBig.reads.n + " later reads)",
+    bBigRes.code === "path/bad-input" && bBigRes.message.indexOf("byte cap") !== -1 && bBig.reads.n === 0);
+
   // good 1-cert chain (anchor directly issues the leaf).
   var direct = await mkCert({ subject: "Direct", issuer: "Root", signWith: "ed25519", subjectKeys: "ed25519leaf" });
   var res1 = await run([direct], { time: T2027, trustAnchors: anchor });
@@ -2487,6 +2544,27 @@ async function testRevocation() {
   var crlClean = await mkCrl({ issuer: "Root", signWith: "ed25519", revoked: [{ serial: 1234n }] });
   var res14b = await run([leaf], { time: T2027, trustAnchors: anchor, revocationChecker: pki.path.crlChecker([crlClean]) });
   check("unlisted serial passes the CRL checker", res14b.valid === true);
+  // Each CRL's bytes are copied before the next slot is read. An accessor at crls[1] that zeroes the
+  // bytes of crls[0] runs after slot 0 was read, so the checker still holds the CRL as passed.
+  var crlSlotZero = Buffer.from(crlClean);
+  var crlAccessorList = [crlSlotZero];
+  Object.defineProperty(crlAccessorList, 1, { enumerable: true, configurable: true,
+    get: function () { crlSlotZero.fill(0); return crlClean; } });
+  var crlAccessorRes;
+  try {
+    crlAccessorRes = await run([leaf], { time: T2027, trustAnchors: anchor, revocationChecker: pki.path.crlChecker(crlAccessorList) });
+  } catch (e) { crlAccessorRes = { valid: e.code || e.constructor.name }; }
+  check("an accessor at crls[1] that zeroes the bytes of crls[0] leaves the checker holding crls[0] as passed (" +
+    crlAccessorRes.valid + ")", crlAccessorRes.valid === true);
+  // The checker answers later, after its constructor returned. Bytes the caller overwrites in between
+  // are not the bytes the checker verifies.
+  var crlLater = Buffer.from(crlRevoking);
+  var crlLaterChecker = pki.path.crlChecker([crlLater]);
+  crlLater.fill(0);
+  var crlLaterRes = await run([leaf], { time: T2027, trustAnchors: anchor, revocationChecker: crlLaterChecker });
+  check("a CRL whose bytes are overwritten after crlChecker returned still revokes the leaf (" +
+    failCodes(crlLaterRes).join(",") + ")",
+    crlLaterRes.valid === false && failCodes(crlLaterRes).indexOf("path/revoked") !== -1);
 
   // stale CRL (nextUpdate < time) -> unknown -> undetermined.
   var crlStale = await mkCrl({ issuer: "Root", signWith: "ed25519", nextUpdate: new Date("2026-06-01T00:00:00Z") });
@@ -3017,11 +3095,13 @@ async function testRfc5280ConformanceMusts() {
   check("PSS MGF1 hash as a bare OID rejected", resC32b.valid === false && failCodes(resC32b).indexOf("path/unsupported-algorithm") !== -1);
   // an RSASSA-PSS hashAlgorithm parameters field that is a NULL with NON-EMPTY
   // content is malformed DER — the right tag but not a well-formed empty NULL
-  // (X.690 8.8.2); a tag-only check would accept it. Must fail closed.
+  // (X.690 8.8.2); a tag-only check would accept it. Must fail closed. The certificate
+  // parser holds AlgorithmIdentifier parameters to DER, so it is refused when parsed.
   var pssHashNullNe = algIdDer({ sigOid: "1.2.840.113549.1.1.10", sigParams: "pss-hash-nullparams-nonempty" });
   var leafC32c = await mkCert({ subject: "C32c", issuer: "Root", signWith: "ed25519", subjectKeys: "ed25519leaf", sigAlgOverride: pssHashNullNe });
-  var resC32c = await run([leafC32c], { time: T2027, trustAnchors: anchor });
-  check("PSS hashAlgorithm NULL parameters with non-empty content rejected", resC32c.valid === false && failCodes(resC32c).indexOf("path/unsupported-algorithm") !== -1);
+  var c32cCode = null;
+  try { await run([leafC32c], { time: T2027, trustAnchors: anchor }); } catch (e) { c32cCode = e.code; }
+  check("PSS hashAlgorithm NULL parameters with non-empty content rejected", c32cCode === "x509/bad-algorithm-parameters");
 
   // the returned validPolicyGraph must be acyclic, so a caller can
   // JSON.stringify(result) on a policy-bearing chain without throwing on a
@@ -3325,6 +3405,29 @@ async function testRfc5280ConformanceMusts() {
   // control: a path at the limit is not rejected by the cap (fails later on chain, not on the cap).
   var atLimit = await run([leafCrl], { time: T2027, trustAnchors: anchor, maxPathCerts: 1 });
   check("control: a path within maxPathCerts is not rejected by the cap", failCodes(atLimit).indexOf("path/bad-input") === -1);
+  // The path's count is read once: the cap and the walk use the same number, and a length that is
+  // not a non-negative integer, or a length read that throws, is path/bad-input rather than a raw
+  // TypeError or the caller's own exception.
+  var parsedLeafCrl = pki.schema.x509.parse(leafCrl);
+  function lyingPath(len) {
+    return new Proxy([parsedLeafCrl], { get: function (t, k, r) {
+      if (k === "length") { if (len === "throw") throw new Error("length read"); return len; }
+      return Reflect.get(t, k, r);
+    } });
+  }
+  var pathLies = [-1, "3", 1.5, Math.pow(2, 53), "throw"];
+  for (var pl = 0; pl < pathLies.length; pl++) {
+    var plCode = await codeOf(pki.path.validate(lyingPath(pathLies[pl]), { time: T2027, trustAnchors: anchor }));
+    check("a path length of " + String(pathLies[pl]) + " is path/bad-input (" + plCode + ")", plCode === "path/bad-input");
+  }
+  var pathLenReads = 0;
+  var twoFaced = new Proxy([parsedLeafCrl, parsedLeafCrl, parsedLeafCrl, parsedLeafCrl], { get: function (t, k, r) {
+    if (k === "length") { pathLenReads++; return pathLenReads === 1 ? 1 : 4; }
+    return Reflect.get(t, k, r);
+  } });
+  var twoFacedCode = await codeOf(pki.path.validate(twoFaced, { time: T2027, trustAnchors: anchor, maxPathCerts: 1 }));
+  check("a path whose length answers 1 to the cap and 4 afterwards is read once (" + pathLenReads + " reads, " + twoFacedCode + ")",
+    pathLenReads === 1);
 
   // opts.requireRevocation makes the 6.1.3(a)(3) determination mandatory: with no
   // revocationChecker the step cannot run, so the path fails closed rather than
@@ -4508,6 +4611,12 @@ async function testInitialInputsAndTargetGates() {
   var leafUnderCode = await mkCert({ subject: "LeafUnderCode", issuer: "EkuCodeInter", signWith: "ed25519i", subjectKeys: "ed25519leaf", extensions: [ekuExt([EKU_SERVER_AUTH], false)] });
   var resEkuChain = await run([interEkuCode, leafUnderCode], { time: T2027, trustAnchors: anchor, requiredEku: ["serverAuth"] });
   check("intermediate EKU excluding the required purpose fails the path", resEkuChain.valid === false && failCodes(resEkuChain).indexOf("path/eku-not-permitted") !== -1);
+  // The intermediate's EKU failure is its own: the target below it is still checked against the
+  // intermediate's name and key, so its signature and name chaining pass.
+  var ekuChainTargetFails = resEkuChain.results[1].checks.filter(function (c) { return c.ok === false; }).map(function (c) { return c.code; });
+  check("a target under an intermediate that failed its EKU check reports no failure of its own (" + ekuChainTargetFails.join(",") + ")",
+    resEkuChain.results.length === 2 && resEkuChain.results[1].index === 1 && ekuChainTargetFails.length === 0 &&
+    resEkuChain.results[0].checks.filter(function (c) { return c.ok === false; }).length === 1);
   // an intermediate whose EKU INCLUDES the purpose (or anyExtendedKeyUsage) chains fine.
   var interEkuBoth = await mkCert({ subject: "EkuBothInter", issuer: "Root", signWith: "ed25519", subjectKeys: "ed25519i", extensions: [bcExt(true), kuExt([KU_KEY_CERT_SIGN]), ekuExt([EKU_SERVER_AUTH, EKU_CODE_SIGNING], true)] });
   var leafUnderBoth = await mkCert({ subject: "LeafUnderBoth", issuer: "EkuBothInter", signWith: "ed25519i", subjectKeys: "ed25519leaf", extensions: [ekuExt([EKU_SERVER_AUTH], false)] });
@@ -4879,6 +4988,317 @@ async function testOcspCheckerStandalone() {
   var compDualKu = await mkCert({ subject: "CompositeDualResponder", issuer: "Root", signWith: "ed25519", spki: compositeSpki(), serial: 63n, extensions: [ekuExt([EKU_OCSP_SIGNING], false), kuExt([KU_DIGITAL_SIGNATURE, 2]), nocheckExt()] });
   var o33 = await mkOcsp({ responderID: { byName: "CompositeDualResponder" }, signWith: "ed25519", certs: [compDualKu], single: [goodSingle()] });
   check("O33 dual-usage composite delegate fails the sec. 5.2 gate -> unauthorized -> unknown", (await chk(o33)).status === "unknown");
+}
+
+// The clock a public checker's `check` is handed is the instant every currency comparison is made
+// against. `pki.path.validate` hands it a valid Date; a caller driving `check` directly can hand it
+// anything. An Invalid Date compares false against every bound, so a stale response or CRL would
+// pass each "out of window" test. Each checker refuses a clock that is not a valid Date with
+// path/bad-input before it reads a response, a CRL or a location.
+async function testRevocationCheckerClock() {
+  var caKeys = await ensureKeys("ed25519");
+  var caCert = pki.schema.x509.parse(await mkCert({ subject: "Root", issuer: "Root", signWith: "ed25519", serial: 1n }));
+  var leaf = pki.schema.x509.parse(await mkCert({ subject: "OcspLeaf", issuer: "Root", signWith: "ed25519", subjectKeys: "ed25519leaf", serial: 100n }));
+  var issuerArg = { workingPublicKey: caKeys.spki, workingIssuerName: caCert.subject, issuerCert: caCert };
+  var BAD_CLOCKS = [
+    ["an Invalid Date", { time: new Date(NaN), historicalMode: false }],
+    ["an omitted time", { historicalMode: false }],
+    ["a date string", { time: "2027-06-01T00:00:00Z", historicalMode: false }],
+    ["a millisecond count", { time: T2027.getTime(), historicalMode: false }],
+    ["no ctx at all", undefined],
+  ];
+
+  var staleOcsp = await mkOcsp({ responderID: { byName: "Root" }, signWith: "ed25519",
+    single: [{ issuerName: "Root", issuerKeyAlg: "ed25519", serial: 100, status: "good", nextUpdate: new Date("2027-03-01T00:00:00Z") }] });
+  var ocspCheck = pki.path.ocspChecker([staleOcsp]);
+  check("RC1. CONTROL: a stale OCSP response at a valid clock is unknown",
+    (await ocspCheck.check(leaf, issuerArg, { time: T2027, historicalMode: false })).status === "unknown");
+  for (var i = 0; i < BAD_CLOCKS.length; i++) {
+    check("RC2. ocspChecker refuses " + BAD_CLOCKS[i][0] + " as the clock with path/bad-input",
+      (await codeOf(ocspCheck.check(leaf, issuerArg, BAD_CLOCKS[i][1]))) === "path/bad-input");
+  }
+
+  // A list entry is read as the list's own element: a hole whose prototype supplies a CRL or an OCSP
+  // response is a missing entry, refused as it was, never the inherited value.
+  function withInheritedEntry(v) {
+    var proto = Object.create(Array.prototype); proto[0] = v;
+    var a = []; Object.setPrototypeOf(a, proto); a.length = 1;
+    return a;
+  }
+  var inheritedCrl = await mkCrl({ issuer: "Root", signWith: "ed25519", nextUpdate: new Date("2027-06-01T00:00:00Z") });
+  check("RC0a. crlChecker refuses a list whose one entry is inherited, not its own",
+    (function () { try { pki.path.crlChecker(withInheritedEntry(inheritedCrl)); return "NO-THROW"; } catch (e) { return e.code; } })() === "crl/bad-input");
+  check("RC0b. ocspChecker refuses a list whose one entry is inherited, not its own",
+    (function () { try { pki.path.ocspChecker(withInheritedEntry(staleOcsp)); return "NO-THROW"; } catch (e) { return e.code; } })() === "path/bad-input");
+  var ekuAnchor = { name: caCert.subject, publicKey: caKeys.spki, algorithm: caCert.subjectPublicKeyInfo.algorithm.oid };
+  var ekuInherited = await codeOf(pki.path.validate([leaf], { trustAnchors: ekuAnchor, time: T2027, requiredEku: withInheritedEntry("serverAuth") }));
+  var ekuHole = await codeOf(pki.path.validate([leaf], { trustAnchors: ekuAnchor, time: T2027, requiredEku: [undefined] }));
+  check("RC0c. path.validate gives a requiredEku whose one entry is inherited the verdict of a hole (" + ekuInherited + ", " + ekuHole + ")",
+    ekuInherited === ekuHole && ekuHole !== "NO-THROW");
+
+  var staleCrl = await mkCrl({ issuer: "Root", signWith: "ed25519", nextUpdate: new Date("2026-06-01T00:00:00Z") });
+  var crlCheck = pki.path.crlChecker([staleCrl]);
+  check("RC3. CONTROL: a stale CRL at a valid clock is unknown",
+    (await crlCheck.check(leaf, issuerArg, { time: T2027, historicalMode: false })).status === "unknown");
+  for (var j = 0; j < BAD_CLOCKS.length; j++) {
+    check("RC4. crlChecker refuses " + BAD_CLOCKS[j][0] + " as the clock with path/bad-input",
+      (await codeOf(crlCheck.check(leaf, issuerArg, BAD_CLOCKS[j][1]))) === "path/bad-input");
+  }
+
+  var URL1 = "http://crl.example/clock.crl";
+  var cdpLeaf = pki.schema.x509.parse(await mkCert({ subject: "ClockLeaf", issuer: "Root", signWith: "ed25519",
+    subjectKeys: "ed25519leaf", serial: 101n, extensions: [cdpExt([distPoint(dpnFull([gnUri(URL1)]))])] }));
+  var calls = 0;
+  var transport = function () {
+    calls++;
+    return Promise.resolve({ status: 200, headers: { "content-type": "application/pkix-crl" }, body: staleCrl });
+  };
+  transport.blocksPrivateAddresses = true;
+  var fetchCheck = pki.path.fetchingChecker({ transport: transport });
+  check("RC5. CONTROL: a fetched stale CRL at a valid clock is unknown",
+    (await fetchCheck.check(cdpLeaf, issuerArg, { time: T2027, historicalMode: false })).status === "unknown");
+  for (var k = 0; k < BAD_CLOCKS.length; k++) {
+    calls = 0;
+    check("RC6. fetchingChecker refuses " + BAD_CLOCKS[k][0] + " as the clock with path/bad-input before any fetch",
+      (await codeOf(fetchCheck.check(cdpLeaf, issuerArg, BAD_CLOCKS[k][1]))) === "path/bad-input" && calls === 0);
+  }
+}
+
+// A value a verb checks is the value it decides on. Each vector hands a verb an input whose second
+// read answers differently from its first, or moves it from caller code the verb awaits, and asserts
+// the verdict the checked value gives.
+// The validation time and requiredEku are copied before any trust anchor is read. An anchor field
+// that is an accessor runs caller code when the anchor is normalized, and that code cannot move the
+// caller's Date or rewrite the caller's requiredEku array into the copy the verdict is decided on.
+async function testAnchorAccessorCannotMoveTimeOrEku() {
+  var NB = new Date("2026-01-01T00:00:00Z"), NA = new Date("2030-01-01T00:00:00Z");
+  async function kp() { var p = await pki.key.generate("Ed25519"); return { priv: p.privateKey, spki: await pki.key.export(p.publicKey) }; }
+  var rk = await kp(), lk = await kp(), dk = await kp();
+  var root = await pki.x509.sign({ subject: "AccRoot", subjectPublicKey: rk.spki, notBefore: NB, notAfter: NA,
+    extensions: { basicConstraints: { cA: true }, keyUsage: ["keyCertSign"], subjectKeyIdentifier: true } }, { key: rk.priv });
+  var leaf = await pki.x509.sign({ subject: "acc.example", subjectPublicKey: lk.spki, notBefore: NB, notAfter: NA,
+    extensions: { keyUsage: ["digitalSignature"], extendedKeyUsage: ["clientAuth"], subjectAltName: ["acc.example"] } },
+    { key: rk.priv, cert: root }, { profile: "none" });
+  var pr = pki.schema.x509.parse(root);
+  var algOid = pr.subjectPublicKeyInfo.algorithm.oid;
+  function tuple(onRead) {
+    var t = { name: pr.subject, publicKey: pr.subjectPublicKeyInfo.bytes };
+    Object.defineProperty(t, "algorithm", { enumerable: true, get: function () { onRead(); return algOid; } });
+    return t;
+  }
+  var decoyRoot = pki.schema.x509.parse(await pki.x509.sign({ subject: "AccRoot", subjectPublicKey: dk.spki, notBefore: NB, notAfter: NA,
+    extensions: { basicConstraints: { cA: true }, keyUsage: ["keyCertSign"] } }, { key: dk.priv }));
+  var decoy = { name: pr.subject, publicKey: decoyRoot.subjectPublicKeyInfo.bytes, algorithm: algOid };
+  var IN = "2027-01-01T00:00:00Z", EXPIRED = "2035-01-01T00:00:00Z";
+  function ekuOpts(multi) {
+    var o = { time: new Date(IN), requiredEku: ["serverAuth"] };
+    var t = tuple(function () { o.requiredEku[0] = "clientAuth"; });
+    o.trustAnchors = multi ? [decoy, t] : t;
+    return o;
+  }
+  function timeOpts(multi) {
+    var o = { time: new Date(EXPIRED) };
+    var t = tuple(function () { o.time.setTime(Date.parse(IN)); });
+    o.trustAnchors = multi ? [decoy, t] : t;
+    return o;
+  }
+  async function verdict(p) { try { var r = await p; return r.valid ? "valid" : "invalid"; } catch (e) { return e.code; } }
+  var got = {
+    singleEku: await verdict(pki.path.validate([leaf], ekuOpts(false))),
+    singleTime: await verdict(pki.path.validate([leaf], timeOpts(false))),
+    multiEku: await verdict(pki.path.validate([leaf], ekuOpts(true))),
+    multiTime: await verdict(pki.path.validate([leaf], timeOpts(true))),
+  };
+  var bEku = ekuOpts(false); bEku.trustAnchors = [bEku.trustAnchors]; bEku.candidates = [];
+  var bTime = timeOpts(false); bTime.trustAnchors = [bTime.trustAnchors]; bTime.candidates = [];
+  got.buildEku = await verdict(pki.path.build(leaf, bEku));
+  got.buildTime = await verdict(pki.path.build(leaf, bTime));
+  var bId = { time: new Date(IN), identity: ["other.example"], candidates: [] };
+  bId.trustAnchors = [tuple(function () { bId.identity[0] = "acc.example"; })];
+  got.buildIdentity = await verdict(pki.path.build(leaf, bId));
+  var vId = { time: new Date(IN), identity: ["other.example"] };
+  vId.trustAnchors = tuple(function () { vId.identity[0] = "acc.example"; });
+  got.validateIdentity = await verdict(pki.path.validate([leaf], vId));
+  var summary = Object.keys(got).map(function (k) { return k + "=" + got[k]; }).join(",");
+  check("AA1. a trust-anchor accessor cannot rewrite requiredEku or move the validation time (" + summary + ")",
+    Object.keys(got).every(function (k) { return got[k] !== "valid"; }));
+}
+
+async function testCheckedInputsReadOnce() {
+  var caKeys = await ensureKeys("ed25519");
+  var caCert = pki.schema.x509.parse(await mkCert({ subject: "Root", issuer: "Root", signWith: "ed25519", serial: 1n }));
+  var anchor = { name: caCert.subject, publicKey: caKeys.spki, algorithm: caCert.subjectPublicKeyInfo.algorithm.oid };
+  var decoy = await mkAnchor("p256", "Root");
+  var issuerArg = { workingPublicKey: caKeys.spki, workingIssuerName: caCert.subject, issuerCert: caCert };
+  var P1 = "1.3.6.1.4.1.99999.1", P2 = "1.3.6.1.4.1.99999.2";
+  var leafP2 = await mkCert({ subject: "ReadOnceLeaf", issuer: "Root", signWith: "ed25519", subjectKeys: "ed25519leaf", extensions: [cpExt([P2])] });
+
+  // userInitialPolicySet: an own accessor at index 0 answers P1 to its first read and anyPolicy to
+  // every later one. The set that passed the check is [P1], which a P2-only path does not satisfy.
+  function twoFacedPolicySet() {
+    var st = { reads: 0, list: [] };
+    Object.defineProperty(st.list, 0, { enumerable: true, configurable: true,
+      get: function () { st.reads += 1; return st.reads === 1 ? P1 : ANY_POLICY; } });
+    return st;
+  }
+  check("RO0. CONTROL: [P1] with initialExplicitPolicy refuses the P2-only path",
+    (await run([leafP2], { time: T2027, trustAnchors: anchor, initialExplicitPolicy: true, userInitialPolicySet: [P1] })).valid === false);
+  check("RO0b. CONTROL: [anyPolicy] with initialExplicitPolicy accepts it",
+    (await run([leafP2], { time: T2027, trustAnchors: anchor, initialExplicitPolicy: true, userInitialPolicySet: [ANY_POLICY] })).valid === true);
+  var u1 = twoFacedPolicySet();
+  var r1 = await run([leafP2], { time: T2027, trustAnchors: anchor, initialExplicitPolicy: true, userInitialPolicySet: u1.list });
+  check("RO1. validate decides on the userInitialPolicySet it checked (valid=" + r1.valid + ", " + u1.reads + " reads)",
+    r1.valid === false && u1.reads === 1);
+  var u2 = twoFacedPolicySet();
+  var r2 = await run([leafP2], { time: T2027, trustAnchors: [decoy, anchor], initialExplicitPolicy: true, userInitialPolicySet: u2.list });
+  check("RO2. and reads it once across every anchor attempt (valid=" + r2.valid + ", " + u2.reads + " reads)",
+    r2.valid === false && u2.reads === 1);
+  var u3 = twoFacedPolicySet();
+  var b3 = await pki.path.build(pki.schema.x509.parse(leafP2), { time: T2027, trustAnchors: [anchor], initialExplicitPolicy: true, userInitialPolicySet: u3.list });
+  check("RO3. build forwards the userInitialPolicySet it checked (valid=" + b3.valid + ", " + u3.reads + " reads)",
+    b3.valid !== true && u3.reads === 1);
+
+  // minRsaModulusBits is checked before the trust anchor is read, and reading the anchor runs the
+  // caller's accessor, which lowers the option on the caller's own options object.
+  var interStrong = await mkCert({ subject: "ReadOnceRsaInter", issuer: "Root", signWith: "ed25519", subjectKeys: "rsa", extensions: caExts([]) });
+  var leafUnderStrong = await mkCert({ subject: "ReadOnceRsaLeaf", issuer: "ReadOnceRsaInter", signWith: "rsa", subjectKeys: "ed25519leaf" });
+  var rsaOpts = { time: T2027, minRsaModulusBits: 4096 };
+  rsaOpts.trustAnchors = { publicKey: anchor.publicKey, algorithm: anchor.algorithm,
+    get name() { rsaOpts.minRsaModulusBits = 2048; return anchor.name; } };
+  var rRsa = await run([interStrong, leafUnderStrong], rsaOpts);
+  check("RO4. validate applies the minRsaModulusBits it checked, whatever an anchor accessor writes afterwards (" + failCodes(rRsa).join(",") + ")",
+    rRsa.valid === false && failCodes(rRsa).indexOf("path/weak-key") !== -1);
+
+  // The validation clock: a revocation checker is handed the instant, and a caller's verifier runs
+  // between the certificates. Neither moves the instant the next certificate is checked at.
+  var interT = await mkCert({ subject: "ReadOnceInter", issuer: "Root", signWith: "ed25519", subjectKeys: "ed25519i", extensions: caExts([]) });
+  var leafT = await mkCert({ subject: "ReadOnceClockLeaf", issuer: "ReadOnceInter", signWith: "ed25519i", subjectKeys: "ed25519leaf" });
+  var LATER = Date.parse("2031-01-01T00:00:00Z");
+  var clock1 = new Date(T2027.getTime());
+  var mover = { check: async function (cert, issuer, ctx) { ctx.time.setTime(LATER); return { status: "good" }; } };
+  var r5 = await run([interT, leafT], { time: clock1, trustAnchors: anchor, revocationChecker: mover });
+  check("RO5. a revocation checker that moves ctx.time does not move the validation clock (valid=" + r5.valid + ", " + failCodes(r5).join(",") + ")",
+    r5.valid === true && clock1.getTime() === T2027.getTime());
+  var clock2 = new Date(T2027.getTime());
+  var verifier = { verify: async function () { clock2.setTime(LATER); return true; } };
+  var r6 = await run([interT, leafT], { time: clock2, trustAnchors: anchor, verifier: verifier });
+  check("RO6. a verifier that moves the caller's clock does not move the validation clock (valid=" + r6.valid + ", " + failCodes(r6).join(",") + ")",
+    r6.valid === true);
+
+  // The revocation checkers compare currency after an await. The stale CRL and response are current
+  // at the moved instant and stale at the one each check was handed.
+  var MOVED = Date.parse("2026-03-01T00:00:00Z");
+  var staleCrl = await mkCrl({ issuer: "Root", signWith: "ed25519", thisUpdate: new Date("2026-01-01T00:00:00Z"), nextUpdate: new Date("2026-06-01T00:00:00Z") });
+  var leaf = pki.schema.x509.parse(await mkCert({ subject: "ReadOnceRevLeaf", issuer: "Root", signWith: "ed25519", subjectKeys: "ed25519leaf", serial: 100n }));
+  var crlCtrl = await pki.path.crlChecker([staleCrl]).check(leaf, issuerArg, { time: new Date(MOVED), historicalMode: false });
+  check("RO7. CONTROL: the CRL answers at the moved instant (" + crlCtrl.status + ")", crlCtrl.status === "good");
+  var c7 = new Date(T2027.getTime());
+  var p7 = pki.path.crlChecker([staleCrl]).check(leaf, issuerArg, { time: c7, historicalMode: false });
+  c7.setTime(MOVED);
+  var v7 = await p7;
+  check("RO7b. crlChecker decides currency at the instant it was handed (" + v7.status + ")", v7.status === "unknown");
+
+  var staleOcsp = await mkOcsp({ responderID: { byName: "Root" }, signWith: "ed25519", producedAt: new Date("2026-01-01T00:00:00Z"),
+    single: [{ issuerName: "Root", issuerKeyAlg: "ed25519", serial: 100, status: "good",
+      thisUpdate: new Date("2026-01-01T00:00:00Z"), nextUpdate: new Date("2026-06-01T00:00:00Z") }] });
+  var ocspCtrl = await pki.path.ocspChecker([staleOcsp]).check(leaf, issuerArg, { time: new Date(MOVED), historicalMode: false });
+  check("RO8. CONTROL: the response answers at the moved instant (" + ocspCtrl.status + ")", ocspCtrl.status === "good");
+  var c8 = new Date(T2027.getTime());
+  var p8 = pki.path.ocspChecker([staleOcsp]).check(leaf, issuerArg, { time: c8, historicalMode: false });
+  c8.setTime(MOVED);
+  var v8 = await p8;
+  check("RO8b. ocspChecker decides currency at the instant it was handed (" + v8.status + ")", v8.status === "unknown");
+  var c9 = new Date(T2027.getTime());
+  var p9 = pki.path.verifyOcspResponse(staleOcsp, leaf, caCert, c9);
+  c9.setTime(MOVED);
+  var v9 = await p9;
+  check("RO9. verifyOcspResponse decides currency at the instant it was handed (" + v9.status + ")", v9.status === "unknown" && v9.valid === false);
+
+  var URLRO = "http://crl.example/read-once.crl";
+  var cdpLeaf = pki.schema.x509.parse(await mkCert({ subject: "ReadOnceFetchLeaf", issuer: "Root", signWith: "ed25519",
+    subjectKeys: "ed25519leaf", serial: 102n, extensions: [cdpExt([distPoint(dpnFull([gnUri(URLRO)]))])] }));
+  var c10 = new Date(T2027.getTime());
+  var tr = function () {
+    c10.setTime(MOVED);
+    return Promise.resolve({ status: 200, headers: { "content-type": "application/pkix-crl" }, body: staleCrl });
+  };
+  tr.blocksPrivateAddresses = true;
+  var v10 = await pki.path.fetchingChecker({ transport: tr }).check(cdpLeaf, issuerArg, { time: c10, historicalMode: false });
+  check("RO10. fetchingChecker decides currency at the instant it was handed, whatever the transport does to it (" + v10.status + ")",
+    v10.status === "unknown");
+
+  // requiredEku: an own accessor at index 0 answers serverAuth to its first read and codeSigning to
+  // every later one. The list that passed the check is [serverAuth], which a codeSigning-only leaf
+  // does not satisfy, on every anchor attempt and every candidate build validates.
+  var leafCode = await mkCert({ subject: "ReadOnceEkuLeaf", issuer: "Root", signWith: "ed25519", subjectKeys: "ed25519leaf",
+    extensions: [ekuExt([EKU_CODE_SIGNING], false)] });
+  function twoFacedEku() {
+    var st = { reads: 0, list: [] };
+    Object.defineProperty(st.list, 0, { enumerable: true, configurable: true,
+      get: function () { st.reads += 1; return st.reads === 1 ? "serverAuth" : "codeSigning"; } });
+    return st;
+  }
+  check("RO11. CONTROL: requiredEku [serverAuth] refuses the codeSigning leaf over two anchors",
+    (await run([leafCode], { time: T2027, trustAnchors: [decoy, anchor], requiredEku: ["serverAuth"] })).valid === false);
+  var e11 = twoFacedEku();
+  var r11 = await run([leafCode], { time: T2027, trustAnchors: [decoy, anchor], requiredEku: e11.list });
+  check("RO11b. validate reads requiredEku once across every anchor attempt (valid=" + r11.valid + ", " + e11.reads + " reads)",
+    r11.valid === false && e11.reads === 1);
+  var e12 = twoFacedEku();
+  var b12 = await pki.path.build(pki.schema.x509.parse(leafCode), { time: T2027, trustAnchors: [decoy, anchor], requiredEku: e12.list });
+  check("RO12. build forwards the requiredEku it checked to every validation (valid=" + b12.valid + ", " + e12.reads + " reads)",
+    b12.valid !== true && e12.reads === 1);
+
+  // build validates a path once per matching anchor. A verifier that refuses the first attempt moves
+  // the caller's clock past every certificate's notAfter; the next attempt is validated at the instant
+  // build was handed.
+  var clock13 = new Date(T2027.getTime());
+  var calls13 = 0;
+  var verifier13 = { verify: async function () { calls13 += 1; if (calls13 === 1) { clock13.setTime(LATER); return false; } return true; } };
+  var b13 = await pki.path.build(pki.schema.x509.parse(leafT), { time: clock13, trustAnchors: [decoy, anchor],
+    intermediates: [interT], verifier: verifier13 });
+  check("RO13. build validates every candidate at the instant it was handed (valid=" + b13.valid + ", " + calls13 + " verifier calls)",
+    b13.valid === true && calls13 > 1);
+
+  // identity: an own accessor at index 0 answers a name the leaf does not carry to its first read and
+  // the leaf's name to every later one. build validates against the reference it was handed.
+  var leafSan = pki.schema.x509.parse(await mkCert({ subject: "ReadOnceSanLeaf", issuer: "Root", signWith: "ed25519", subjectKeys: "ed25519leaf",
+    extensions: [sanExt([gnDns("good.example")])] }));
+  check("RO14. CONTROL: build refuses the leaf for a name it does not carry",
+    (await pki.path.build(leafSan, { time: T2027, trustAnchors: [decoy, anchor], identity: ["other.example"] })).valid !== true);
+  var idReads = 0, idList = [];
+  Object.defineProperty(idList, 0, { enumerable: true, configurable: true,
+    get: function () { idReads += 1; return idReads === 1 ? "other.example" : "good.example"; } });
+  var b14 = await pki.path.build(leafSan, { time: T2027, trustAnchors: [decoy, anchor], identity: idList });
+  check("RO14b. build forwards the identity it read to every validation (valid=" + b14.valid + ", " + idReads + " reads)",
+    b14.valid !== true && idReads === 1);
+}
+
+// A caller's list is counted before it is copied: a sparse array whose length is 2^32-1 holds no
+// element, and a copy of it would read four billion indices. Each door refuses it on its count.
+async function testCallerListsCappedBeforeCopy() {
+  var caKeys = await ensureKeys("ed25519");
+  var caCert = pki.schema.x509.parse(await mkCert({ subject: "Root", issuer: "Root", signWith: "ed25519", serial: 1n }));
+  var anchor = { name: caCert.subject, publicKey: caKeys.spki, algorithm: caCert.subjectPublicKeyInfo.algorithm.oid };
+  var leaf = pki.schema.x509.parse(await mkCert({ subject: "CapLeaf", issuer: "Root", signWith: "ed25519", subjectKeys: "ed25519leaf" }));
+  function hugeSparse() { var a = []; a.length = 4294967295; return a; }
+  async function timed(fn) {
+    var t0 = helpers.monotonicNow(), c;
+    try { await fn(); c = "NO-THROW"; } catch (e) { c = e.code || e.name; }
+    return { code: c, ms: helpers.monotonicNow() - t0 };
+  }
+  var cases = [
+    ["crlChecker crls", function () { return pki.path.crlChecker(hugeSparse()); }],
+    ["ocspChecker responses", function () { return pki.path.ocspChecker(hugeSparse()); }],
+    ["validate opts.requiredEku", function () { return pki.path.validate([leaf], { time: T2027, trustAnchors: anchor, requiredEku: hugeSparse() }); }],
+    ["validate opts.userInitialPolicySet", function () { return pki.path.validate([leaf], { time: T2027, trustAnchors: anchor, userInitialPolicySet: hugeSparse() }); }],
+    ["build opts.userInitialPolicySet", function () { return pki.path.build(leaf, { time: T2027, trustAnchors: [anchor], userInitialPolicySet: hugeSparse() }); }],
+  ];
+  for (var i = 0; i < cases.length; i++) {
+    var r = await timed(cases[i][1]);
+    check("CAP" + (i + 1) + ". " + cases[i][0] + " of length 2^32-1 is refused on its count in under a second (" + r.code + ", " + r.ms + " ms)",
+      r.code === "path/bad-input" && r.ms < 1000);
+  }
 }
 
 // Known-answer interop: the CertID issuerNameHash/issuerKeyHash conventions
@@ -5856,7 +6276,115 @@ async function testTrustAnchorsPlural() {
   check("#74 an empty trustAnchors list is refused", emptyErr && emptyErr.code === "path/bad-input");
 }
 
+// RFC 5280 sec. 7.1 compares two attribute values of a character-string type after the RFC 4518
+// preparation, which transcodes each to Unicode first, so the string type an issuer wrote does not
+// decide name chaining. The parsed Name gives a value of an attribute type the toolkit has no syntax
+// for as #hex when it is not a UTF8String, and the chain must still link through the decoded text.
+async function testChainingComparesDecodedText() {
+  var T = pki.asn1.TAGS;
+  function tlv(tag, text) { return pki.asn1.encodeTLV(0, false, tag, Buffer.from(text, "latin1")); }
+  function nameWith(typeOid, valueTlv) {
+    return [b.set([atv("2.5.4.3", "Text Root")]), b.set([b.sequence([b.oid(typeOid), valueTlv])])];
+  }
+  async function chain(typeOid, anchorValue, issuerValue) {
+    var anchor = await mkAnchor("ed25519", nameWith(typeOid, anchorValue));
+    var leaf = await mkCert({ subject: "Text Leaf", issuer: nameWith(typeOid, issuerValue), signWith: "ed25519", subjectKeys: "ed25519leaf" });
+    var res = await run([leaf], { time: T2027, trustAnchors: anchor });
+    return res.valid === true ? "valid" : failCodes(res).join(",");
+  }
+  var PRIVATE = "1.3.6.1.4.1.99999.7101";
+  var FRIENDLY = pki.oid.byName("friendlyName");
+  var r1 = await chain(PRIVATE, tlv(T.PRINTABLE_STRING, "Acme"), b.utf8("Acme"));
+  check("a private attribute type: a PrintableString anchor value chains to a UTF8String issuer value with the same text (" + r1 + ")",
+    r1 === "valid");
+  var r2 = await chain(PRIVATE, b.utf8("Acme"), tlv(T.PRINTABLE_STRING, "Acme"));
+  check("and in the other direction (" + r2 + ")", r2 === "valid");
+  var r3 = await chain(PRIVATE, tlv(T.PRINTABLE_STRING, "Acme"), b.utf8("acme  "));
+  check("and under the caseIgnoreMatch preparation, which folds case and trims spaces (" + r3 + ")", r3 === "valid");
+  // IA5String and NumericString are not DirectoryString alternatives (RFC 5280 sec. 4.1.2.4), so under a
+  // type that does not name them as its syntax they compare as their encodings.
+  var r4 = await chain(PRIVATE, tlv(T.PRINTABLE_STRING, "Acme"), tlv(T.IA5_STRING, "Acme"));
+  check("a private attribute type: a PrintableString value does not chain to an IA5String value with the same text (" + r4 + ")",
+    r4.indexOf("path/name-chaining") !== -1);
+  var r5 = await chain(FRIENDLY, tlv(T.PRINTABLE_STRING, "Acme"), b.utf8("Acme"));
+  check("an attribute type the toolkit assigns to another structure: PrintableString chains to UTF8String (" + r5 + ")",
+    r5 === "valid");
+  var r6 = await chain(PRIVATE, tlv(T.PRINTABLE_STRING, "Acme"), b.utf8("Other"));
+  check("CONTROL: a private attribute type with different text fails path/name-chaining (" + r6 + ")",
+    r6.indexOf("path/name-chaining") !== -1);
+  var r7 = await chain(FRIENDLY, tlv(T.PRINTABLE_STRING, "Acme"), b.utf8("Other"));
+  check("CONTROL: a toolkit-assigned type with different text fails path/name-chaining (" + r7 + ")",
+    r7.indexOf("path/name-chaining") !== -1);
+  var r8 = await chain(PRIVATE, b.octetString(Buffer.from("Acme")), b.utf8("Acme"));
+  check("CONTROL: an OCTET STRING value does not equal a UTF8String value with the same octets (" + r8 + ")",
+    r8.indexOf("path/name-chaining") !== -1);
+  var r9 = await chain(PRIVATE, b.octetString(Buffer.from("Acme")), b.octetString(Buffer.from("Acme")));
+  check("CONTROL: identical OCTET STRING values chain (" + r9 + ")", r9 === "valid");
+  // The parsed OCTET STRING value is the #hex of its encoding. A UTF8String whose text is that same
+  // #hex spelling is text, and text never equals an encoding.
+  var octetHex = "#" + b.octetString(Buffer.from("Acme")).toString("hex");
+  var r9a = await chain(PRIVATE, b.octetString(Buffer.from("Acme")), b.utf8(octetHex));
+  check("CONTROL: an OCTET STRING value does not equal a UTF8String whose text is its #hex spelling (" + r9a + ")",
+    r9a.indexOf("path/name-chaining") !== -1);
+  var r9b = await chain(PRIVATE, b.utf8(octetHex), b.octetString(Buffer.from("Acme")));
+  check("CONTROL: and in the other direction (" + r9b + ")", r9b.indexOf("path/name-chaining") !== -1);
+  var r10 = await chain(pki.oid.byName("x121Address"), tlv(T.NUMERIC_STRING, "1 23"), tlv(T.PRINTABLE_STRING, "123"));
+  check("CONTROL: x121Address NumericString chains to a PrintableString value under numericStringMatch (" + r10 + ")",
+    r10 === "valid");
+  var r11 = await chain(PRIVATE, tlv(T.NUMERIC_STRING, "123"), tlv(T.PRINTABLE_STRING, "123"));
+  check("a private attribute type: a NumericString value does not chain to a PrintableString value with the same text (" + r11 + ")",
+    r11.indexOf("path/name-chaining") !== -1);
+
+  // A directoryName name constraint compares through the same rule.
+  async function constrained(permittedValue, subjectValue) {
+    var anchor = await mkAnchor("ed25519", "NC Root");
+    var permitted = nameDer([b.set([b.sequence([b.oid(PRIVATE), permittedValue])])]);
+    var inter = await mkCert({ subject: "NC Inter", issuer: "NC Root", signWith: "ed25519", subjectKeys: "ed25519i",
+      extensions: [bcExt(true), kuExt([KU_KEY_CERT_SIGN]), ncExt([gnDirectoryName(permitted)], null)] });
+    var leaf = await mkCert({ subject: [b.set([b.sequence([b.oid(PRIVATE), subjectValue])]), b.set([atv("2.5.4.3", "NC Leaf")])],
+      issuer: "NC Inter", signWith: "ed25519i", subjectKeys: "ed25519leaf" });
+    var res = await run([inter, leaf], { time: T2027, trustAnchors: anchor });
+    return res.valid === true ? "valid" : failCodes(res).join(",");
+  }
+  var n1 = await constrained(tlv(T.PRINTABLE_STRING, "Acme"), b.utf8("Acme"));
+  check("a permitted directoryName subtree in PrintableString admits a UTF8String subject with the same text (" + n1 + ")",
+    n1 === "valid");
+  var n2 = await constrained(tlv(T.PRINTABLE_STRING, "Acme"), b.utf8("Other"));
+  check("CONTROL: the subtree refuses a subject with different text (" + n2 + ")", n2 !== "valid" && n2.length > 0);
+}
+
+// A caller's list is counted before its first entry is read. A walk that skips holes, as the copy of an
+// anchor's name rdns did, visits every index of a sparse array of length 2^32-1.
+async function testCallerListsCappedBeforeWalk() {
+  var kp = require("crypto").generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  var key = kp.privateKey.export({ format: "der", type: "pkcs8" });
+  var der = await pki.x509.sign({ subject: [{ commonName: "list cap root" }],
+    subjectPublicKey: kp.publicKey.export({ format: "der", type: "spki" }), serialNumber: 1,
+    notBefore: new Date("2026-01-01T00:00:00Z"), notAfter: new Date("2036-01-01T00:00:00Z"),
+    extensions: { basicConstraints: { cA: true }, keyUsage: ["keyCertSign"] } }, { key: key });
+  var a = pki.path.anchorFromCert(der);
+  var H = helpers.hugeSparseList;
+  function tuple(extra) { return Object.assign({ name: a.name, publicKey: a.publicKey, algorithm: a.algorithm }, extra); }
+  // A valid time, so the list count is the only fault each input carries: the time is checked
+  // before any anchor is read.
+  var LT = new Date("2027-01-01T00:00:00Z");
+  await helpers.checkRefusedOnCount("LC1. pki.path.validate opts.trustAnchors",
+    function () { return pki.path.validate([der], { time: LT, trustAnchors: H() }); }, "path/bad-input");
+  await helpers.checkRefusedOnCount("LC2. pki.path.validate opts.initialPermittedSubtrees",
+    function () { return pki.path.validate([der], { time: LT, trustAnchors: der, initialPermittedSubtrees: H() }); }, "path/bad-input");
+  await helpers.checkRefusedOnCount("LC3. a pki.path.validate anchor's nameConstraints.permitted",
+    function () { return pki.path.validate([der], { time: LT, trustAnchors: [tuple({ nameConstraints: { permitted: H() } })] }); }, "path/bad-input");
+  await helpers.checkRefusedOnCount("LC4. a pki.path.validate anchor's constraints.policySet",
+    function () { return pki.path.validate([der], { time: LT, trustAnchors: [tuple({ constraints: { policySet: H() } })] }); }, "path/bad-input");
+  await helpers.checkRefusedOnCount("LC5. a pki.path.validate anchor's name.rdns",
+    function () { return pki.path.validate([der], { time: LT, trustAnchors: [tuple({ name: { rdns: H() } })] }); }, "path/bad-input");
+  await helpers.checkRefusedOnCount("LC6. pki.path.build opts.trustAnchors",
+    function () { return pki.path.build(der, { time: LT, trustAnchors: H() }); }, "path/bad-input");
+}
+
 async function runSuite() {
+  await testCallerListsCappedBeforeWalk();
+  await testChainingComparesDecodedText();
   await testAcceptChains();
   await testSelfIssuedAndConstraints();
   await testCoreRejections();
@@ -5867,6 +6395,10 @@ async function runSuite() {
   await testCrlCheckerUnreadableExtensions();
   await testOcspRevocation();
   await testOcspCheckerStandalone();
+  await testRevocationCheckerClock();
+  await testCheckedInputsReadOnce();
+  await testAnchorAccessorCannotMoveTimeOrEku();
+  await testCallerListsCappedBeforeCopy();
   await testOcspCertIdInterop();
   await testLeafRulesAndParams();
   await testRfc5280ConformanceMusts();
@@ -6829,11 +7361,11 @@ async function testFetchingChecker() {
     o[CRL_URL] = function () { return new Promise(function () { /* never settles */ }); };
     return stub(o);
   })();
-  var startedAt = Date.now();
+  var startedAt = helpers.monotonicNow();
   var rHangs = await run([leafCdp], fetching(tHangs, { totalDeadlineMs: 60, sourceTimeoutMs: 40, retries: 0 }));
   check("F60. a transport that never settles does not hold the validation open",
     rHangs.valid === false && rowOf(rHangs, 0, "revocation").code === "path/revocation-undetermined" &&
-    (Date.now() - startedAt) < 5000);
+    (helpers.monotonicNow() - startedAt) < 5000);
 
   var nonceChecker = pki.path.fetchingChecker({ transport: tNonceCache, nonce: true, retries: 0 });
   var rN1 = await run(ocspPath, { time: T2027, trustAnchors: anchor, revocationChecker: nonceChecker });
@@ -7114,6 +7646,25 @@ async function testKeyStrengthFloor() {
   catch (e) { missing = e && e.code; }
   check("and a verifier carrying no verify function is refused at the door (" + missing + ")",
     missing === "path/bad-input");
+  /* Every option is read once before the verifier's `verify` is read. A `verify` accessor that
+     replaces the caller's opts.verifier with a throwing accessor then runs after the options were
+     read, and the call validates with the verifier it captured. */
+  var swapOpts = { time: T2027, trustAnchors: anchor };
+  var swapping = {};
+  Object.defineProperty(swapping, "verify", {
+    enumerable: true,
+    get: function () {
+      Object.defineProperty(swapOpts, "verifier", { enumerable: true, configurable: true,
+        get: function () { throw new Error("opts.verifier read a second time"); } });
+      return function () { return Promise.resolve(true); };
+    },
+  });
+  swapOpts.verifier = swapping;
+  var swapRes = null, swapErr = null;
+  try { swapRes = await run([interStrong, leafUnderStrong], swapOpts); }
+  catch (e) { swapErr = e && e.message; }
+  check("a verify accessor that replaces opts.verifier with a throwing accessor does not reach the validation (" +
+    (swapErr || (swapRes && swapRes.valid)) + ")", swapErr === null && swapRes !== null && swapRes.valid === true);
 
   // The strength gate reads the signature algorithm to decide whether the issuer key is RSA
   // at all. A certificate whose signature algorithm does not resolve (sha1WithRSAEncryption
@@ -7535,14 +8086,14 @@ async function testFetchingCheckerEdges() {
   check("E32. a fetched list that covers nothing leaves the status undetermined, with its reason",
     vStranger.status === "unknown" && typeof vStranger.reason === "string" && vStranger.reason.length > 0);
 
-  // check() called with no ctx at all: the budget is its own, and nothing is opened because there
-  // is no time to read the answer against.
+  // check() called with no ctx at all has no time to read an answer against. It is refused as the
+  // caller's fault, the way the other two checkers refuse it, and nothing is opened.
   var noCtxAsked = 0;
   var tNoCtxAtAll = tx(function () { noCtxAsked += 1; return Promise.resolve(ok200(cleanCrl, "application/pkix-crl")); });
-  var vNoCtxAtAll = await pki.path.fetchingChecker({ transport: tNoCtxAtAll })
-    .check(parsedLeaf1, issuerCtx, undefined);
-  check("E33. check with no ctx is undetermined rather than a fault, and opens nothing",
-    vNoCtxAtAll.status === "unknown" && noCtxAsked === 0);
+  var vNoCtxAtAll = await codeOf(pki.path.fetchingChecker({ transport: tNoCtxAtAll })
+    .check(parsedLeaf1, issuerCtx, undefined));
+  check("E33. check with no ctx is refused with path/bad-input, and opens nothing",
+    vNoCtxAtAll === "path/bad-input" && noCtxAsked === 0);
 
   // ---- one URL named by both routes ---------------------------------------
   // A certificate may name one URL as its responder and as its distribution point. Counting a
@@ -7806,9 +8357,9 @@ async function testTlsFeatureChainConstraint() {
   // and would mean leaving a quadratic scan in a validation path to do it.
   var many = [];
   for (var mi = 0; mi < 120000; mi++) many.push(mi);
-  var bigStart = Date.now();
+  var bigStart = helpers.monotonicNow();
   var j13 = await chain(many, many);
-  var bigMs = Date.now() - bigStart;
+  var bigMs = helpers.monotonicNow() - bigStart;
   check("J13. a 120000-feature set on both sides compares in linear time (" + bigMs + " ms)",
     j13.valid === true && bigMs < 8500);
 

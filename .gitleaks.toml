@@ -134,6 +134,19 @@ stopwords = [
 ]
 
 [[allowlists]]
+description = "Typed error codes reported as the generic-api-key secret"
+# A call that passes a label ending in "Key" followed by a typed error code, such
+# as `"generateKey HMAC", "webcrypto/operation"` in lib/webcrypto.js, has
+# generic-api-key extract the code as the "secret". The code is public:
+# api-snapshot.json freezes it. The regex is anchored to the whole extracted
+# value and the block applies to generic-api-key alone, so no other value and no
+# other detector is exempt.
+targetRules = ["generic-api-key"]
+regexes = [
+  '''^webcrypto/operation$''',
+]
+
+[[allowlists]]
 description = "Pre-config-landing commits (audited manually) + their fingerprints"
 # Commits made before this config landed predate the secret-scan gate
 # and were already audited manually. Pinning the SHA prevents the new

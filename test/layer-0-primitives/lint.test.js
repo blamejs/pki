@@ -1946,9 +1946,9 @@ function testCrlProfile() {
   function bestLintMs(der) {
     var best = Infinity;
     for (var r = 0; r < 3; r++) {
-      var t0 = Date.now();
+      var t0 = helpers.monotonicNow();
       pki.lint.certificate(der);
-      var took = Date.now() - t0;
+      var took = Math.round(helpers.monotonicNow() - t0);
       if (took < best) best = took;
     }
     return best;

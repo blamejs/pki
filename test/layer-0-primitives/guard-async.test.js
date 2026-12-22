@@ -111,15 +111,15 @@ async function testBounded() {
   // with nothing else pending exit while the await is outstanding, which reads as a clean run that
   // simply stopped. Proven by the clock: the bound below is still the last thing keeping this
   // suite alive when it fires.
-  var startedAt = Date.now();
+  var startedAt = helpers.monotonicNow();
   await codeOf(async.bounded(new Promise(function () { }), 40, E, "t/slow", "op"));
-  var waited = Date.now() - startedAt;
+  var waited = helpers.monotonicNow() - startedAt;
   check("the bound is actually awaited rather than abandoned (" + waited + "ms)", waited >= 35);
 
   // A settled operation clears the timer, so a bound far in the future does not hold anything.
-  var quick = Date.now();
+  var quick = helpers.monotonicNow();
   await async.bounded(Promise.resolve(1), 3600000, E, "t/slow", "op");
-  check("a value that settles early does not wait out its bound", (Date.now() - quick) < 1000);
+  check("a value that settles early does not wait out its bound", (helpers.monotonicNow() - quick) < 1000);
 }
 
 async function testAwaited() {

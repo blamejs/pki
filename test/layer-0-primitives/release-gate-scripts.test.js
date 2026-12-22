@@ -398,6 +398,7 @@ function testWikiLastmodDatesEveryFileOnOneCalendar() {
     git(["add", "lib/committed.js"]);
     git(["commit", "-q", "-m", "one"]);
     fs.writeFileSync(path.join(dir, "lib", "modified.js"), "module.exports = 2;\n");
+    fs.writeFileSync(path.join(dir, "package.json"), "{}\n");
     var run = cp.spawnSync(process.execPath, [path.join(ROOT, "scripts", "gen-wiki-lastmod.js"), dir], { cwd: ROOT, encoding: "utf8", env: env });
     var out = path.join(dir, "examples", "wiki", "page-lastmod.json");
     check("the lastmod generator accepts a repository root, exits clean and writes that root's map",
@@ -407,6 +408,7 @@ function testWikiLastmodDatesEveryFileOnOneCalendar() {
     check("a file committed at 17:43 -07:00 on the 11th is dated the 12th, the UTC day the release is dated on",
           map["lib/committed.js"] === "2026-09-12");
     check("a file modified in the working tree is dated today in UTC", map["lib/modified.js"] === todayUtc);
+    check("the package.json the home page reads its version and Node floor from is dated", map["package.json"] === todayUtc);
     check("the committed date never exceeds the modified one on the shared calendar",
           typeof map["lib/committed.js"] === "string" && map["lib/committed.js"] <= map["lib/modified.js"]);
   } finally {

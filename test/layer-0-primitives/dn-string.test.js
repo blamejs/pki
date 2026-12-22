@@ -355,7 +355,7 @@ function testRefusals() {
     ["a truncated hex escape", "CN=a\\4"],
     ["a non-hex escape pair", "CN=a\\zz"],
     ["an escape of a character with no defined meaning", "CN=a\\qb"],
-    ["an unregistered attribute OID", "1.3.6.1.4.1.99999.7=x"],
+    ["an attribute OID that is not canonical", "1.3.6.1.4.1.099999.7=x"],
     ["the same attribute twice in one RDN", "CN=a+CN=b"],
   ];
   bad.forEach(function (row) {
@@ -364,7 +364,7 @@ function testRefusals() {
   // The docstring promises exactly two codes, so no input may produce a third. A dotted type
   // that looks numeric but is not a canonical OID is the case that escaped: the registry's own
   // refusal carries an oid/ code, and a caller handling x509/bad-dn would miss it.
-  var leaky = ["2.05.4.3=x", "2.5.04.3=x", "0.0=x", "3.1.1=x", "1.2.3.=x", ".1.2=x", "2.5.4.3.=x",
+  var leaky = ["2.05.4.3=x", "2.5.04.3=x", "3.1.1=x", "1.2.3.=x", ".1.2=x", "2.5.4.3.=x",
     "99999999999999999999.1=x", "1.=x", "1=x"];
   leaky.forEach(function (s) {
     check("a malformed dotted attribute type reports x509/bad-dn, not another domain: " + s,
@@ -372,6 +372,8 @@ function testRefusals() {
   });
   check("CONTROL: a canonical dotted attribute type still resolves",
     pki.x509.parseDn("2.5.4.3=x").rdns[0][0].name === "commonName");
+  check("CONTROL: a canonical dotted attribute type the registry does not name parses as itself",
+    pki.x509.parseDn("0.0=x").rdns[0][0].type === "0.0");
 
   // A #hex value can be well-formed DER on its own and still push the assembled Name past the
   // decoder's nesting cap. That decode happens after every attribute has been accepted, so it
@@ -403,9 +405,12 @@ function testDottedOidType() {
     pki.x509.parseDn("COMMONNAME=a").dn === "CN=a");
   check("CONTROL: a descriptor that is not an attribute at all is still refused",
     code(function () { pki.x509.parseDn("NOTANATTRIBUTE=a"); }) === "x509/bad-dn");
+  // An attribute OID the registry does not name is read as itself, as pki.x509.sign writes it, so the
+  // dn string a parsed Name carries for one reads back; once registered it reads under its name.
   var DOTTED = "1.3.6.1.4.1.99999.4514";
-  check("CONTROL: an unregistered attribute OID is refused before registering it",
-    code(function () { pki.x509.parseDn(DOTTED + "=x"); }) === "x509/bad-dn");
+  var unnamed = pki.x509.parseDn(DOTTED + "=x");
+  check("an unregistered canonical attribute OID parses as itself before registering it",
+    unnamed.rdns[0][0].type === DOTTED && unnamed.dn === DOTTED + "=x");
   pki.oid.register(DOTTED, "acmeDnTestAttribute");
   check("registering the OID makes the same string parse",
     pki.x509.parseDn(DOTTED + "=x").rdns[0][0].name === "acmeDnTestAttribute");
@@ -600,6 +605,48 @@ function testFeedsTheBuilder() {
     pki.x509.parseDn(parsed.dn).bytes.equals(parsed.bytes));
 }
 
+// A distinguished-name attribute type is decided on its OID. A name or a dotted OID the toolkit's own
+// registry assigns to something other than an attribute type (a signature algorithm, an extension) is
+// refused, through the string parser and through the subject builder alike. A dotted OID of an
+// attribute type is held to the same value rules as the attribute's name, and an OID the toolkit does
+// not assign stays usable as a private attribute.
+async function testAttributeTypeIsAnAttribute() {
+  var kp = require("node:crypto").generateKeyPairSync("ed25519");
+  var key = kp.privateKey.export({ format: "der", type: "pkcs8" });
+  var spki = kp.publicKey.export({ format: "der", type: "spki" });
+  async function issue(subject) {
+    try {
+      var der = await pki.x509.sign({ subject: subject, subjectPublicKey: spki,
+        notBefore: new Date(Date.UTC(2026, 0, 1)), notAfter: new Date(Date.UTC(2027, 0, 1)) }, { key: key });
+      return pki.schema.x509.parse(der).subject;
+    } catch (e) { return e.code; }
+  }
+  check("parseDn refuses a signature-algorithm name as an attribute type",
+    code(function () { pki.x509.parseDn("sha256WithRSAEncryption=x"); }) === "x509/bad-dn");
+  check("parseDn refuses a signature-algorithm OID as an attribute type",
+    code(function () { pki.x509.parseDn("1.2.840.113549.1.1.11=x"); }) === "x509/bad-dn");
+  check("parseDn refuses an extension name as an attribute type",
+    code(function () { pki.x509.parseDn("basicConstraints=x"); }) === "x509/bad-dn");
+  check("the subject builder refuses a signature-algorithm name as an attribute type",
+    await issue([{ sha256WithRSAEncryption: "x" }]) === "x509/bad-name");
+  check("the subject builder refuses a signature-algorithm OID as an attribute type",
+    await issue([{ "1.2.840.113549.1.1.11": "x" }]) === "x509/bad-name");
+  var viaOid = await issue([{ "2.5.4.3": "viaoid" }]);
+  check("the subject builder takes an attribute type as its dotted OID",
+    viaOid && viaOid.dn === "CN=viaoid");
+  check("a dotted attribute OID is held to the attribute's own value rule (countryName SIZE 2)",
+    await issue([{ "2.5.4.6": "USA" }]) === "x509/bad-name");
+  check("one attribute type written twice in one RDN, by name and by OID, is refused",
+    await issue([{ commonName: "a", "2.5.4.3": "b" }]) === "x509/bad-name");
+  var priv = await issue([{ "1.3.6.1.4.1.99999.4518": "private" }]);
+  check("an OID the toolkit does not assign is written as a private attribute type",
+    priv && priv.rdns[0][0].type === "1.3.6.1.4.1.99999.4518");
+  var mixed = await issue([{ emailAddress: "a@b.example" }, { domainComponent: "example" },
+    { jurisdictionCountryName: "US" }, { userId: "u1" }, { commonName: "c" }]);
+  check("CONTROL attribute types outside the X.520 arc that a DN carries still build",
+    mixed && mixed.rdns.length === 5);
+}
+
 // The builder takes the same two sentinel forms, and a caller can hand it one directly rather
 // than through parseDn. A malformed one must be a typed refusal there too: an untyped throw
 // out of a builder is the one outcome the error contract does not allow, and parseDn's own
@@ -635,6 +682,141 @@ async function testBuilderRejectsBadSentinelValues() {
     pki.schema.x509.parse(ok).subject.dn === "CN=hexname");
 }
 
+// A certificate's `subject.dn` read back through parseDn and handed to the builder must name the
+// same bytes the certificate carries. The builder writes the text of an attribute type whose
+// syntax the toolkit does not know as UTF8String, so a value of that type in another string type
+// is given as #hex, which the builder writes unchanged. Every string type is driven, because the
+// defect lived in one rule that covered them all.
+async function testValueStringTypeRoundTrip() {
+  var kp = require("node:crypto").generateKeyPairSync("ed25519");
+  var key = kp.privateKey.export({ format: "der", type: "pkcs8" });
+  var spki = kp.publicKey.export({ format: "der", type: "spki" });
+  async function certSubject(rdn) {
+    var der = await pki.x509.sign({ subject: [rdn], subjectPublicKey: spki,
+      notBefore: new Date(Date.UTC(2026, 0, 1)), notAfter: new Date(Date.UTC(2027, 0, 1)) }, { key: key });
+    return pki.schema.x509.parse(der).subject;
+  }
+  function one(attr, valueTlv) { var r = {}; r[attr] = "#" + valueTlv.toString("hex"); return r; }
+  var T = pki.asn1.TAGS;
+  function tlv(tag, content) {
+    return pki.asn1.encodeTLV(0, false, tag, typeof content === "string" ? Buffer.from(content, "latin1") : Buffer.from(content));
+  }
+  var stringTypes = [
+    ["NumericString", tlv(T.NUMERIC_STRING, "123")], ["PrintableString", tlv(T.PRINTABLE_STRING, "abc")],
+    ["IA5String", tlv(T.IA5_STRING, "abc")], ["TeletexString", tlv(T.TELETEX_STRING, "abc")],
+    ["VisibleString", tlv(T.VISIBLE_STRING, "abc")], ["BMPString", tlv(T.BMP_STRING, [0x00, 0x61, 0x00, 0x62])],
+    ["UniversalString", tlv(T.UNIVERSAL_STRING, [0x00, 0x00, 0x00, 0x61])],
+  ];
+
+  var PRIVATE = "1.3.6.1.4.1.99999.4518";
+  pki.oid.register(PRIVATE, "acmeStringTypeAttribute");
+  for (var i = 0; i < stringTypes.length; i++) {
+    var subject = await certSubject(one("acmeStringTypeAttribute", stringTypes[i][1]));
+    check("a registered private attribute gives a " + stringTypes[i][0] + " value in dn as #hex",
+      subject.dn === "acmeStringTypeAttribute=#" + stringTypes[i][1].toString("hex"));
+    var reread = pki.x509.parseDn(subject.dn);
+    check("and parseDn of that dn encodes the certificate's Name byte for byte: " + stringTypes[i][0],
+      reread.bytes.equals(subject.bytes));
+    var reissued = await certSubject({ acmeStringTypeAttribute: reread.rdns[0][0].value });
+    check("and the builder handed that value writes the same Name: " + stringTypes[i][0],
+      reissued.bytes.equals(subject.bytes));
+  }
+  var privUtf8 = await certSubject({ acmeStringTypeAttribute: "abc" });
+  check("CONTROL: a registered private attribute gives a UTF8String value as text",
+    privUtf8.dn === "acmeStringTypeAttribute=abc" && pki.x509.parseDn(privUtf8.dn).bytes.equals(privUtf8.bytes));
+
+  // parseDn refuses an unregistered dotted type, so the round trip runs through the builder's RDN
+  // form, which takes one.
+  var UNREGISTERED = "1.3.6.1.4.1.99999.4519";
+  for (var j = 1; j <= 2; j++) {
+    var unreg = await certSubject(one(UNREGISTERED, stringTypes[j][1]));
+    check("an unregistered attribute gives a " + stringTypes[j][0] + " value as #hex",
+      unreg.rdns[0][0].value === "#" + stringTypes[j][1].toString("hex"));
+    var back = {}; back[UNREGISTERED] = unreg.rdns[0][0].value;
+    check("and the builder handed that value writes the same Name: " + stringTypes[j][0],
+      (await certSubject(back)).bytes.equals(unreg.bytes));
+  }
+  var unregUtf8 = {}; unregUtf8[UNREGISTERED] = "abc";
+  var unregText = await certSubject(unregUtf8);
+  check("CONTROL: an unregistered attribute gives a UTF8String value as text",
+    unregText.rdns[0][0].value === "abc");
+
+  // Controls: an attribute whose string type the toolkit knows keeps its text, and its value
+  // round-trips byte for byte when it carries the type the builder writes.
+  var x121 = await certSubject(one("x121Address", tlv(T.NUMERIC_STRING, "123")));
+  check("CONTROL: x121Address gives its NumericString value as text and round-trips byte for byte",
+    x121.dn === "x121Address=123" && pki.x509.parseDn(x121.dn).bytes.equals(x121.bytes));
+  var country = await certSubject(one("countryName", tlv(T.PRINTABLE_STRING, "US")));
+  check("CONTROL: countryName gives its PrintableString value as text and round-trips byte for byte",
+    country.dn === "C=US" && pki.x509.parseDn(country.dn).bytes.equals(country.bytes));
+  var cnUtf8 = await certSubject({ commonName: "abc" });
+  check("CONTROL: commonName gives its UTF8String value as text and round-trips byte for byte",
+    cnUtf8.dn === "CN=abc" && pki.x509.parseDn(cnUtf8.dn).bytes.equals(cnUtf8.bytes));
+  // commonName is a DirectoryString. Its text is written back as UTF8String whatever member it was
+  // read from, which is the behavior the parseDn docstring states, and the two names compare equal.
+  var cnPrintable = await certSubject(one("commonName", tlv(T.PRINTABLE_STRING, "abc")));
+  var cnReread = pki.x509.parseDn(cnPrintable.dn);
+  check("CONTROL: commonName gives a PrintableString value as text",
+    cnPrintable.dn === "CN=abc");
+  check("and parseDn writes that text as UTF8String, the type the builder gives a DirectoryString",
+    pki.asn1.decode(cnReread.bytes).children[0].children[0].children[1].tagNumber === T.UTF8_STRING);
+}
+
+// A certificate can carry, in its subject, an attribute type the toolkit assigns to something other
+// than a distinguished-name attribute (a PKCS#9 attribute, an algorithm). The reader accepts such a
+// Name. Its values read as #hex, and the builder and parseDn write a #hex value under that type back
+// unchanged, while a text value under it is still refused.
+async function testForeignToolkitTypeRoundTrip() {
+  var kp = require("node:crypto").generateKeyPairSync("ed25519");
+  var key = kp.privateKey.export({ format: "der", type: "pkcs8" });
+  var spki = kp.publicKey.export({ format: "der", type: "spki" });
+  var bld = pki.asn1.build;
+  async function issue(subject) {
+    try {
+      var der = await pki.x509.sign({ subject: subject, subjectPublicKey: spki,
+        notBefore: new Date(Date.UTC(2026, 0, 1)), notAfter: new Date(Date.UTC(2027, 0, 1)) }, { key: key });
+      return pki.schema.x509.parse(der).subject;
+    } catch (e) { return e.code || String(e); }
+  }
+  var cases = [
+    ["friendlyName UTF8String", "friendlyName", bld.utf8("a")],
+    ["friendlyName BMPString", "friendlyName", pki.asn1.encodeTLV(0, false, pki.asn1.TAGS.BMP_STRING, Buffer.from([0, 0x61]))],
+    ["contentType OBJECT IDENTIFIER", "contentType", bld.oid(pki.oid.byName("data"))],
+    ["sha256WithRSAEncryption PrintableString", "sha256WithRSAEncryption", bld.printable("x")],
+  ];
+  for (var i = 0; i < cases.length; i++) {
+    var typeOid = pki.oid.byName(cases[i][1]);
+    var wire = bld.sequence([bld.set([bld.sequence([bld.oid(typeOid), cases[i][2]])])]);
+    var subject = await issue(wire);
+    var hex = "#" + cases[i][2].toString("hex");
+    check("FTT. a Name carrying " + cases[i][0] + " reads with its value as #hex (" +
+      (typeof subject === "string" ? subject : subject.dn) + ")",
+      typeof subject === "object" && subject.bytes.equals(wire) && subject.rdns[0][0].value === hex &&
+      subject.dn === cases[i][1] + "=" + hex);
+    if (typeof subject !== "object") continue;
+    var reread;
+    try { reread = pki.x509.parseDn(subject.dn); } catch (e) { reread = e.code; }
+    check("FTT. and parseDn of that dn encodes the Name byte for byte: " + cases[i][0] + " (" +
+      (typeof reread === "string" ? reread : "parsed") + ")",
+      typeof reread === "object" && reread.bytes.equals(wire));
+    var rdn = {}; rdn[subject.rdns[0][0].type] = subject.rdns[0][0].value;
+    var rebuilt = await issue([rdn]);
+    check("FTT. and the builder handed the parsed RDN writes the same Name: " + cases[i][0] + " (" +
+      (typeof rebuilt === "string" ? rebuilt : "built") + ")",
+      typeof rebuilt === "object" && rebuilt.bytes.equals(wire));
+    var byName = {}; byName[cases[i][1]] = hex;
+    var rebuiltByName = await issue([byName]);
+    check("FTT. and the builder writes the #hex value under the type's name unchanged: " + cases[i][0],
+      typeof rebuiltByName === "object" && rebuiltByName.bytes.equals(wire));
+  }
+  check("FTT. CONTROL parseDn still refuses a text value under a toolkit OID that is not an attribute type",
+    code(function () { pki.x509.parseDn("friendlyName=a"); }) === "x509/bad-dn");
+  check("FTT. CONTROL the builder still refuses a text value under that type given as its dotted OID",
+    await issue([{ "1.2.840.113549.1.9.20": "a" }]) === "x509/bad-name");
+  check("FTT. CONTROL the builder refuses a #hex value under that type that is not one DER value",
+    await issue([{ friendlyName: "#0c0161ff" }]) === "x509/bad-name");
+}
+
 async function run() {
   testRfcExamples();
   testComponentOrder();
@@ -647,6 +829,9 @@ async function run() {
   testAttributeStringTypes();
   testFeedsTheBuilder();
   await testBuilderRejectsBadSentinelValues();
+  await testAttributeTypeIsAnAttribute();
+  await testValueStringTypeRoundTrip();
+  await testForeignToolkitTypeRoundTrip();
   var kp = require("node:crypto").generateKeyPairSync("ed25519");
   await testBareDnStringIsRefused({
     key: kp.privateKey.export({ format: "der", type: "pkcs8" }),

@@ -218,6 +218,19 @@ async function testUnknownSignKeys() {
   check("...and NO response is emitted", badStatus.out === null);
   check("pki.tsp.response, every documented option is still accepted",
     pki.tsp.response(tok, { status: 0, statusString: "ok" }) != null);
+
+  // The token is written as given, so a token pki.tsp.parseResponse would refuse is refused here
+  // with tsp/bad-input, and every response this verb returns is one the parser reads back.
+  check("pki.tsp.response, CONTROL a signed token round-trips through pki.tsp.parseResponse",
+    pki.tsp.parseResponse(pki.tsp.response(tok, {})).timeStampToken !== null);
+  [["a SEQUENCE that is no ContentInfo (a BOOLEAN whose TRUE is 0x01)", Buffer.from([0x30, 0x03, 0x01, 0x01, 0x01])],
+    ["an empty SEQUENCE followed by trailing bytes", Buffer.from([0x30, 0x00, 0x05, 0x00])],
+    ["the signed token followed by trailing bytes", Buffer.concat([tok, Buffer.from([0x05, 0x00])])]].forEach(function (tc) {
+    var bad = emitted(function () { return pki.tsp.response(tc[1], {}); });
+    var readBack = bad.out === null ? "NOT-BUILT" : emitted(function () { return pki.tsp.parseResponse(bad.out); }).code;
+    check("pki.tsp.response, a token holding " + tc[0] + " -> tsp/bad-input (" + bad.code + ", read back: " + readBack + ")",
+      bad.code === "tsp/bad-input" && bad.out === null);
+  });
 }
 
 // ---- imprint hash algorithms + TSA key algorithms ----
@@ -341,7 +354,57 @@ async function testRequestExtensions() {
     function () { return Promise.resolve().then(function () { return pki.tsp.request(imprint("sha256"), { extensions: [critFalse] }); }); }, "tsp/bad-input");
 }
 
+// A caller's list is counted before it is walked: a `map` over a sparse array of length 2^32-1 visits
+// four billion indices before it reaches the end.
+async function testCallerListsCappedBeforeWalk() {
+  var H = helpers.hugeSparseList;
+  await helpers.checkRefusedOnCount("LC1. pki.tsp.response failInfo",
+    function () { return pki.tsp.response(null, { status: 2, failInfo: H() }); }, "tsp/bad-input");
+  await helpers.checkRefusedOnCount("LC2. pki.tsp.response statusString",
+    function () { return pki.tsp.response(null, { status: 2, statusString: H() }); }, "tsp/bad-input");
+  await helpers.checkRefusedOnCount("LC3. pki.tsp.request extensions",
+    function () { return pki.tsp.request(imprint("sha256"), { extensions: H() }); }, "tsp/bad-input");
+  // A statusString entry the caller did not supply is refused; it is not written as the text "undefined".
+  var holed = ["first"];
+  holed[2] = "third";
+  await rejects("LC4. a hole in pki.tsp.response statusString",
+    function () { return Promise.resolve().then(function () { return pki.tsp.response(null, { status: 2, statusString: holed }); }); }, "tsp/bad-input");
+  await rejects("LC4. a non-string pki.tsp.response statusString entry",
+    function () { return Promise.resolve().then(function () { return pki.tsp.response(null, { status: 2, statusString: ["first", 42] }); }); }, "tsp/bad-input");
+  check("LC4. a string statusString list is written as given",
+    pki.schema.tsp.parseResponse(pki.tsp.response(null, { status: 2, statusString: ["first", "third"] })).statusString.join("|") === "first|third");
+}
+
+// CVE-2009-2408: a request extension whose OID is registered is read by that extension's syntax, so a
+// dNSName or an otherName holding NUL in a subjectAltName is refused, and a value that does not read as
+// that syntax is refused. An unregistered extension is written as given.
+async function testPreEncodedNameFieldsRefused() {
+  var F = require("../helpers/name-control-fixtures");
+  var b = pki.asn1.build, gn = F.gn, ext = F.ext;
+  function codeOfReq(exts) {
+    try { pki.tsp.request(imprint("sha256"), { extensions: exts }); return null; }
+    catch (e) { return e.code; }
+  }
+  var rows = [["a subjectAltName dNSName holding NUL", ext("subjectAltName", b.sequence([gn.dnsNul]))],
+    ["a subjectAltName otherName holding NUL", ext("subjectAltName", b.sequence([gn.otherNameNul]))],
+    ["a subjectAltName directoryName holding NUL", ext("subjectAltName", b.sequence([gn.dirNul]))],
+    ["a cRLDistributionPoints fullName URI holding NUL", ext("cRLDistributionPoints", F.distributionPoints(F.fullName(gn.uriNul)))],
+    ["a subjectAltName whose value is a NULL", ext("subjectAltName", Buffer.from("0500", "hex"))],
+    ["a subjectAltName x400Address holding NUL", ext("subjectAltName", b.sequence([gn.x400NetworkNul]))],
+    ["an ocspServiceLocator issuer Name holding NUL", ext("ocspServiceLocator", F.serviceLocator(F.nameOf(b.utf8("CA" + F.NUL)), gn.uriOk))]];
+  for (var i = 0; i < rows.length; i++) {
+    var got = codeOfReq([rows[i][1]]);
+    check("PN1. tsp.request refuses " + rows[i][0] + " tsp/bad-input (got " + got + ")", got === "tsp/bad-input");
+  }
+  check("PN2. CONTROL tsp.request writes a subjectAltName of plain text",
+    codeOfReq([ext("subjectAltName", b.sequence([gn.dnsOk, gn.otherNameOk]))]) === null);
+  check("PN2. CONTROL tsp.request writes an unregistered extension holding [4] wrapping a Name-shaped SEQUENCE with NUL",
+    codeOfReq([ext("1.3.6.1.4.1.99999.79", b.sequence([gn.dirNul]))]) === null);
+}
+
 async function run() {
+  await testPreEncodedNameFieldsRefused();
+  await testCallerListsCappedBeforeWalk();
   await testRoundTrip();
   await testAlgorithms();
   await testPassthrough();

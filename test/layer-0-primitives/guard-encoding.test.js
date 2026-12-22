@@ -60,12 +60,49 @@ function testAuthoringBounds() {
   check("negative maxBytes throws TypeError", typeErr(function () { encoding.hex("00ff", -1, E, "x/enc", "v"); }) === "TYPE");
 }
 
+// A decoded value is the caller's own allocation. Node places a short Buffer.from decode in its
+// shared Buffer pool, where the bytes of a decoded private key stay after the caller drops them.
+function testDecodedIsOwnAllocation() {
+  function own(buf) { return buf.byteOffset === 0 && buf.buffer.byteLength === buf.length; }
+  var cases = [
+    ["base64url", function () { return encoding.base64url("AQIDBAUGBwgJCgsMDQ4PEA", null, E, "x/enc", "v"); }, 16],
+    ["base64 padded", function () { return encoding.base64("AQIDBAUGBwgJCgsMDQ4PEA==", null, E, "x/enc", "v"); }, 16],
+    ["base64 one pad", function () { return encoding.base64("AQIDBAUGBwgJCgsMDQ4PEBE=", null, E, "x/enc", "v"); }, 17],
+    ["base64 unpadded", function () { return encoding.base64("AQIDBAUGBwgJCgsMDQ4PEBES", null, E, "x/enc", "v"); }, 18],
+    ["base64url two trailing chars", function () { return encoding.base64url("AQIDBAUGBwgJCgsMDQ4PEBE", null, E, "x/enc", "v"); }, 17],
+    ["hex", function () { return encoding.hex("000102030405060708090a0b0c0d0e0f", null, E, "x/enc", "v"); }, 16],
+  ];
+  for (var i = 0; i < cases.length; i++) {
+    var out = cases[i][1]();
+    check("a " + cases[i][0] + " decode of " + cases[i][2] + " bytes is its own allocation, outside the shared pool",
+      out.length === cases[i][2] && own(out) && out[0] === 0 + (cases[i][0] === "hex" ? 0 : 1));
+  }
+  check("an empty base64 decode is an empty value", encoding.base64("", null, E, "x/enc", "v").length === 0);
+}
+
 function run() {
   testBase64url();
   testBase64();
   testHex();
   testAuthoringBounds();
+  testDecodedIsOwnAllocation();
   testPercentEncode();
+  testUnreservedByte();
+}
+
+// RFC 3986 sec. 2.3: unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"; every other byte is not.
+function testUnreservedByte() {
+  var expected = [];
+  for (var c = 0; c < 256; c++) {
+    var alpha = (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a), digit = c >= 0x30 && c <= 0x39;
+    if (alpha || digit || c === 0x2d || c === 0x2e || c === 0x5f || c === 0x7e) expected.push(c);
+  }
+  var got = [];
+  for (var b = 0; b < 256; b++) if (encoding.isUnreservedByte(b) === true) got.push(b);
+  check("isUnreservedByte is true for exactly the 66 unreserved bytes of RFC 3986 sec. 2.3 (" + got.length + ")",
+    got.length === 66 && JSON.stringify(got) === JSON.stringify(expected));
+  check("isUnreservedByte is false for the reserved and percent characters", [0x25, 0x2f, 0x3a, 0x3f, 0x23, 0x40, 0x21, 0x20]
+    .every(function (x) { return encoding.isUnreservedByte(x) === false; }));
 }
 
 // RFC 3986 sec. 2.1 writes a percent-encoding as `%` and two hexadecimal digits, and sec. 2.3

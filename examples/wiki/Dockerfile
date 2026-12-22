@@ -19,7 +19,7 @@
 # BASE_RUNTIME build-arg (so the scanned image == the published one and
 # always carries current CVE patches); a plain local `docker build` uses
 # the pinned default below. Dependabot's docker updater bumps the pin.
-ARG BASE_RUNTIME=cgr.dev/chainguard/node:latest@sha256:3fb5318a58807dec0f2ece547efbe8d62c67b7b2fd91a16795b98651d6385dbe
+ARG BASE_RUNTIME=cgr.dev/chainguard/node:latest@sha256:d710ce37bb57df41e52d69ee54f77292ff46c88b43eb07ce976612871edd021e
 
 FROM ${BASE_RUNTIME} AS runtime
 
@@ -32,7 +32,7 @@ USER 65532:65532
 # stops when the base image's Node is older than the entry for its major, or
 # when its major has no entry. scripts/check-engine-floor.js requires the
 # entry for the engines.node major to equal engines.node.
-ARG NODE_FLOORS=26.13.1
+ARG NODE_FLOORS=26.15.0
 RUN ["node", "-e", "var v=process.versions.node;var f=(process.env.NODE_FLOORS||'').split(',').filter(function(s){return s.split('.')[0]===v.split('.')[0]})[0];function n(s){var p=s.split('.').map(Number);return p[0]*1e8+p[1]*1e4+p[2]}var m=!f?'NODE_FLOORS states no patched release for Node '+v.split('.')[0]:n(v)<n(f)?'Node '+v+' is older than '+f+', the patched release for its line':'';if(m){console.error(m+'. Update BASE_RUNTIME or NODE_FLOORS in examples/wiki/Dockerfile.');process.exit(1)}console.log('Node '+v+' meets floor '+f)"]
 
 # Non-secret defaults baked into the image. WIKI_PORT MUST agree with
@@ -47,8 +47,10 @@ WORKDIR /app
 # The toolkit source the page generator parses, then the site itself. README.md
 # sits at the repo root (resolved as LIB_DIR/../README.md) and backs the
 # generated Overview page, so it must land at /app/README.md alongside lib/.
+# package.json supplies the version and engines.node floor the home page prints.
 COPY --chown=65532:65532 lib ./lib
 COPY --chown=65532:65532 README.md ./README.md
+COPY --chown=65532:65532 package.json ./package.json
 COPY --chown=65532:65532 examples/wiki ./examples/wiki
 
 WORKDIR /app/examples/wiki

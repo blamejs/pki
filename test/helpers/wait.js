@@ -36,6 +36,16 @@ var DEFAULT_TIMEOUT_MS  = 5000;                                                 
 var DEFAULT_INTERVAL_MS = 25;                                                                    // allow:raw-byte-literal — 40 polls/sec; doesn't burn CPU
 
 /**
+ * monotonicNow() — milliseconds on the monotonic clock. Measure a wait
+ * or a duration with this, not `Date.now()`: the wall clock can step
+ * forward or backward while a test runs (an NTP step, or a virtual
+ * machine resynchronizing its clock), and a duration taken across the
+ * step is off by the size of the step.
+ */
+var _perfNow = performance.now.bind(performance);
+function monotonicNow() { return _perfNow(); }
+
+/**
  * waitUntil(predicate, opts?) — poll a synchronous OR async predicate
  * every `intervalMs` until it returns truthy OR `timeoutMs` elapses.
  *
@@ -59,9 +69,9 @@ async function waitUntil(predicate, opts) {
   var timeoutMs = typeof opts.timeoutMs === "number" ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
   var intervalMs = typeof opts.intervalMs === "number" ? opts.intervalMs : DEFAULT_INTERVAL_MS;
   var label = opts.label || "condition";
-  var deadline = Date.now() + timeoutMs;
+  var deadline = monotonicNow() + timeoutMs;
   var lastError = null;
-  while (Date.now() < deadline) {
+  while (monotonicNow() < deadline) {
     var rv;
     try { rv = await predicate(); lastError = null; }
     catch (e) { lastError = e; rv = false; }
@@ -192,4 +202,5 @@ module.exports = {
   waitUntilEqual:  waitUntilEqual,
   withTestTimeout: withTestTimeout,
   passiveObserve:  passiveObserve,
+  monotonicNow:    monotonicNow,
 };

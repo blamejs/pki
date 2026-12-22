@@ -949,7 +949,7 @@ async function run() {
   // rather than the number of anchors, so capping this would refuse a large store that verifies.
   var sparse = [];
   sparse[100000000] = caCert;
-  var sparseStart = Date.now();
+  var sparseStart = helpers.monotonicNow();
   var sparseErr = null;
   try { await pki.cmp.verify(raceChain, { signerCert: signerCert, trustAnchors: sparse, time: T }); }
   catch (e) { sparseErr = e; }
@@ -959,7 +959,7 @@ async function run() {
   // so it returns immediately. Wall-clock is the only observable that separates the two, and the
   // bound is far above any real machine rather than a measured figure.
   check("23u. and refused without walking a hundred million positions",
-    (Date.now() - sparseStart) < 30000);
+    (helpers.monotonicNow() - sparseStart) < 30000);
 
   // An element defined non-enumerable is still an element, and every ordinary array operation
   // consumes it, so the copy must not quietly drop the anchor and report the signer untrusted.

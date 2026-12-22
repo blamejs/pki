@@ -78,19 +78,19 @@ function _discover() {
 
 function _runOne(entry) {
   return new Promise(function (resolve) {
-    var started = Date.now();
+    var started = helpers.monotonicNow();
     var child = spawn(process.execPath, [entry.file], { stdio: ["ignore", "pipe", "pipe"] });
     var out = "";
     child.stdout.on("data", function (d) { out += d.toString(); });
     child.stderr.on("data", function (d) { out += d.toString(); });
     child.on("close", function (code) {
-      var ms = Date.now() - started;
+      var ms = Math.round(helpers.monotonicNow() - started);
       var m = /CHECKS\s+(\d+)/.exec(out);
       var checks = m ? parseInt(m[1], 10) : 0;
       resolve({ entry: entry, code: code, checks: checks, reported: !!m, ms: ms, out: out });
     });
     child.on("error", function (e) {
-      resolve({ entry: entry, code: 1, checks: 0, reported: false, ms: Date.now() - started, out: String(e && e.stack || e) });
+      resolve({ entry: entry, code: 1, checks: 0, reported: false, ms: Math.round(helpers.monotonicNow() - started), out: String(e && e.stack || e) });
     });
   });
 }

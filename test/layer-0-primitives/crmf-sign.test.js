@@ -236,6 +236,18 @@ async function testCoverageEdges() {
   check("empty controls array -> crmf/bad-controls", await codeOf(pki.crmf.build({ certTemplate: tpl(s.spki), controls: [] }, { key: s.key })) === "crmf/bad-controls");
   check("pre-encoded control not valid DER -> crmf/bad-input", await codeOf(pki.crmf.build({ certTemplate: tpl(s.spki), controls: [Buffer.from([0x30, 0x80])] }, { key: s.key })) === "crmf/bad-input");
   check("pre-encoded control type not an OID -> crmf/bad-input", await codeOf(pki.crmf.build({ certTemplate: tpl(s.spki), controls: [B.sequence([B.integer(1n), B.utf8("x")])] }, { key: s.key })) === "crmf/bad-input");
+  // A pre-encoded AttributeTypeAndValue is emitted as given, so its value is held to the write rule: a
+  // GeneralString (tag 27) holding an escape sequence, whose content the toolkit cannot prove canonical,
+  // is refused at any depth.
+  var genStr = Buffer.from([0x1b, 0x01, 0x1b]);
+  var regTokenOid = B.oid(pki.oid.byName("regToken")), utf8PairsOid = B.oid(pki.oid.byName("utf8Pairs"));
+  check("pre-encoded control value carrying a GeneralString -> crmf/bad-input",
+    await codeOf(pki.crmf.build({ certTemplate: tpl(s.spki), controls: [B.sequence([regTokenOid, genStr])] }, { key: s.key })) === "crmf/bad-input" &&
+    await codeOf(pki.crmf.build({ certTemplate: tpl(s.spki), controls: [B.sequence([regTokenOid, B.sequence([genStr])])] }, { key: s.key })) === "crmf/bad-input");
+  check("pre-encoded regInfo value carrying a GeneralString -> crmf/bad-input",
+    await codeOf(pki.crmf.build({ certTemplate: tpl(s.spki), regInfo: [B.sequence([utf8PairsOid, genStr])] }, { key: s.key })) === "crmf/bad-input");
+  check("CONTROL pre-encoded control and regInfo values of checked types still build",
+    await codeOf(pki.crmf.build({ certTemplate: tpl(s.spki), controls: [B.sequence([regTokenOid, B.utf8("x")])], regInfo: [B.sequence([utf8PairsOid, B.utf8("k?v%")])] }, { key: s.key })) === null);
   // oldCertID shape guard.
   check("oldCertID missing serialNumber -> crmf/bad-input", await codeOf(pki.crmf.build({ certTemplate: tpl(s.spki), controls: { oldCertID: { issuer: { directoryName: "CA" } } } }, { key: s.key })) === "crmf/bad-input");
   // a batch element that is not an object.
@@ -644,7 +656,7 @@ async function testPopoPrivKeyArms() {
   // than any real group is a request for arbitrary work on this thread. q = 2^65535 with p = q+1 and
   // g = 2 passes divisibility and range, and reaching a verdict by computing takes seconds.
   var hugeQ = 1n << 65535n;
-  var hugeStart = Date.now();
+  var hugeStart = helpers.monotonicNow();
   var hugeErr = null;
   try {
     await pki.crmf.build({ certReqId: 28n, certTemplate: tpl(eeDhSpki),
@@ -654,7 +666,7 @@ async function testPopoPrivKeyArms() {
   check("V6b. an oversized X9.42 operand is refused on its size, not by computing with it",
     hugeErr !== null && hugeErr.code === "crmf/bad-popo" &&
     hugeErr.message.indexOf("larger than any Diffie-Hellman group") !== -1);
-  check("V6b. and that refusal is immediate", (Date.now() - hugeStart) < 2000);
+  check("V6b. and that refusal is immediate", (helpers.monotonicNow() - hugeStart) < 2000);
 
   // A container is read for the tag it carries, not for having children. A context-specific
   // constructed value in place of the DomainParameters SEQUENCE is not that SEQUENCE, and converting
@@ -892,7 +904,9 @@ async function testPopoPrivKeyArms() {
     pki.asn1.decode(pki.asn1.decode(caDhSpki).children[0].children[1].bytes).children[0].bytes)).toString(2).length);
   var pkcs3Bad = [
     ["a privateValueLength that is not an INTEGER", pkcs3WithBadPvl, "privateValueLength is not an INTEGER"],
-    ["a privateValueLength carrying no octets", pkcs3EmptyPvl, "could not be read"],
+    // An INTEGER with no content octets is not DER (X.690 sec. 8.3.1), so the certificate carrying it
+    // is refused where its SubjectPublicKeyInfo parameters are read.
+    ["a privateValueLength carrying no octets", pkcs3EmptyPvl, "AlgorithmIdentifier parameters", "x509/bad-algorithm-parameters"],
     ["a privateValueLength one bit longer than its own modulus",
       pkcs3WithPvlOf(caModulusBits + 1n), "longer than its own modulus"],
     ["a privateValueLength far longer than any value the group holds",
@@ -922,7 +936,7 @@ async function testPopoPrivKeyArms() {
           caCert: await dhCertFor(pkcs3Bad[pb][1], { serialNumber: 41 + pb }) } });
     } catch (e) { pErr = e; }
     check("V6b. a PKCS#3 authority certificate stating " + pkcs3Bad[pb][0] + " is refused for that reason",
-      pErr !== null && pErr.code === "crmf/bad-popo" && pErr.message.indexOf(pkcs3Bad[pb][2]) !== -1);
+      pErr !== null && pErr.code === (pkcs3Bad[pb][3] || "crmf/bad-popo") && pErr.message.indexOf(pkcs3Bad[pb][2]) !== -1);
   }
 
   // The conforming shapes each rule admits, written for the least obvious valid input rather than
@@ -1023,6 +1037,18 @@ async function testPopoPrivKeyArms() {
       pop: { type: "keyAgreement", method: "agreeMAC", caCert: dhCaCert,
         key: nodeCrypto.createPrivateKey({ key: Buffer.from(eeDhPk8), format: "der", type: "pkcs8" })
           .export({ format: "pem", type: "pkcs8" }) } }))) === null);
+  // A key spec naming the PEM format would be read by OpenSSL's PEM reader instead of the toolkit's
+  // strict DER decoder, so the PKCS#8 inside it is not held to one DER value.
+  var eeDhPemTrailing = "-----BEGIN PRIVATE KEY-----\n" +
+    Buffer.concat([Buffer.from(eeDhPk8), Buffer.from([0])]).toString("base64").match(/.{1,64}/g).join("\n") +
+    "\n-----END PRIVATE KEY-----\n";
+  check("V6b. a key spec in the PEM format is refused crmf/bad-popo, here one whose PKCS#8 is followed by a trailing byte",
+    (await codeOf(pki.crmf.build({ certReqId: 54n, certTemplate: tpl(eeDhSpki),
+      pop: { type: "keyAgreement", method: "agreeMAC", caCert: dhCaCert,
+        key: { key: eeDhPemTrailing, format: "pem", type: "pkcs8" } } }))) === "crmf/bad-popo");
+  check("V6b. a PEM PRIVATE KEY block whose PKCS#8 is followed by a trailing byte is refused crmf/bad-popo",
+    (await codeOf(pki.crmf.build({ certReqId: 54n, certTemplate: tpl(eeDhSpki),
+      pop: { type: "keyAgreement", method: "agreeMAC", caCert: dhCaCert, key: eeDhPemTrailing } }))) === "crmf/bad-popo");
 
   // The same key as an already-imported key object, which the runtime holds without classifying.
   // Bytes, PEM and key object are three ways of handing over one key; admitting two is not support.
@@ -1032,6 +1058,28 @@ async function testPopoPrivKeyArms() {
         key: nodeCrypto.createPrivateKey({ key: Buffer.from(eeX942Pk8), format: "der", type: "pkcs8" }) } }))[0].popo.bytes)
       .hashValue.equals(dhPopStaticOf(parse(await pki.crmf.build({ certReqId: 53n, certTemplate: tpl(eeDhSpki),
         pop: { type: "keyAgreement", method: "agreeMAC", key: eeX942Pk8, caCert: dhCaCert } }))[0].popo.bytes).hashValue));
+
+  // The key object's kind is read through the accessor captured at load, never from a `type` getter the
+  // caller's object carries: an X9.42 private key object answering "public" reaches the same proof,
+  // and its own getter is not consulted.
+  var x942Posing = nodeCrypto.createPrivateKey({ key: Buffer.from(eeX942Pk8), format: "der", type: "pkcs8" });
+  var x942TypeReads = 0;
+  Object.defineProperty(x942Posing, "type", { get: function () { x942TypeReads++; return "public"; } });
+  var x942PosingDer = null, x942PosingCode = null;
+  try {
+    x942PosingDer = await pki.crmf.build({ certReqId: 53n, certTemplate: tpl(eeDhSpki),
+      pop: { type: "keyAgreement", method: "agreeMAC", caCert: dhCaCert, key: x942Posing } });
+  } catch (e) { x942PosingCode = e && e.code; }
+  check("V6b. an X9.42 private key object whose own type getter answers 'public' reaches the same proof (" +
+    x942PosingCode + ", " + x942TypeReads + " read(s))",
+    x942PosingDer !== null && x942TypeReads === 0 &&
+    dhPopStaticOf(parse(x942PosingDer)[0].popo.bytes).hashValue.equals(
+      dhPopStaticOf(parse(x942PrivDer)[0].popo.bytes).hashValue));
+  // A plain object carrying `type: "private"` and an `export` method is not a key object.
+  check("V6b. an object posing as a private key object with its own export method is refused",
+    (await codeOf(pki.crmf.build({ certReqId: 53n, certTemplate: tpl(eeDhSpki),
+      pop: { type: "keyAgreement", method: "agreeMAC", caCert: dhCaCert,
+        key: { type: "private", "export": function () { return Buffer.from(eeX942Pk8); } } } }))) === "crmf/bad-popo");
 
   // The same key under a PEM armor is the same key. Admitting one form and not the other would
   // support the encoding for a caller holding DER and refuse the caller holding identical bytes.
@@ -1408,15 +1456,15 @@ async function testPopoPrivKeyArms() {
   // The enclosed key is held to certTemplate.publicKey with the PRIVATE half, never by the public
   // copy a private key carries about itself: an RSA key carrying the template's modulus beside
   // unusable private components, or an EC key carrying the template's point beside another scalar,
-  // derives to the template's key and is not its private half.
+  // states the template's key without being its private half, and is refused as unreadable.
   var rsaTpl = nodeCrypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
   var rsaTplJwk = rsaTpl.privateKey.export({ format: "jwk" });
   var rsaOnes = Buffer.alloc(Buffer.from(rsaTplJwk.d, "base64url").length, 1).toString("base64url");
   var hollowRsaPk8 = nodeCrypto.createPrivateKey({ key: { kty: "RSA", n: rsaTplJwk.n, e: rsaTplJwk.e, d: rsaOnes, p: rsaTplJwk.p, q: rsaTplJwk.q, dp: rsaOnes, dq: rsaOnes, qi: rsaOnes }, format: "jwk" }).export({ format: "der", type: "pkcs8" });
-  check("V7. an enclosed RSA key carrying the template's modulus beside unusable private components -> crmf/bad-popo",
+  check("V7. an enclosed RSA key carrying the template's modulus beside unusable private components -> crmf/bad-input",
     (await codeOf(pki.crmf.build({ certReqId: 43n, certTemplate: tpl(rsaTpl.publicKey.export({ format: "der", type: "spki" })),
       pop: { type: "keyEncipherment", method: "encryptedKey", privateKey: hollowRsaPk8,
-        identifier: "device-42", recipients: [{ cert: recip.cert }], archive: true } }))) === "crmf/bad-popo");
+        identifier: "device-42", recipients: [{ cert: recip.cert }], archive: true } }))) === "crmf/bad-input");
   var ecTpl = nodeCrypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" }), ecScalar = nodeCrypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   var ecTplSpki = ecTpl.publicKey.export({ format: "der", type: "spki" });
   var plantedEcPk8 = (function () {
@@ -1425,12 +1473,12 @@ async function testPopoPrivKeyArms() {
     var ecPrivateKey = pki.asn1.build.sequence([pki.asn1.build.integer(1n), pki.asn1.build.octetString(Buffer.from(scalar, "base64url")), pki.asn1.build.explicit(1, pki.asn1.build.bitString(point, 0))]);
     return pki.asn1.build.sequence([pki.asn1.build.integer(0n), pki.asn1.build.sequence([pki.asn1.build.oid(pki.oid.byName("ecPublicKey")), pki.asn1.build.oid(pki.oid.byName("prime256v1"))]), pki.asn1.build.octetString(ecPrivateKey)]);
   }());
-  check("V7. an enclosed EC key carrying the template's point beside another scalar -> crmf/bad-popo",
+  check("V7. an enclosed EC key carrying the template's point beside another scalar -> crmf/bad-input",
     (await codeOf(pki.crmf.build({ certReqId: 44n, certTemplate: tpl(ecTplSpki),
       pop: { type: "keyEncipherment", method: "encryptedKey", privateKey: plantedEcPk8,
-        identifier: "device-42", recipients: [{ cert: recip.cert }], archive: true } }))) === "crmf/bad-popo");
+        identifier: "device-42", recipients: [{ cert: recip.cert }], archive: true } }))) === "crmf/bad-input");
   // A composite ML-KEM key is proven the same way through the toolkit's own KEM: the KAT pair
-  // archives, and a composite key whose RSA component only states the template's modulus does not.
+  // archives, and a composite key whose RSA component only states the template's modulus is refused.
   var katC = require("../fixtures/composite-kem/kat.json");
   var kemRsaCase = katC.tests.filter(function (t) { return t.tcId === "id-MLKEM768-RSA2048-SHA3-256"; })[0];
   var kemRsaSpki = pki.schema.x509.parse(Buffer.from(kemRsaCase.x5c, "base64")).subjectPublicKeyInfo.bytes;
@@ -1446,10 +1494,10 @@ async function testPopoPrivKeyArms() {
     (await codeOf(pki.crmf.build({ certReqId: 46n, certTemplate: tpl(kemRsaSpki),
       pop: { type: "keyEncipherment", method: "encryptedKey", privateKey: Buffer.from(kemRsaCase.dk_pkcs8, "base64"),
         identifier: "device-42", recipients: [{ cert: recip.cert }], archive: true } }))) === null);
-  check("V7. an enclosed composite key whose RSA component only states the template's modulus -> crmf/bad-popo",
+  check("V7. an enclosed composite key whose RSA component only states the template's modulus -> crmf/bad-input",
     (await codeOf(pki.crmf.build({ certReqId: 47n, certTemplate: tpl(kemRsaSpki),
       pop: { type: "keyEncipherment", method: "encryptedKey", privateKey: kemRsaHollowPk8,
-        identifier: "device-42", recipients: [{ cert: recip.cert }], archive: true } }))) === "crmf/bad-popo");
+        identifier: "device-42", recipients: [{ cert: recip.cert }], archive: true } }))) === "crmf/bad-input");
   // A composite key the toolkit cannot READ is bad input, as an unreadable classical key is; only a
   // key it reads and cannot show to be the template's private half is the proof failing.
   var kemRsaTruncPk8 = (function () {
@@ -1799,7 +1847,94 @@ async function testPopoPrivKeyArms() {
     pki.schema.cmp.parse(cmpSub).header.pvno === 2);
 }
 
+// spec.messages is counted before it is walked: a walk over a sparse array of length 2^32-1 visits four
+// billion indices.
+async function testMessagesCappedBeforeWalk() {
+  var s = makeSigner("ec-p256");
+  await helpers.checkRefusedOnCount("LC1. pki.crmf.build spec.messages", function () {
+    return pki.crmf.build({ messages: helpers.hugeSparseList() }, { key: s.key });
+  }, "crmf/bad-input");
+}
+
+// CVE-2009-2408: a control character in the certTemplate subject or issuer, or in a directoryName the
+// template requests, is refused.
+async function testNameControlCharactersRefused() {
+  var s = makeSigner("ec-p256");
+  var NUL = String.fromCharCode(0), DEL = String.fromCharCode(0x7f);
+  function build(over) { return codeOf(pki.crmf.build({ certReqId: 0, certTemplate: tpl(s.spki, over) }, { key: s.key })); }
+  var subject = await build({ subject: [{ commonName: "a" + NUL + "b" }] });
+  check("NC1. crmf.build refuses a certTemplate subject holding NUL crmf/bad-name (got " + subject + ")", subject === "crmf/bad-name");
+  var issuer = await build({ issuer: [{ commonName: "CA" + DEL }] });
+  check("NC2. crmf.build refuses a certTemplate issuer holding DELETE crmf/bad-name (got " + issuer + ")", issuer === "crmf/bad-name");
+  var san = await build({ extensions: { subjectAltName: [{ directoryName: [{ commonName: "a" + NUL }] }] } });
+  check("NC3. crmf.build refuses a requested subjectAltName directoryName holding NUL crmf/bad-name (got " + san + ")", san === "crmf/bad-name");
+}
+
+/** CVE-2009-2408: an ARRAY-form control or regInfo entry is pre-encoded DER, and the names in it are held
+ *  to the rule the object form applies. A registered type is read by its syntax, so a dNSName is checked
+ *  as well as a Name; an unregistered type has its universal strings scanned. */
+async function testPreEncodedNameControlsRefused() {
+  var F = require("../helpers/name-control-fixtures"), bb = asn1.build;
+  var s = makeSigner("ec-p256");
+  function atv(name, value) { return bb.sequence([bb.oid(name.indexOf(".") > 0 ? name : pki.oid.byName(name)), value]); }
+  function certId(gn) { return bb.sequence([gn, bb.integer(1n)]); }
+  function pubInfo(gn) { return bb.sequence([bb.integer(1n), bb.sequence([bb.sequence([bb.integer(1n), gn])])]); }
+  function certReq(fields) { return bb.sequence([bb.integer(0n), bb.sequence(fields)]); }
+  var nulSubject = bb.explicit(5, F.nameOf(bb.utf8("a" + F.NUL + "b")));
+  var okSubject = bb.explicit(5, F.nameOf(bb.utf8("ok")));
+  var rows = [
+    ["controls: an oldCertID whose directoryName holds NUL", { controls: [atv("oldCertID", certId(F.gn.dirNul))] }, "crmf/bad-controls"],
+    ["controls: an oldCertID whose dNSName holds NUL", { controls: [atv("oldCertID", certId(F.gn.dnsNul))] }, "crmf/bad-controls"],
+    ["controls: a pkiPublicationInfo whose pubLocation URI holds NUL", { controls: [atv("pkiPublicationInfo", pubInfo(F.gn.uriNul))] }, "crmf/bad-controls"],
+    ["controls: an unregistered type whose value is a Name holding NUL", { controls: [atv("1.3.6.1.4.1.99999.9.1", F.nameOf(bb.utf8("a" + F.NUL + "b")))] }, "crmf/bad-controls"],
+    ["regInfo: an oldCertID-typed entry whose directoryName holds NUL", { regInfo: [atv("oldCertID", certId(F.gn.dirNul))] }, "crmf/bad-reg-info"],
+    ["regInfo: a certReq whose template subject holds NUL", { regInfo: [atv("certReq", certReq([nulSubject]))] }, "crmf/bad-reg-info"],
+    ["regInfo: a certReq whose template subjectAltName dNSName holds NUL", { regInfo: [atv("certReq",
+      certReq([okSubject, bb.contextConstructed(9, F.ext("subjectAltName", bb.sequence([F.gn.dnsNul])))]))] }, "crmf/bad-reg-info"],
+    ["CONTROL the same structures holding plain text", { controls: [atv("oldCertID", certId(F.gn.dnsOk)), atv("pkiPublicationInfo", pubInfo(F.gn.uriOk))],
+      regInfo: [atv("certReq", certReq([okSubject, bb.contextConstructed(9, F.ext("subjectAltName", bb.sequence([F.gn.dnsOk])))]))] }, null],
+  ];
+  for (var i = 0; i < rows.length; i++) {
+    var spec = Object.assign({ certReqId: 0, certTemplate: { subject: "x", publicKey: s.spki } }, rows[i][1]);
+    var got = await codeOf(pki.crmf.build(spec, s.key));
+    check("NC4." + (i + 1) + " crmf.build " + rows[i][0] + " -> " + rows[i][2] + " (got " + got + ")", got === rows[i][2]);
+  }
+
+  // A name the builder copies out of a certificate into a structure it writes is held to the same rule:
+  // the statementOfPossession signer and the static Diffie-Hellman proof's issuerAndSerial.
+  var nulName = F.nameOf(bb.utf8("a" + F.NUL + "b"));
+  var issuerKp = nodeCrypto.generateKeyPairSync("ed25519");
+  var leafKp = nodeCrypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  var nulIssuerCert = signing.rawSignedCert({ subject: "leaf", issuerName: nulName,
+    spki: leafKp.publicKey.export({ format: "der", type: "spki" }), issuerKey: issuerKp.privateKey,
+    exts: [signing.keyUsageExt("digitalSignature")] });
+  var reqSpki = nodeCrypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey.export({ format: "der", type: "spki" });
+  var sop = await codeOf(pki.crmf.build({ certReqId: 0, certTemplate: { subject: "x", publicKey: reqSpki },
+    controls: { statementOfPossession: { signer: { issuer: nulName, serialNumber: 1 }, certificate: nulIssuerCert } } },
+    leafKp.privateKey.export({ format: "der", type: "pkcs8" })));
+  check("NC5. crmf.build refuses a statementOfPossession signer.issuer holding NUL crmf/bad-name (got " + sop + ")", sop === "crmf/bad-name");
+  var caDh = nodeCrypto.generateKeyPairSync("dh", { group: "modp14" });
+  var eeDh = nodeCrypto.generateKeyPairSync("dh", { group: "modp14" });
+  function dhCa(issuerName) {
+    return signing.rawSignedCert({ subject: "dh-authority.example", issuerName: issuerName,
+      spki: caDh.publicKey.export({ format: "der", type: "spki" }), issuerKey: issuerKp.privateKey,
+      exts: [signing.keyUsageExt("keyAgreement")] });
+  }
+  function agree(caCert) {
+    return codeOf(pki.crmf.build({ certReqId: 0,
+      certTemplate: { subject: "x", publicKey: eeDh.publicKey.export({ format: "der", type: "spki" }) },
+      pop: { type: "keyAgreement", method: "agreeMAC", key: eeDh.privateKey.export({ format: "der", type: "pkcs8" }), caCert: caCert } }));
+  }
+  var dhNul = await agree(dhCa(nulName));
+  check("NC6. crmf.build refuses an agreeMAC caCert whose issuer holds NUL crmf/bad-popo (got " + dhNul + ")", dhNul === "crmf/bad-popo");
+  var dhOk = await agree(dhCa(F.nameOf(bb.utf8("dh-root.example"))));
+  check("NC6. CONTROL the same caCert with a plain issuer builds (got " + dhOk + ")", dhOk === null);
+}
+
 async function main() {
+  await testNameControlCharactersRefused();
+  await testPreEncodedNameControlsRefused();
+  await testMessagesCappedBeforeWalk();
   await testRoundTrip();
   await testPemOutput();
   await testTagBoundary();

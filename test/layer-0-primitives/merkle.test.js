@@ -296,6 +296,12 @@ function testProduceRejects() {
   check("rej-root-too-many-leaves", code(function () {
     m.root(new Array(1048577).fill(H(L0)));
   }) === "merkle/too-many-leaves");
+  // The shared ceiling on a caller's list does not undercut this verb's own limit: a tree of more
+  // than a million leaves and at most MERKLE_MAX_LEAVES is built.
+  var bigRoot;
+  try { bigRoot = m.root(new Array(1000001).fill(H(L0))); } catch (e) { bigRoot = e.code; }
+  check("acc-root-above-a-million-leaves (" + (Buffer.isBuffer(bigRoot) ? "built" : bigRoot) + ")",
+    Buffer.isBuffer(bigRoot) && bigRoot.length === 32);
 
   check("rej-incl-proof-no-opts", code(function () { m.inclusionProof(); }) === "merkle/bad-input");
   check("rej-incl-proof-empty-tree", code(function () { m.inclusionProof({ leafHashes: [], leafIndex: 0 }); }) === "merkle/empty-tree");
@@ -445,12 +451,28 @@ function testProducerSnapshotsItsInput() {
   catch (e5) { objCode = e5.code || e5.constructor.name; }
   check("a length that is an object whose valueOf answers 0 then 4 is refused rather than coerced (" +
     objCode + ", root " + objRoot + ")",
-  objCode === "TypeError" && objRoot === null);
+  objCode === "merkle/bad-input" && objRoot === null);
   var capCode = "NO-THROW";
   try { m.root(objectLength(FOUR, [1e9, 4, 4, 4, 4])); }
   catch (e6) { capCode = e6.code || e6.constructor.name; }
   check("and one answering above the leaf cap first does not clear it either (" + capCode + ")",
-    capCode === "TypeError" || capCode === "merkle/too-many-leaves");
+    capCode === "merkle/bad-input" || capCode === "merkle/too-many-leaves");
+  // A length that is not a non-negative integer, or a length read that throws, is the verb's own
+  // typed refusal on the leaf list and on a proof, never a TypeError or the caller's exception.
+  function lyingLength(target, len) {
+    return new Proxy(target, { get: function (t, prop, recv) {
+      if (prop === "length") { if (len === "throw") throw new Error("length read"); return len; }
+      return Reflect.get(t, prop, recv);
+    } });
+  }
+  [-1, "3", 1.5, Math.pow(2, 53), "throw"].forEach(function (len) {
+    check("root refuses a leaf-list length of " + String(len) + " as merkle/bad-input",
+      code(function () { m.root(lyingLength(FOUR, len)); }) === "merkle/bad-input");
+    check("verifyInclusion refuses a proof length of " + String(len) + " as merkle/bad-proof",
+      code(function () {
+        m.verifyInclusion({ leafHash: H(L0), leafIndex: 0, treeSize: 2, proof: lyingLength([H(L1)], len), rootHash: m.root([H(L0), H(L1)]) });
+      }) === "merkle/bad-proof");
+  });
 
   // Reading each slot once is not enough if what is read is a VIEW of the caller's store. A getter that
   // hands out one scratch buffer per leaf satisfies the read-once rule and still leaves every collected

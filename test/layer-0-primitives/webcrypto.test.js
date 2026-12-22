@@ -198,7 +198,7 @@ async function testPqcSign() {
   }
 
   // ML-KEM: key generation + SPKI export.
-  var kem = await subtle.generateKey({ name: "ML-KEM-768" }, true, []);
+  var kem = await subtle.generateKey({ name: "ML-KEM-768" }, true, ["decapsulateBits"]);
   check("ML-KEM-768 key generation + SPKI export", (await subtle.exportKey("spki", kem.publicKey)).byteLength > 0);
 
   // ML-KEM encapsulateBits / decapsulateBits (FIPS 203, over Node's KEM primitive).
@@ -323,6 +323,19 @@ async function testEcImportCurveValidation() {
   var p384 = ecDer("secp384r1");
   var k256 = ecDer("secp256k1"); // not in the framework's CURVE_NODE set
 
+  /* A curve with no JWK name: node refuses the JWK export the curve lookup reads (brainpoolP256r1 and
+     secp224r1 throw ERR_CRYPTO_JWK_UNSUPPORTED_CURVE), and the import still refuses the key as an
+     unsupported curve rather than surfacing node's error. */
+  function ecSpki(nodeCurve) {
+    return nodeCrypto.generateKeyPairSync("ec", { namedCurve: nodeCurve }).publicKey.export({ format: "der", type: "spki" });
+  }
+  var brainpool = { spki: ecSpki("brainpoolP256r1") };
+  var p224 = { spki: ecSpki("secp224r1") };
+  check("an EC key on a curve with no JWK name is refused as unsupported (brainpoolP256r1)",
+    (await code(async function () { await subtle.importKey("spki", brainpool.spki, { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]); })) === "webcrypto/not-supported");
+  check("an EC key on a curve with no JWK name is refused as unsupported (secp224r1, ECDH)",
+    (await code(async function () { await subtle.importKey("spki", p224.spki, { name: "ECDH", namedCurve: "P-256" }, true, []); })) === "webcrypto/not-supported");
+
   // RFC 5480 sec. 2.1.1: an EC SubjectPublicKeyInfo names its curve as a namedCurve OID.
   // node:crypto accepts the specifiedCurve SEQUENCE and derives the curve from it, so
   // without this check an explicit-parameters key imports and verifies normally -- the
@@ -360,7 +373,7 @@ async function testEcImportCurveValidation() {
 
   // ECDH routes through the same path.
   check("ECDH import with namedCurve != key curve rejects (data)",
-    (await code(async function () { await subtle.importKey("spki", p384.spki, { name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]); })) === "webcrypto/data");
+    (await code(async function () { await subtle.importKey("spki", p384.spki, { name: "ECDH", namedCurve: "P-256" }, true, []); })) === "webcrypto/data");
 
   // Matching + supported succeeds, and algorithm.namedCurve is taken from the key.
   check("spki import with matching P-256 succeeds, namedCurve from key",
@@ -386,6 +399,35 @@ async function testEncrypt() {
   var enc = await subtle.encrypt({ name: "RSA-OAEP" }, rkp.publicKey, Buffer.from("key material"));
   var dec = await subtle.decrypt({ name: "RSA-OAEP" }, rkp.privateKey, enc);
   check("RSA-OAEP round-trips", Buffer.from(dec).toString() === "key material");
+  // RSA-OAEP takes at most k - 2*hLen - 2 octets (RFC 8017 sec. 7.1.1), 190 for RSA-2048 with
+  // SHA-256, and a ciphertext must decode (sec. 7.1.2). Either failure is a WebCryptoError.
+  async function oaepCode(fn) { try { await fn(); return "NO-THROW"; } catch (e) { return e instanceof pki.webcrypto.WebCryptoError ? e.code : (e && (e.code || e.name)); } }
+  check("RSA-OAEP CONTROL encrypts the largest message RSA-2048 with SHA-256 takes (190 octets)",
+    (await oaepCode(function () { return subtle.encrypt({ name: "RSA-OAEP" }, rkp.publicKey, new Uint8Array(190)); })) === "NO-THROW");
+  var tooLong = await oaepCode(function () { return subtle.encrypt({ name: "RSA-OAEP" }, rkp.publicKey, new Uint8Array(191)); });
+  check("RSA-OAEP encrypt of a message too long for the key is webcrypto/operation (" + tooLong + ")", tooLong === "webcrypto/operation");
+  var badCt = Buffer.from(enc); badCt[badCt.length - 1] ^= 1;
+  var badDec = await oaepCode(function () { return subtle.decrypt({ name: "RSA-OAEP" }, rkp.privateKey, badCt); });
+  check("RSA-OAEP decrypt of a ciphertext that does not decode is webcrypto/operation (" + badDec + ")", badDec === "webcrypto/operation");
+  // RSASSA-PSS takes at most emLen - hLen - 2 salt octets (RFC 8017 sec. 9.1.1), 222 for RSA-2048
+  // with SHA-256; a larger salt is a WebCryptoError.
+  var pss = await subtle.generateKey({ name: "RSA-PSS", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
+  check("RSA-PSS CONTROL signs with the largest salt RSA-2048 with SHA-256 takes (222 octets)",
+    (await oaepCode(function () { return subtle.sign({ name: "RSA-PSS", saltLength: 222 }, pss.privateKey, Buffer.from("m")); })) === "NO-THROW");
+  var bigSalt = await oaepCode(function () { return subtle.sign({ name: "RSA-PSS", saltLength: 223 }, pss.privateKey, Buffer.from("m")); });
+  check("RSA-PSS sign with a salt longer than the key takes is webcrypto/operation (" + bigSalt + ")", bigSalt === "webcrypto/operation");
+  // Under RSA-OAEP a wrapped key is the length of the modulus whatever the plaintext format, so a
+  // longer one is webcrypto/data before decryption, a raw HMAC or KDF key included.
+  var oaepWrap = await subtle.generateKey({ name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["wrapKey", "unwrapKey"]);
+  var longWrapped = new Uint8Array(257);
+  var hmacLong = await oaepCode(function () { return subtle.unwrapKey("raw", longWrapped, oaepWrap.privateKey, { name: "RSA-OAEP" }, { name: "HMAC", hash: "SHA-256" }, true, ["sign"]); });
+  var hkdfLong = await oaepCode(function () { return subtle.unwrapKey("raw", longWrapped, oaepWrap.privateKey, { name: "RSA-OAEP" }, { name: "HKDF" }, false, ["deriveBits"]); });
+  var aesLong = await oaepCode(function () { return subtle.unwrapKey("raw", longWrapped, oaepWrap.privateKey, { name: "RSA-OAEP" }, { name: "AES-GCM" }, true, ["encrypt"]); });
+  check("RSA-OAEP unwrapKey refuses a 257-octet wrapped key under a 2048-bit key with webcrypto/data for raw HMAC, HKDF and AES-GCM (" +
+    hmacLong + ", " + hkdfLong + ", " + aesLong + ")",
+    hmacLong === "webcrypto/data" && hkdfLong === "webcrypto/data" && aesLong === "webcrypto/data");
+  var shortCt = await oaepCode(function () { return subtle.decrypt({ name: "RSA-OAEP" }, rkp.privateKey, new Uint8Array(10)); });
+  check("RSA-OAEP decrypt of a ciphertext shorter than the modulus is webcrypto/operation (" + shortCt + ")", shortCt === "webcrypto/operation");
 }
 
 async function testDerive() {
@@ -647,15 +689,18 @@ async function testHmacDefaultLength() {
   check("generateKey HMAC defaults to the SHA-256 block size (512 bits)", g.algorithm.length === 512);
   var g384 = await subtle.generateKey({ name: "HMAC", hash: "SHA-384" }, true, ["sign"]);
   check("generateKey HMAC defaults to the SHA-384 block size (1024 bits)", g384.algorithm.length === 1024);
-  // A fractional byte count cannot be minted exactly -- typed rejection, not
-  // a raw RangeError out of randomBytes.
-  check("generateKey HMAC rejects a non-multiple-of-8 length",
-    (await code(async function () { await subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: 100 }, true, ["sign"]); })) === "webcrypto/syntax");
+  // A length that is not a whole number of octets is the first `length` bits of the generated
+  // octets, as in the platform WebCrypto: 100 bits is 13 octets whose last 4 bits are zero.
+  var g100;
+  try { g100 = await subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: 100 }, true, ["sign"]); } catch (_e) { g100 = null; }
+  var g100Raw = g100 === null ? Buffer.alloc(0) : Buffer.from(await subtle.exportKey("raw", g100));
+  check("generateKey HMAC with length 100 makes 13 octets whose last 4 bits are clear",
+    g100 !== null && g100.algorithm.length === 100 && g100Raw.length === 13 && (g100Raw[12] & 0x0f) === 0);
 
   // deriveKey inherits the same default: the defaulted derivation must equal
   // an explicit block-size derivation of the same agreement secret.
-  var a = await subtle.generateKey({ name: "ECDH", namedCurve: "P-521" }, true, ["deriveKey"]);
-  var b = await subtle.generateKey({ name: "ECDH", namedCurve: "P-521" }, true, ["deriveKey"]);
+  var a = await subtle.generateKey({ name: "ECDH", namedCurve: "P-521" }, true, ["deriveKey", "deriveBits"]);
+  var b = await subtle.generateKey({ name: "ECDH", namedCurve: "P-521" }, true, ["deriveKey", "deriveBits"]);
   var hk = await subtle.deriveKey({ name: "ECDH", public: b.publicKey }, a.privateKey, { name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
   var hkExplicit = await subtle.deriveKey({ name: "ECDH", public: b.publicKey }, a.privateKey, { name: "HMAC", hash: "SHA-256", length: 512 }, true, ["sign"]);
   var r1 = Buffer.from(await subtle.exportKey("raw", hk));
@@ -667,7 +712,12 @@ async function testHmacDefaultLength() {
   // null): the FULL agreement secret becomes the input keying material --
   // not a silently truncated 256-bit prefix of it.
   var ikm = await subtle.deriveKey({ name: "ECDH", public: b.publicKey }, a.privateKey, { name: "HKDF" }, false, ["deriveBits"]);
-  check("deriveKey to an HKDF base key carries the full agreement secret", ikm.algorithm.length === 528);
+  var fullSecret = await subtle.deriveBits({ name: "ECDH", public: b.publicKey }, a.privateKey, 528);
+  var ikmFull = await subtle.importKey("raw", fullSecret, "HKDF", false, ["deriveBits"]);
+  var hkdfParams = { name: "HKDF", hash: "SHA-256", salt: Buffer.alloc(0), info: Buffer.alloc(0) };
+  var outDerived = Buffer.from(await subtle.deriveBits(hkdfParams, ikm, 256));
+  var outFull = Buffer.from(await subtle.deriveBits(hkdfParams, ikmFull, 256));
+  check("deriveKey to an HKDF base key carries the full agreement secret", outDerived.equals(outFull));
 
   // A KDF base has no implicit output size: deriving a length-less KDF type
   // from it must fail closed with the module's typed code, never feed an
@@ -753,13 +803,28 @@ async function testJwkOctStrict() {
   check("jwk oct: padded/non-alphabet k rejects", (await code(function () { return subtle.importKey("jwk", { kty: "oct", k: "AAAA=" }, hmacAlg, false, ["sign"]); })) === "webcrypto/data");
 }
 
-// generateKey edge + malformed descriptors: an omitted keyUsages defaults to an
-// empty usage set; a bad AES length / unsupported HMAC hash / unsupported curve /
-// unrecognized algorithm each fail closed with the module's typed code; an object
+// A JWK whose private members are inherited is read as public by importKey, and node would answer
+// with the public half the private structure states. The import is refused instead.
+async function testJwkInheritedPrivateMembers() {
+  var rj = nodeCrypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ format: "jwk" });
+  var alg = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+  var inherited = Object.create({ d: rj.d, p: rj.p, q: rj.q, dp: rj.dp, dq: rj.dq, qi: rj.qi });
+  inherited.kty = "RSA"; inherited.n = rj.n; inherited.e = "Aw";
+  check("jwk: an RSA key whose d is inherited is refused",
+    (await code(function () { return subtle.importKey("jwk", inherited, alg, true, ["verify"]); })) === "webcrypto/data");
+  check("CONTROL jwk: the public members alone import",
+    (await code(function () { return subtle.importKey("jwk", { kty: "RSA", n: rj.n, e: rj.e }, alg, true, ["verify"]); })) === "NO-THROW");
+}
+
+// generateKey edge + malformed descriptors: an omitted keyUsages leaves the private key
+// with no usage, which is refused; a bad AES length / unsupported HMAC hash / unsupported
+// curve / unrecognized algorithm each fail closed with the module's typed code; an object
 // hash is accepted; an omitted RSA modulusLength defaults to 2048.
 async function testGenerateKeyEdges() {
-  var k = await subtle.generateKey({ name: "Ed25519" }, true);
-  check("generateKey with no keyUsages yields empty usage sets", k.privateKey.usages.length === 0 && k.publicKey.usages.length === 0);
+  check("generateKey with no keyUsages is refused with webcrypto/syntax",
+    (await code(function () { return subtle.generateKey({ name: "Ed25519" }, true); })) === "webcrypto/syntax");
+  var k = await subtle.generateKey({ name: "Ed25519" }, true, ["sign"]);
+  check("generateKey with only a private usage yields a public key with no usage", k.privateKey.usages.join() === "sign" && k.publicKey.usages.length === 0);
   check("generateKey AES with an off-size length rejects (syntax)",
     (await code(function () { return subtle.generateKey({ name: "AES-GCM", length: 200 }, true, ["encrypt"]); })) === "webcrypto/syntax");
   check("generateKey HMAC with an unsupported hash rejects (not-supported)",
@@ -1091,16 +1156,15 @@ async function testImportKeyEdges() {
 
   var rsa = await subtle.generateKey({ name: "RSA-PSS", modulusLength: 2048, hash: "SHA-256" }, true, ["sign", "verify"]);
   var rsaSpki = await subtle.exportKey("spki", rsa.publicKey);
-  var rsaNoHash = await subtle.importKey("spki", rsaSpki, { name: "RSA-PSS" }, true, ["verify"]);
-  check("importKey spki RSA with no hash carries an undefined algorithm.hash",
-    rsaNoHash.algorithm.name === "RSA-PSS" && rsaNoHash.algorithm.hash === undefined);
+  check("importKey spki RSA with no hash is refused, hash being required in RsaHashedImportParams",
+    (await code(function () { return subtle.importKey("spki", rsaSpki, { name: "RSA-PSS" }, true, ["verify"]); })) === "webcrypto/syntax");
 
   check("importKey with an unsupported format rejects (not-supported)",
     (await code(function () { return subtle.importKey("bogus", Buffer.alloc(4), { name: "AES-GCM" }, true, ["encrypt"]); })) === "webcrypto/not-supported");
   check("importKey raw EC with a malformed point rejects (data)",
     (await code(function () { return subtle.importKey("raw", Buffer.from([1, 2, 3]), { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]); })) === "webcrypto/data");
   check("importKey raw for a public-key algorithm with no raw form rejects (not-supported)",
-    (await code(function () { return subtle.importKey("raw", Buffer.alloc(10), { name: "RSA-OAEP" }, true, ["encrypt"]); })) === "webcrypto/not-supported");
+    (await code(function () { return subtle.importKey("raw", Buffer.alloc(10), { name: "RSA-OAEP", hash: "SHA-256" }, true, ["encrypt"]); })) === "webcrypto/not-supported");
 }
 
 // exportKey edges: a secret key rejects the asymmetric 'spki' format; an
@@ -1118,19 +1182,51 @@ async function testExportKeyEdges() {
     (await code(function () { return subtle.exportKey("raw", rsa.publicKey); })) === "webcrypto/not-supported");
 }
 
-// HKDF deriveBits with no info uses an empty-info default; deriveKey to a KDF
-// derived type that carries an explicit length narrows the agreement secret to
-// that length before importing the KDF key.
+// HKDF deriveBits with no info uses an empty-info default. An HKDF, PBKDF2 or
+// X963KDF derivedKeyType has no length member: W3C WebCrypto sec. 33.4.3 and
+// 34.4.3 ("Get key length": "Return null.") give deriveKey (sec. 14.3.7) a
+// null length, so an ECDH or X25519 base derives the whole shared secret (sec.
+// 24.4.2 and 26.3.1, "If length is null: Return secret.") and an HKDF or PBKDF2
+// base refuses (sec. 33.4.1 and 34.4.1, "If length is null or is not a
+// multiple of 8, then throw an OperationError."). A `length` written on the
+// derivedKeyType is not read. Node.js 26.15.0's globalThis.crypto.subtle
+// answers the same for every ECDH, X25519, HKDF and PBKDF2 pair below.
 async function testHkdfInfoAndDeriveKeyKdfLength() {
   var ikm = await subtle.importKey("raw", Buffer.from("input key material"), { name: "HKDF" }, false, ["deriveBits"]);
-  var out = await subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: Buffer.from("salt") }, ikm, 256);
-  check("HKDF deriveBits with no info derives 32 bytes (empty-info default)", out.byteLength === 32);
+  check("HKDF deriveBits with no info is refused, info being required in HkdfParams",
+    (await code(function () { return subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: Buffer.from("salt") }, ikm, 256); })) === "webcrypto/syntax");
 
-  var a = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey"]);
-  var b = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey"]);
-  var kdfKey = await subtle.deriveKey({ name: "ECDH", public: b.publicKey }, a.privateKey, { name: "HKDF", length: 256 }, false, ["deriveBits"]);
-  check("deriveKey to a KDF type with an explicit length imports a KDF key of that length",
-    kdfKey.type === "secret" && kdfKey.algorithm.name === "HKDF" && kdfKey.algorithm.length === 256);
+  var hkdf = { name: "HKDF", hash: "SHA-256", salt: Buffer.alloc(0), info: Buffer.alloc(0) };
+  async function expand(key) { return Buffer.from(await subtle.deriveBits(hkdf, key, 128)); }
+  var a = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey", "deriveBits"]);
+  var b = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey", "deriveBits"]);
+  var full = Buffer.from(await subtle.deriveBits({ name: "ECDH", public: b.publicKey }, a.privateKey, 256));
+  var fromFull = await expand(await subtle.importKey("raw", full, "HKDF", false, ["deriveBits"]));
+  var fromHalf = await expand(await subtle.importKey("raw", full.subarray(0, 16), "HKDF", false, ["deriveBits"]));
+  var stated = await subtle.deriveKey({ name: "ECDH", public: b.publicKey }, a.privateKey, { name: "HKDF", length: 128 }, false, ["deriveBits"]);
+  var bare = await subtle.deriveKey({ name: "ECDH", public: b.publicKey }, a.privateKey, { name: "HKDF" }, false, ["deriveBits"]);
+  check("deriveKey ECDH P-256 to HKDF with length 128 keys the HKDF with the whole 256-bit secret, as with no length",
+    stated.type === "secret" && stated.algorithm.name === "HKDF" &&
+    (await expand(stated)).equals(fromFull) && (await expand(bare)).equals(fromFull) && !fromFull.equals(fromHalf));
+
+  var x = await subtle.generateKey({ name: "X25519" }, true, ["deriveKey", "deriveBits"]);
+  var y = await subtle.generateKey({ name: "X25519" }, true, ["deriveKey", "deriveBits"]);
+  var xFull = Buffer.from(await subtle.deriveBits({ name: "X25519", public: y.publicKey }, x.privateKey, 256));
+  var xStated = await subtle.deriveKey({ name: "X25519", public: y.publicKey }, x.privateKey, { name: "HKDF", length: 64 }, false, ["deriveBits"]);
+  check("deriveKey X25519 to HKDF with length 64 keys the HKDF with the whole 256-bit secret",
+    (await expand(xStated)).equals(await expand(await subtle.importKey("raw", xFull, "HKDF", false, ["deriveBits"]))));
+
+  var hBase = await subtle.importKey("raw", Buffer.alloc(32, 3), "HKDF", false, ["deriveKey"]);
+  var pBase = await subtle.importKey("raw", Buffer.from("password"), "PBKDF2", false, ["deriveKey"]);
+  var pbkdf2 = { name: "PBKDF2", hash: "SHA-256", salt: Buffer.alloc(8), iterations: 1000 };
+  var targets = [{ name: "HKDF" }, { name: "HKDF", length: 128 }, { name: "PBKDF2", length: 128 }, { name: "X963KDF", length: 128 }];
+  for (var i = 0; i < targets.length; i++) {
+    var t = targets[i];
+    check("deriveKey HKDF to " + JSON.stringify(t) + " is refused (the derived length is null)",
+      (await code(function () { return subtle.deriveKey(hkdf, hBase, t, false, ["deriveBits"]); })) === "webcrypto/operation");
+    check("deriveKey PBKDF2 to " + JSON.stringify(t) + " is refused (the derived length is null)",
+      (await code(function () { return subtle.deriveKey(pbkdf2, pBase, t, false, ["deriveBits"]); })) === "webcrypto/operation");
+  }
 }
 
 // A node:crypto fault crossing the public webcrypto surface MUST be a typed WebCryptoError,
@@ -1158,8 +1254,11 @@ async function testNodeErrorTyping() {
   // AES-KW wrap/unwrap of a non-8-multiple length -> typed OperationError, not a raw throw.
   var kwKey = await subtle.importKey("raw", new Uint8Array(16), { name: "AES-KW" }, false, ["wrapKey", "unwrapKey"]);
   var gcmKey = await subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
-  check("wrapKey: AES-KW over a jwk (non-8-multiple) -> webcrypto/operation, not a raw throw",
-    (await code(async function () { await subtle.wrapKey("jwk", gcmKey, kwKey, { name: "AES-KW" }); })) === "webcrypto/operation");
+  check("wrapKey: AES-KW over a jwk pads the JSON to a multiple of 8 and wraps it",
+    (await code(async function () { await subtle.wrapKey("jwk", gcmKey, kwKey, { name: "AES-KW" }); })) === "NO-THROW");
+  var hmacShort = await subtle.importKey("raw", new Uint8Array(1), { name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
+  check("wrapKey: AES-KW over a raw key of a non-8-multiple length -> webcrypto/operation, not a raw throw",
+    (await code(async function () { await subtle.wrapKey("raw", hmacShort, kwKey, { name: "AES-KW" }); })) === "webcrypto/operation");
   check("unwrapKey: AES-KW wrapped input of a non-8-multiple length -> webcrypto/operation",
     (await code(async function () { await subtle.unwrapKey("raw", new Uint8Array(20), kwKey, { name: "AES-KW" }, { name: "AES-GCM", length: 256 }, true, ["encrypt"]); })) === "webcrypto/operation");
 
@@ -1336,6 +1435,94 @@ async function testForeignKeyRefusal() {
   })());
 }
 
+// An object made from CryptoKey.prototype, or from a genuine key, with a `_handle` getter that
+// answers a different KeyObject on each read. Every export door refuses it with a typed verdict and
+// reads the getter at most once, and none returns key material.
+async function testForgedKeyHandle() {
+  var nodeCrypto2 = require("crypto");
+  var ed = nodeCrypto2.generateKeyPairSync("ed25519");
+  var secret = nodeCrypto2.createSecretKey(Buffer.alloc(32, 7));
+  var x = nodeCrypto2.generateKeyPairSync("x25519").privateKey;
+  function forge(seq, proto) {
+    var n = { reads: 0 };
+    var f = Object.create(proto || pki.webcrypto.CryptoKey.prototype);
+    Object.defineProperty(f, "type", { value: "private" });
+    Object.defineProperty(f, "extractable", { value: true });
+    Object.defineProperty(f, "algorithm", { value: { name: "Ed25519" } });
+    Object.defineProperty(f, "usages", { value: ["sign"] });
+    Object.defineProperty(f, "_handle", { get: function () { return seq[Math.min(n.reads++, seq.length - 1)]; } });
+    return { key: f, n: n };
+  }
+  function outcome(p) {
+    return Promise.resolve().then(p).then(function (r) { return { ok: true, r: r }; },
+      function (e) { return { ok: false, code: e && e.code, typed: !!(e && e.isPkiError) }; });
+  }
+  var orders = [["public then private", [ed.publicKey, ed.privateKey]], ["private then public", [ed.privateKey, ed.publicKey]],
+    ["secret then private", [secret, x]]];
+  for (var o = 0; o < orders.length; o++) {
+    var fmts = ["pem", "der", "jwk", "raw-public", "raw-private"];
+    for (var i = 0; i < fmts.length; i++) {
+      var fk = forge(orders[o][1]);
+      var res = await outcome(function () { return pki.key.export(fk.key, { format: fmts[i] }); });
+      check("pki.key.export " + fmts[i] + " refuses a prototype-forged key whose _handle answers " + orders[o][0] +
+        " with a typed error (" + JSON.stringify(res.ok ? "returned" : res.code) + ", " + fk.n.reads + " read(s))",
+        !res.ok && res.typed && res.code === "key/bad-input" && fk.n.reads <= 1);
+    }
+    var fe = forge(orders[o][1]);
+    var enc = await outcome(function () { return pki.key.encrypt(fe.key, "pw"); });
+    check("pki.key.encrypt refuses a prototype-forged key whose _handle answers " + orders[o][0] +
+      " (" + JSON.stringify(enc.ok ? "returned" : enc.code) + ")", !enc.ok && enc.typed && enc.code === "key/bad-input" && fe.n.reads <= 1);
+    var raws = ["raw", "pkcs8", "spki", "jwk"];
+    for (var r = 0; r < raws.length; r++) {
+      var fs2 = forge(orders[o][1]);
+      var sx = await outcome(function () { return subtle.exportKey(raws[r], fs2.key); });
+      check("subtle.exportKey " + raws[r] + " refuses a prototype-forged key whose _handle answers " + orders[o][0] +
+        " (" + JSON.stringify(sx.ok ? "returned" : sx.code) + ", " + fs2.n.reads + " read(s))",
+        !sx.ok && sx.code === "webcrypto/invalid-access" && fs2.n.reads === 0);
+    }
+  }
+  // An object whose prototype is a genuine key inherits its non-writable _handle, and can shadow every
+  // field with its own.
+  var real = await subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  var derived = Object.create(real);
+  Object.defineProperty(derived, "extractable", { value: true });
+  var dx = await outcome(function () { return subtle.exportKey("raw", derived); });
+  check("subtle.exportKey refuses an object whose prototype is a non-extractable genuine key (" +
+    JSON.stringify(dx.ok ? "returned" : dx.code) + ")", !dx.ok && dx.code === "webcrypto/invalid-access");
+  var signed = await outcome(function () { return subtle.sign({ name: "HMAC" }, derived, Buffer.from("m")); });
+  check("subtle.sign refuses the same derived object", !signed.ok && signed.code === "webcrypto/invalid-access");
+  // A genuine key's `extractable` and `usages` are read-only, as the W3C attributes are: an
+  // assignment, a redefinition or a push leaves the key's permissions as they were made.
+  var locked = await subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  try { locked.extractable = true; } catch (_e) { /* a strict-mode assignment to a read-only property throws */ }
+  try { Object.defineProperty(locked, "extractable", { value: true }); } catch (_e) { /* non-configurable */ }
+  check("a genuine key's extractable cannot be changed (" + locked.extractable + ")", locked.extractable === false);
+  var lx = await outcome(function () { return subtle.exportKey("raw", locked); });
+  check("subtle.exportKey still refuses a non-extractable key after an assignment to extractable (" +
+    JSON.stringify(lx.ok ? "returned" : lx.code) + ")", !lx.ok && lx.code === "webcrypto/invalid-access");
+  try { locked.usages.push("sign"); } catch (_e) { /* a frozen list refuses the push */ }
+  try { locked.usages = ["sign"]; } catch (_e) { /* read-only */ }
+  check("a genuine key's usages cannot be extended (" + locked.usages.join(",") + ")",
+    locked.usages.length === 1 && locked.usages[0] === "verify");
+  var ls = await outcome(function () { return subtle.sign({ name: "HMAC" }, locked, Buffer.from("m")); });
+  check("subtle.sign still refuses a verify-only key after a push to its usages (" +
+    JSON.stringify(ls.ok ? "returned" : ls.code) + ")", !ls.ok && ls.code === "webcrypto/invalid-access");
+  // CryptoKey called on an existing object whose _handle is writable leaves it non-writable.
+  var target = {};
+  Object.defineProperty(target, "_handle", { value: null, writable: true, configurable: true });
+  pki.webcrypto.CryptoKey.call(target, "secret", true, { name: "HMAC", hash: { name: "SHA-256" }, length: 256 }, ["sign"], secret);
+  var d = Object.getOwnPropertyDescriptor(target, "_handle");
+  check("CryptoKey defines _handle non-writable and non-configurable on any receiver",
+    d.writable === false && d.configurable === false && d.value === secret);
+  // CONTROL: a genuine key, and one made with the public constructor, still export.
+  var genuine = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  check("CONTROL pki.key.export still exports a genuine key",
+    (await pki.key.export(genuine.privateKey, { format: "pem" })).indexOf("PRIVATE KEY") !== -1);
+  var made = new pki.webcrypto.CryptoKey("public", true, { name: "Ed25519" }, ["verify"], ed.publicKey);
+  check("CONTROL subtle.exportKey exports a key made with the public constructor",
+    Buffer.from(await subtle.exportKey("raw", made)).equals(Buffer.from(ed.publicKey.export({ format: "jwk" }).x, "base64url")));
+}
+
 // CVE-2006-4340: NSS accepted trailing data after the DigestInfo inside a PKCS#1 v1.5 signature
 // block. With a small public exponent that is enough to forge, because a forger can pick the
 // garbage tail so the whole block is a perfect cube and take its integer cube root without ever
@@ -1392,7 +1579,25 @@ async function testPkcs1v15TrailingData() {
     (await subtle.verify({ name: "RSASSA-PKCS1-v1_5" }, key, real, msg)) === true);
 }
 
+// node:crypto's `Hash` and `Hmac` exports are deprecated (DEP0179, DEP0181). The engine takes the
+// hash operations from an instance, so it loads and digests in a process where those exports are
+// gone. Run in a child so the removal does not reach this process.
+function testLoadsWithoutDeprecatedHashExports() {
+  var cp = require("child_process");
+  var path = require("path");
+  var lib = path.join(__dirname, "..", "..", "lib", "webcrypto.js");
+  var script = "var c = require('node:crypto'); c.Hash = undefined; c.Hmac = undefined;" +
+    "var w = require(" + JSON.stringify(lib) + ");" +
+    "w.webcrypto.subtle.digest('SHA-256', new Uint8Array([97, 98, 99])).then(function (d) {" +
+    "  process.stdout.write(Buffer.from(d).toString('hex'));" +
+    "}, function (e) { process.stderr.write(String(e && e.stack || e)); process.exit(2); });";
+  var r = cp.spawnSync(process.execPath, ["-e", script], { encoding: "utf8" });
+  check("the WebCrypto engine loads and digests with node:crypto's Hash and Hmac exports removed",
+    r.status === 0 && r.stdout === "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
 async function run() {
+  testLoadsWithoutDeprecatedHashExports();
   await testPkcs1v15TrailingData();
   await testSurface();
   await testNodeErrorTyping();
@@ -1418,6 +1623,7 @@ async function run() {
   await testUnwrapJwkNotJson();
   await testUnwrapJwkDuplicateMember();
   await testJwkOctStrict();
+  await testJwkInheritedPrivateMembers();
   await testGenerateKeyEdges();
   await testNormalizeAndDigestEdges();
   await testDigestStream();
@@ -1438,8 +1644,1313 @@ async function run() {
   await testRsaObjectHash();
   await testCryptoKeyConstructor();
   await testForeignKeyRefusal();
+  await testForgedKeyHandle();
   await testMldsaContext();
   await testMlKemImport();
+  await testEndlessPrototypeChain();
+  await testKeyKindComesFromKeyMaterial();
+  await testHmacPartialOctetGenerateAndDerive();
+  await testJwkUseKeyOpsExt();
+  await testUsageListsCappedBeforeCopy();
+  await testPublicSpkiOfNonExtractableKey();
+  await testJwkSecretAlgAndExportMembers();
+  await testUsagesDedupedInPlatformOrder();
+  await testDecodedJwkSecretClearedOnRefusal();
+  testSecretCopiesCleared();
+  await testAsymmetricJwkAlg();
+  await testAsymmetricJwkAlgAgainstResolvedAlgorithm();
+  await testDerKeyCapBeforeCopy();
+  await testHmacLengthCeiling();
+  await testUsageTable();
+  await testDeriveKeyTargetCheckedBeforeDerivation();
+  await testMlKemEncapsulateKey();
+  await testAesKwJwkWrapInterop();
+  await testRawUnwrapCeiling();
+  await testWrapKeyRefusesBeforeExport();
+  testPkcs8ExportCleared();
+  await testWrapAlgorithmReadOnce();
+  await testFormatReadOnce();
+}
+
+/* The format argument is a WebIDL enum: it is converted to a string once, and every later check reads
+   that string, so a boxed "raw-public" imports a public key as node's WebCrypto does. */
+async function testFormatReadOnce() {
+  var subtle = pki.webcrypto.subtle;
+  var ed = nodeCrypto.generateKeyPairSync("ed25519");
+  var raw = ed.publicKey.export({ format: "der", type: "spki" }).subarray(-32);
+  function settle(p) { return p.then(function (v) { return v; }, function (e) { return e.code + ": " + e.message; }); }
+  var boxed = Object("raw-public");
+  var mine = await settle(subtle.importKey(boxed, raw, { name: "Ed25519" }, true, ["verify"]));
+  check("importKey takes a boxed \"raw-public\" as raw-public and imports a public key (" + (mine && mine.type || mine) + ")",
+    mine !== null && mine.type === "public");
+  var reads = 0;
+  var flip = { toString: function () { reads++; return reads === 1 ? "raw-public" : "raw-private"; } };
+  var flipped = await settle(subtle.importKey(flip, raw, { name: "Ed25519" }, true, ["verify"]));
+  check("importKey converts the format once (" + reads + " conversions, " + (flipped && flipped.type || flipped) + ")",
+    reads === 1 && flipped !== null && flipped.type === "public");
+  if (mine && mine.type === "public") {
+    var out = await settle(subtle.exportKey(Object("raw-public"), mine));
+    check("exportKey takes a boxed \"raw-public\"", typeof out !== "string" && Buffer.from(out).equals(raw));
+  }
+  var aes = await subtle.generateKey({ name: "AES-KW", length: 128 }, true, ["wrapKey", "unwrapKey"]);
+  var inner = await subtle.generateKey({ name: "AES-GCM", length: 128 }, true, ["encrypt"]);
+  var wrapped = await settle(subtle.wrapKey(Object("raw"), inner, aes, { name: "AES-KW" }));
+  var unwrapped = await settle(subtle.unwrapKey(Object("raw"), wrapped, aes, { name: "AES-KW" }, { name: "AES-GCM" }, true, ["encrypt"]));
+  check("wrapKey and unwrapKey take a boxed \"raw\" (" + (unwrapped && unwrapped.type || unwrapped) + ")",
+    unwrapped !== null && unwrapped.type === "secret");
+}
+
+/* wrapKey and unwrapKey check the wrap algorithm against the wrapping key and then encrypt or decrypt
+   under the algorithm they checked; the caller's object is read once. */
+async function testWrapAlgorithmReadOnce() {
+  var subtle = pki.webcrypto.subtle;
+  var wk = await subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["wrapKey", "unwrapKey"]);
+  var inner = await subtle.generateKey({ name: "AES-GCM", length: 128 }, true, ["encrypt"]);
+  var iv = new Uint8Array(12);
+  function counted() {
+    var reads = { name: 0 };
+    var o = { iv: iv };
+    Object.defineProperty(o, "name", { enumerable: true, get: function () { reads.name++; return "AES-GCM"; } });
+    return { alg: o, reads: reads };
+  }
+  var w = counted();
+  var wrapped = await subtle.wrapKey("raw", inner, wk, w.alg);
+  check("wrapKey reads the wrap algorithm's name once (" + w.reads.name + " reads)", w.reads.name === 1);
+  var u = counted();
+  var back = await subtle.unwrapKey("raw", wrapped, wk, u.alg, { name: "AES-GCM" }, true, ["encrypt"]);
+  check("unwrapKey reads the unwrap algorithm's name once (" + u.reads.name + " reads)", u.reads.name === 1);
+  check("wrapKey and unwrapKey CONTROL round-trip the key",
+    Buffer.from(await subtle.exportKey("raw", back)).equals(Buffer.from(await subtle.exportKey("raw", inner))));
+  // WebIDL reads a dictionary member through the prototype chain, as node's WebCrypto does: an
+  // algorithm whose name is inherited is the algorithm it names, and its name is read once.
+  var nameReads = 0;
+  var proto = {};
+  Object.defineProperty(proto, "name", { get: function () { nameReads++; return "AES-GCM"; } });
+  var inheritedAlg = Object.create(proto); inheritedAlg.length = 128;
+  var gen = await subtle.generateKey(inheritedAlg, true, ["encrypt"]);
+  check("generateKey takes an algorithm whose name is inherited, and reads it once (" + nameReads + " reads)",
+    gen.algorithm.name === "AES-GCM" && gen.algorithm.length === 128 && nameReads === 1);
+  var nodeGen = await globalThis.crypto.subtle.generateKey(Object.assign(Object.create({ name: "AES-GCM" }), { length: 128 }), true, ["encrypt"]);
+  check("generateKey CONTROL node's WebCrypto takes the same inherited name", nodeGen.algorithm.name === "AES-GCM");
+}
+
+/* exportKey("pkcs8") returns an ArrayBuffer copy of node's DER export, and wrapKey("pkcs8") wraps that
+   copy. node's export is the engine's own copy of the private key, so it is all zero once the call has
+   settled: on an export, an accepted wrap, a wrap refused after the export (an AES-GCM iv of length 0)
+   and a wrap refused by the AES-KW length rule. Each algorithm class is driven. Observed from a child
+   process that records every buffer node's private-key export returns, for the reason
+   test/helpers/observe-secret-wipe.js states. */
+function testPkcs8ExportCleared() {
+  var helperPath = require("node:path").join(__dirname, "../helpers/observe-secret-wipe.js");
+  var keys = [
+    ["ECDSA", nodeCrypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey],
+    ["X25519", nodeCrypto.generateKeyPairSync("x25519").privateKey],
+    ["ML-DSA-87", nodeCrypto.generateKeyPairSync("ml-dsa-87").privateKey],
+  ];
+  var verbs = [["export-pkcs8", "NO-THROW"], ["wrap-pkcs8", "NO-THROW"],
+    ["wrap-pkcs8-refused-iv", "webcrypto/operation"], ["wrap-pkcs8-refused-kw", "webcrypto/operation"]];
+  for (var k = 0; k < keys.length; k++) {
+    var der = keys[k][1].export({ format: "der", type: "pkcs8" });
+    /* AES-KW wraps a key whose PKCS#8 is a multiple of 8 octets (an X25519 key is 48), and refuses one
+       that is not (P-256 is 138). */
+    verbs[3][1] = der.length % 8 === 0 ? "NO-THROW" : "webcrypto/operation";
+    for (var v = 0; v < verbs.length; v++) {
+      var run = require("node:child_process").spawnSync(process.execPath, [helperPath], { encoding: "utf8",
+        input: JSON.stringify({ op: "private-export-leftover", verb: verbs[v][0], algorithm: keys[k][0],
+          key: der.toString("base64") }) });
+      var rep = null;
+      if (!run.error && run.status === 0) {
+        try { rep = JSON.parse(String(run.stdout).trim().split("\n").pop()); } catch (_e) { rep = null; }
+      }
+      check(verbs[v][0] + " of a " + keys[k][0] + " private key leaves node's PKCS#8 export cleared (" +
+        (rep ? rep.code + ", " + rep.live + " of " + rep.exports + " live" : "no report: " + String(run.stderr).slice(0, 300)) + ")",
+      rep !== null && rep.code === verbs[v][1] && rep.exports >= 1 && rep.live === 0);
+    }
+  }
+}
+
+/* wrapKey normalizes the wrap algorithm and checks the wrapping key's usage and algorithm before it
+   exports the key it wraps (W3C Web Cryptography API, wrapKey steps 2 to 9). A refused call leaves no
+   exported key bytes behind: the export either never ran or was zeroed. */
+async function testWrapKeyRefusesBeforeExport() {
+  var target = await subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+  var kek = await subtle.generateKey({ name: "AES-KW", length: 256 }, true, ["wrapKey", "unwrapKey"]);
+  var kekNoWrap = await subtle.generateKey({ name: "AES-KW", length: 256 }, true, ["unwrapKey"]);
+  var gcm = await subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["wrapKey", "unwrapKey"]);
+  var cases = [
+    ["an unknown wrap algorithm", kek, { name: "NOT-AN-ALGORITHM" }],
+    ["a wrap algorithm that is not an object", kek, 7],
+    ["a wrap algorithm that does not wrap", kek, { name: "HMAC", hash: "SHA-256" }],
+    ["a wrapping key without the wrapKey usage", kekNoWrap, { name: "AES-KW" }],
+    ["a wrap algorithm the wrapping key does not hold", gcm, { name: "AES-KW" }],
+  ];
+  for (var i = 0; i < cases.length; i++) {
+    var exported = [];
+    var spy = Object.create(subtle);
+    spy.exportKey = async function (format, key) {
+      var out = await subtle.exportKey(format, key);
+      exported.push(out);
+      return out;
+    };
+    var err = await code(function () { return subtle.wrapKey.call(spy, "raw", target, cases[i][1], cases[i][2]); });
+    var leftover = exported.some(function (ab) { return new Uint8Array(ab).some(function (b) { return b !== 0; }); });
+    check("wrapKey refuses " + cases[i][0] + " (" + err + ") and leaves no exported key bytes (" +
+      exported.length + " export(s), leftover " + leftover + ")", err !== "NO-THROW" && !leftover);
+  }
+  var good = Object.create(subtle);
+  var goodExports = 0;
+  good.exportKey = async function (format, key) { goodExports++; return subtle.exportKey(format, key); };
+  var wrapped = await subtle.wrapKey.call(good, "raw", target, kek, { name: "AES-KW" });
+  check("CONTROL wrapKey exports and wraps the key once when every argument is valid",
+    goodExports === 1 && new Uint8Array(wrapped).length === 40);
+}
+
+/* wrapKey with AES-KW and format "jwk" pads the serialized JWK with trailing spaces to a multiple of 8
+   octets (W3C Web Cryptography API, wrapKey, the note on AES-KW), as node's WebCrypto does, and unwrapKey
+   reads the padded JSON. Each key type is wrapped by one engine and unwrapped by the other. */
+async function testAesKwJwkWrapInterop() {
+  var nodeSubtle = globalThis.crypto.subtle;
+  var kekBytes = nodeCrypto.randomBytes(32);
+  var kek = await subtle.importKey("raw", kekBytes, { name: "AES-KW" }, true, ["wrapKey", "unwrapKey"]);
+  var nodeKek = await nodeSubtle.importKey("raw", kekBytes, { name: "AES-KW" }, true, ["wrapKey", "unwrapKey"]);
+  var hmac3 = await subtle.importKey("raw", new Uint8Array([1, 2, 3]), { name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
+  var cases = [
+    ["HMAC SHA-256, 3 octets", hmac3, { name: "HMAC", hash: "SHA-256" }, ["sign"], "k"],
+    ["AES-GCM 256", await subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt"]), { name: "AES-GCM" }, ["encrypt"], "k"],
+    ["ECDSA P-256 private", (await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign"])).privateKey,
+      { name: "ECDSA", namedCurve: "P-256" }, ["sign"], "d"],
+    ["Ed25519 private", (await subtle.generateKey({ name: "Ed25519" }, true, ["sign"])).privateKey, { name: "Ed25519" }, ["sign"], "d"],
+    ["RSA-PSS 2048 private", (await subtle.generateKey({ name: "RSA-PSS", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+      true, ["sign"])).privateKey, { name: "RSA-PSS", hash: "SHA-256" }, ["sign"], "d"],
+    ["ML-DSA-44 private", (await subtle.generateKey({ name: "ML-DSA-44" }, true, ["sign"])).privateKey, { name: "ML-DSA-44" }, ["sign"], "priv"],
+  ];
+  for (var c of cases) {
+    var label = c[0], key = c[1], alg = c[2], usages = c[3], member = c[4];
+    var want = (await subtle.exportKey("jwk", key))[member];
+    var json = JSON.stringify(await subtle.exportKey("jwk", key));
+    var oursWrapped = null, wrapCode = "NO-THROW";
+    try { oursWrapped = Buffer.from(await subtle.wrapKey("jwk", key, kek, { name: "AES-KW" })); }
+    catch (e) { wrapCode = e.code; }
+    check("wrapKey jwk under AES-KW wraps a " + label + " key whose JSON is " + json.length + " octets (" + wrapCode + ")",
+      wrapCode === "NO-THROW" && oursWrapped.length === Math.ceil(json.length / 8) * 8 + 8);
+    if (oursWrapped === null) continue;
+    var back = await subtle.unwrapKey("jwk", oursWrapped, kek, { name: "AES-KW" }, alg, true, usages);
+    check("unwrapKey jwk under AES-KW reads the padded JSON back as the " + label + " key",
+      (await subtle.exportKey("jwk", back))[member] === want);
+    var nodeBack = await nodeSubtle.unwrapKey("jwk", oursWrapped, nodeKek, { name: "AES-KW" }, alg, true, usages);
+    check("node's WebCrypto unwraps the " + label + " key this engine wrapped",
+      (await nodeSubtle.exportKey("jwk", nodeBack))[member] === want);
+    var nodeWrapped = Buffer.from(await nodeSubtle.wrapKey("jwk", nodeBack, nodeKek, { name: "AES-KW" }));
+    check("node's wrap of the " + label + " key is the same length as this engine's (" + nodeWrapped.length + ")",
+      nodeWrapped.length === oursWrapped.length);
+    var fromNode = await subtle.unwrapKey("jwk", nodeWrapped, kek, { name: "AES-KW" }, alg, true, usages);
+    check("this engine unwraps the " + label + " key node's WebCrypto wrapped",
+      (await subtle.exportKey("jwk", fromNode))[member] === want);
+  }
+}
+
+/* unwrapKey refuses a wrapped key whose plaintext is longer than the format can hold, before it
+   decrypts. The raw formats have a fixed length per algorithm: the ceiling is that length plus what the
+   wrapping algorithm adds (8 octets for AES-KW, the AES-GCM tag, a block of AES-CBC padding, none for
+   AES-CTR), or the modulus length for RSA-OAEP. MEASURED by `process.memoryUsage().arrayBuffers`. */
+async function testRawUnwrapCeiling() {
+  var oversize = 64 * 1024 * 1024;
+  var big = Buffer.alloc(oversize, 0x5a);
+  async function grew(run) {
+    if (global.gc) global.gc();
+    var before = process.memoryUsage().arrayBuffers;
+    var t0 = helpers.monotonicNow();
+    var c = await code(run);
+    return { code: c, mib: (process.memoryUsage().arrayBuffers - before) / (1024 * 1024), ms: helpers.monotonicNow() - t0 };
+  }
+  var iv12 = Buffer.alloc(12, 1), iv16 = Buffer.alloc(16, 2);
+  var gcm = await subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "wrapKey", "unwrapKey"]);
+  var cbc = await subtle.generateKey({ name: "AES-CBC", length: 256 }, true, ["wrapKey", "unwrapKey"]);
+  var ctr = await subtle.generateKey({ name: "AES-CTR", length: 256 }, true, ["wrapKey", "unwrapKey"]);
+  var kw = await subtle.generateKey({ name: "AES-KW", length: 256 }, true, ["wrapKey", "unwrapKey"]);
+  var oaep = await subtle.generateKey({ name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true, ["wrapKey", "unwrapKey"]);
+  var gcmBig = Buffer.from(await subtle.encrypt({ name: "AES-GCM", iv: iv12 }, gcm, big));
+  var wrappers = [
+    ["AES-GCM", gcm, { name: "AES-GCM", iv: iv12 }, gcmBig],
+    ["AES-CBC", cbc, { name: "AES-CBC", iv: iv16 }, big],
+    ["AES-CTR", ctr, { name: "AES-CTR", counter: iv16, length: 128 }, big],
+    ["AES-KW", kw, { name: "AES-KW" }, Buffer.alloc(oversize + 8, 0xa6)],
+    ["RSA-OAEP", oaep.privateKey, { name: "RSA-OAEP" }, big],
+  ];
+  var targets = [
+    ["raw-public", { name: "Ed25519" }, ["verify"]],
+    ["raw", { name: "ECDSA", namedCurve: "P-256" }, ["verify"]],
+    ["raw-seed", { name: "ML-KEM-768" }, ["decapsulateKey"]],
+    ["raw-seed", { name: "ML-DSA-65" }, ["sign"]],
+    ["raw-private", { name: "SLH-DSA-SHA2-128f" }, ["sign"]],
+    ["raw", { name: "AES-GCM" }, ["encrypt"]],
+    ["raw-secret", { name: "AES-CTR" }, ["encrypt"]],
+    ["raw", { name: "RSA-PSS", hash: "SHA-256" }, ["verify"], "webcrypto/not-supported"],
+    ["raw-private", { name: "Ed25519" }, ["sign"], "webcrypto/not-supported"],
+  ];
+  for (var w of wrappers) {
+    for (var t of targets) {
+      var want = t[3] || "webcrypto/data";
+      var r = await grew((function (ww, tt) {
+        return function () { return subtle.unwrapKey(tt[0], ww[3], ww[1], ww[2], tt[1], true, tt[2]); };
+      })(w, t));
+      check("unwrapKey " + t[0] + " " + t[1].name + " under " + w[0] + " refuses a 64 MiB wrapped key with " + want +
+        " and allocates under 1 MiB (" + r.code + ", " + r.mib.toFixed(1) + " MiB, " + r.ms + " ms)", r.code === want && r.mib < 1);
+    }
+  }
+  /* CONTROL: a wrapped raw key exactly at each ceiling still unwraps, and one octet over it is refused. */
+  var ed = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  var edRaw = Buffer.from(await subtle.exportKey("raw-public", ed.publicKey));
+  var mlkem = await subtle.generateKey({ name: "ML-KEM-768" }, true, ["decapsulateKey", "encapsulateKey"]);
+  var seed = Buffer.from(await subtle.exportKey("raw-seed", mlkem.privateKey));
+  var wraps = [
+    ["AES-GCM", gcm, { name: "AES-GCM", iv: iv12 }],
+    ["AES-CBC", cbc, { name: "AES-CBC", iv: iv16 }],
+    ["AES-CTR", ctr, { name: "AES-CTR", counter: iv16, length: 128 }],
+    ["AES-KW", kw, { name: "AES-KW" }],
+    ["RSA-OAEP", oaep.publicKey, { name: "RSA-OAEP" }],
+  ];
+  for (var x of wraps) {
+    var unwrapper = x[0] === "RSA-OAEP" ? oaep.privateKey : x[1];
+    var wrappedPub = Buffer.from(await subtle.wrapKey("raw-public", ed.publicKey, x[1], x[2]));
+    var pubBack = await subtle.unwrapKey("raw-public", wrappedPub, unwrapper, x[2], { name: "Ed25519" }, true, ["verify"]);
+    check("unwrapKey raw-public Ed25519 under " + x[0] + " round-trips the key",
+      Buffer.from(await subtle.exportKey("raw-public", pubBack)).equals(edRaw));
+    var wrappedSeed = Buffer.from(await subtle.wrapKey("raw-seed", mlkem.privateKey, x[1], x[2]));
+    var seedBack = await subtle.unwrapKey("raw-seed", wrappedSeed, unwrapper, x[2], { name: "ML-KEM-768" }, true, ["decapsulateKey"]);
+    check("unwrapKey raw-seed ML-KEM-768 under " + x[0] + " round-trips the key",
+      Buffer.from(await subtle.exportKey("raw-seed", seedBack)).equals(seed));
+    var ceiling = x[0] === "RSA-OAEP" ? 256 : 32 + (x[0] === "AES-KW" ? 8 : (x[0] === "AES-CTR" ? 0 : 16));
+    var over = Buffer.alloc(ceiling + (x[0] === "AES-KW" ? 8 : 1));
+    check("unwrapKey raw-public Ed25519 under " + x[0] + " refuses a wrapped key over the " + ceiling + "-octet ceiling with webcrypto/data",
+      (await code(function () { return subtle.unwrapKey("raw-public", over, unwrapper, x[2], { name: "Ed25519" }, true, ["verify"]); })) === "webcrypto/data");
+  }
+  /* A format that the unwrapped-key algorithm does not import at any length is refused before the
+     wrapped key is decrypted, with the code importKey gives for the same format and algorithm, under
+     every wrapping algorithm: webcrypto/not-supported, or webcrypto/data for an EC key that names no
+     curve. The wrapped key is the 32-octet Ed25519 public key, a length within every ceiling. */
+  var unsupported = [
+    ["raw-private", { name: "Ed25519" }, ["sign"]],
+    ["raw-private", { name: "ML-DSA-44" }, ["sign"]],
+    ["raw-private", { name: "ML-KEM-768" }, ["decapsulateKey"]],
+    ["raw", { name: "RSA-PSS", hash: "SHA-256" }, ["verify"]],
+    ["raw-public", { name: "RSA-PSS", hash: "SHA-256" }, ["verify"]],
+    ["raw", { name: "ML-DSA-44" }, ["verify"]],
+    ["raw-seed", { name: "SLH-DSA-SHA2-128s" }, ["sign"]],
+    ["raw-seed", { name: "Ed25519" }, ["sign"]],
+    ["raw-seed", { name: "ECDSA", namedCurve: "P-256" }, ["sign"]],
+    ["raw-seed", { name: "ECDSA" }, ["sign"]],
+    ["raw-public", { name: "ECDH" }, []],
+    ["raw-public", { name: "AES-GCM" }, ["encrypt"]],
+    ["raw-seed", { name: "HMAC", hash: "SHA-256" }, ["sign"]],
+    ["raw-secret", { name: "Ed25519" }, ["verify"]],
+    ["raw-secret", { name: "ECDSA", namedCurve: "P-256" }, ["verify"]],
+  ];
+  for (var u of unsupported) {
+    var direct = await code((function (uu) {
+      return function () { return subtle.importKey(uu[0], edRaw, uu[1], true, uu[2]); };
+    })(u));
+    for (var y of wraps) {
+      var yUnwrapper = y[0] === "RSA-OAEP" ? oaep.privateKey : y[1];
+      var yWrapped = Buffer.from(await subtle.wrapKey("raw-public", ed.publicKey, y[1], y[2]));
+      var viaUnwrap = await code((function (uu, yy, wk, uk) {
+        return function () { return subtle.unwrapKey(uu[0], wk, uk, yy[2], uu[1], true, uu[2]); };
+      })(u, y, yWrapped, yUnwrapper));
+      check("unwrapKey " + u[0] + " " + u[1].name + (u[1].namedCurve ? " " + u[1].namedCurve : "") + " under " + y[0] +
+        " answers the importKey code (" + viaUnwrap + ", importKey " + direct + ")",
+        viaUnwrap === direct && (direct === "webcrypto/not-supported" || direct === "webcrypto/data"));
+    }
+  }
+  /* The unwrapped-key algorithm is normalized once, and the ceiling and the import read that one copy. A
+     name that answers AES-GCM to the first read and HMAC afterwards had the ceiling computed for an
+     AES-GCM key and the 20 octets imported as an HMAC signing key; read once, the import is an AES-GCM
+     import, which refuses the `sign` usage with webcrypto/syntax. */
+  var nameReads = 0;
+  var shifting = { hash: "SHA-256" };
+  Object.defineProperty(shifting, "name", { enumerable: true, get: function () { nameReads += 1; return nameReads === 1 ? "AES-GCM" : "HMAC"; } });
+  var wrapped20 = Buffer.from(await subtle.encrypt({ name: "AES-GCM", iv: iv12 }, gcm, Buffer.alloc(20, 7)));
+  var shiftedCode = await code(function () { return subtle.unwrapKey("raw", wrapped20, gcm, { name: "AES-GCM", iv: iv12 }, shifting, true, ["sign"]); });
+  check("unwrapKey imports under the algorithm its ceiling was computed for, read once (" + shiftedCode + ")",
+    shiftedCode === "webcrypto/syntax");
+  check("unwrapKey refuses an unknown format with webcrypto/not-supported before it decrypts",
+    (await code(function () { return subtle.unwrapKey("raw-everything", big, gcm, { name: "AES-GCM", iv: iv12 }, { name: "Ed25519" }, true, ["verify"]); })) === "webcrypto/not-supported");
+}
+
+/* Every algorithm admits a fixed set of usages per key type (W3C Web Cryptography API, each
+   algorithm's generate key and import key steps; WICG "Modern Algorithms" for ML-KEM, ML-DSA, SLH-DSA
+   and KMAC). A usage outside the set is webcrypto/syntax at generateKey and at every import format,
+   as node's WebCrypto answers SyntaxError for the same call. */
+async function testUsageTable() {
+  var nodeSubtle = globalThis.crypto.subtle;
+  async function nodeName(fn) { try { await fn(nodeSubtle); return "NO-THROW"; } catch (e) { return e.name; } }
+  async function both(label, fn, nodeToo) {
+    var ours = await code(function () { return fn(subtle); });
+    check(label + " is webcrypto/syntax (" + ours + ")", ours === "webcrypto/syntax");
+    if (nodeToo) {
+      var theirs = await nodeName(fn);
+      check(label + ": node's WebCrypto answers SyntaxError (" + theirs + ")", theirs === "SyntaxError");
+    }
+  }
+  var e65537 = new Uint8Array([1, 0, 1]);
+  var gens = [
+    ["KMAC128", { name: "KMAC128" }, ["encrypt"], false],
+    ["KMAC256", { name: "KMAC256" }, ["sign", "deriveBits"], false],
+    ["HMAC", { name: "HMAC", hash: "SHA-256" }, ["encrypt"], true],
+    ["AES-GCM", { name: "AES-GCM", length: 128 }, ["sign"], true],
+    ["AES-CBC", { name: "AES-CBC", length: 128 }, ["deriveBits"], true],
+    ["AES-CTR", { name: "AES-CTR", length: 128 }, ["verify"], true],
+    ["AES-KW", { name: "AES-KW", length: 128 }, ["encrypt"], true],
+    ["ECDSA", { name: "ECDSA", namedCurve: "P-256" }, ["sign", "encrypt"], true],
+    ["Ed25519", { name: "Ed25519" }, ["sign", "deriveBits"], true],
+    ["Ed448", { name: "Ed448" }, ["sign", "decrypt"], true],
+    ["ECDH", { name: "ECDH", namedCurve: "P-256" }, ["deriveBits", "sign"], true],
+    ["X25519", { name: "X25519" }, ["deriveKey", "verify"], true],
+    ["X448", { name: "X448" }, ["deriveKey", "encrypt"], true],
+    ["RSA-OAEP", { name: "RSA-OAEP", modulusLength: 2048, publicExponent: e65537, hash: "SHA-256" }, ["decrypt", "sign"], true],
+    ["RSA-PSS", { name: "RSA-PSS", modulusLength: 2048, publicExponent: e65537, hash: "SHA-256" }, ["sign", "encrypt"], true],
+    ["RSASSA-PKCS1-v1_5", { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: e65537, hash: "SHA-256" }, ["sign", "deriveKey"], true],
+    ["ML-DSA-44", { name: "ML-DSA-44" }, ["sign", "encrypt"], true],
+    ["ML-KEM-768", { name: "ML-KEM-768" }, ["decapsulateBits", "sign"], true],
+    ["SLH-DSA-SHA2-128F", { name: "SLH-DSA-SHA2-128F" }, ["sign", "decrypt"], false],
+  ];
+  for (var g = 0; g < gens.length; g++) {
+    await both("UT-gen. generateKey " + gens[g][0] + " for " + JSON.stringify(gens[g][2]),
+      (function (r) { return function (s) { return s.generateKey(r[1], true, r[2]); }; })(gens[g]), gens[g][3]);
+  }
+  check("UT-gen. CONTROL generateKey KMAC128 for sign and verify", (await code(function () {
+    return subtle.generateKey({ name: "KMAC128" }, true, ["sign", "verify"]); })) === "NO-THROW");
+  check("UT-gen. CONTROL generateKey ML-KEM-768 for all four KEM usages", (await code(function () {
+    return subtle.generateKey({ name: "ML-KEM-768" }, true, ["encapsulateKey", "decapsulateKey", "encapsulateBits", "decapsulateBits"]); })) === "NO-THROW");
+
+  var k16 = new Uint8Array(16).fill(7);
+  var raws = [
+    ["raw", "KMAC128", { name: "KMAC128" }, ["encrypt"], false],
+    ["raw-secret", "KMAC256", { name: "KMAC256" }, ["wrapKey"], false],
+    ["raw", "HMAC", { name: "HMAC", hash: "SHA-256" }, ["encrypt"], true],
+    ["raw", "AES-GCM", { name: "AES-GCM" }, ["sign"], true],
+    ["raw", "AES-KW", { name: "AES-KW" }, ["encrypt"], true],
+    ["raw", "HKDF", { name: "HKDF" }, ["encrypt"], true],
+    ["raw", "PBKDF2", { name: "PBKDF2" }, ["sign"], true],
+  ];
+  for (var r = 0; r < raws.length; r++) {
+    await both("UT-imp. importKey " + raws[r][0] + " " + raws[r][1] + " for " + JSON.stringify(raws[r][3]),
+      (function (x) { return function (s) { return s.importKey(x[0], k16, x[2], false, x[3]); }; })(raws[r]), raws[r][4]);
+  }
+  var octK = Buffer.from(k16).toString("base64url");
+  await both("UT-imp. importKey jwk KMAC128 for [\"encrypt\"]", function (s) {
+    return s.importKey("jwk", { kty: "oct", k: octK }, { name: "KMAC128" }, false, ["encrypt"]); }, false);
+  await both("UT-imp. importKey jwk HMAC for [\"decrypt\"]", function (s) {
+    return s.importKey("jwk", { kty: "oct", k: octK }, { name: "HMAC", hash: "SHA-256" }, false, ["decrypt"]); }, true);
+
+  var ec = nodeCrypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  var ecSpki = ec.publicKey.export({ format: "der", type: "spki" });
+  var ecP8 = ec.privateKey.export({ format: "der", type: "pkcs8" });
+  var ecJwk = ec.privateKey.export({ format: "jwk" });
+  var ecPubJwk = ec.publicKey.export({ format: "jwk" });
+  var ecdsa = { name: "ECDSA", namedCurve: "P-256" }, ecdh = { name: "ECDH", namedCurve: "P-256" };
+  await both("UT-imp. importKey spki ECDSA for [\"sign\"]", function (s) { return s.importKey("spki", ecSpki, ecdsa, true, ["sign"]); }, true);
+  await both("UT-imp. importKey spki ECDH for [\"deriveBits\"]", function (s) { return s.importKey("spki", ecSpki, ecdh, true, ["deriveBits"]); }, true);
+  await both("UT-imp. importKey pkcs8 ECDSA for [\"verify\"]", function (s) { return s.importKey("pkcs8", ecP8, ecdsa, true, ["verify"]); }, true);
+  await both("UT-imp. importKey jwk public ECDSA for [\"sign\"]", function (s) { return s.importKey("jwk", ecPubJwk, ecdsa, true, ["sign"]); }, true);
+  await both("UT-imp. importKey jwk private ECDSA for [\"verify\"]", function (s) { return s.importKey("jwk", ecJwk, ecdsa, true, ["verify"]); }, true);
+  var ecRaw = ec.publicKey.export({ format: "raw-public" });
+  await both("UT-imp. importKey raw ECDSA for [\"sign\"]", function (s) { return s.importKey("raw", ecRaw, ecdsa, true, ["sign"]); }, true);
+  var xk = nodeCrypto.generateKeyPairSync("x25519");
+  var xRaw = xk.publicKey.export({ format: "raw-public" });
+  await both("UT-imp. importKey raw X25519 for [\"deriveBits\"]", function (s) { return s.importKey("raw", xRaw, "X25519", true, ["deriveBits"]); }, true);
+  var ed = nodeCrypto.generateKeyPairSync("ed25519");
+  await both("UT-imp. importKey pkcs8 Ed25519 for [\"verify\"]", function (s) {
+    return s.importKey("pkcs8", ed.privateKey.export({ format: "der", type: "pkcs8" }), "Ed25519", true, ["verify"]); }, true);
+  var rsa = nodeCrypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  await both("UT-imp. importKey spki RSA-OAEP for [\"decrypt\"]", function (s) {
+    return s.importKey("spki", rsa.publicKey.export({ format: "der", type: "spki" }), { name: "RSA-OAEP", hash: "SHA-256" }, true, ["decrypt"]); }, true);
+  await both("UT-imp. importKey pkcs8 RSA-PSS for [\"encrypt\"]", function (s) {
+    return s.importKey("pkcs8", rsa.privateKey.export({ format: "der", type: "pkcs8" }), { name: "RSA-PSS", hash: "SHA-256" }, true, ["encrypt"]); }, true);
+  // A usage the algorithm does not allow is SyntaxError before key_ops, use or ext is examined.
+  await both("UT-jwk. importKey jwk HMAC with key_ops [\"sign\"] for [\"encrypt\"]", function (s) {
+    return s.importKey("jwk", { kty: "oct", k: octK, key_ops: ["sign"] }, { name: "HMAC", hash: "SHA-256" }, false, ["encrypt"]); }, true);
+  await both("UT-jwk. importKey jwk AES-GCM with key_ops [\"encrypt\"] for [\"sign\"]", function (s) {
+    return s.importKey("jwk", { kty: "oct", k: octK, key_ops: ["encrypt"] }, "AES-GCM", false, ["sign"]); }, true);
+  await both("UT-jwk. importKey jwk KMAC128 with use \"enc\" for [\"encrypt\"]", function (s) {
+    return s.importKey("jwk", { kty: "oct", k: octK, use: "enc" }, { name: "KMAC128" }, false, ["encrypt"]); }, false);
+  await both("UT-jwk. importKey jwk public ECDSA with key_ops [\"verify\"] for [\"sign\"]", function (s) {
+    return s.importKey("jwk", Object.assign({ key_ops: ["verify"] }, ecPubJwk), ecdsa, true, ["sign"]); }, true);
+  await both("UT-jwk. importKey jwk public ECDH with use \"sig\" for [\"deriveBits\"]", function (s) {
+    return s.importKey("jwk", Object.assign({ use: "sig" }, ecPubJwk), ecdh, true, ["deriveBits"]); }, true);
+  await both("UT-jwk. importKey jwk private Ed25519 with ext false, extractable, for [\"verify\"]", function (s) {
+    return s.importKey("jwk", Object.assign({ ext: false }, ed.privateKey.export({ format: "jwk" })), "Ed25519", true, ["verify"]); }, true);
+  // A usage the algorithm does not allow is SyntaxError before the raw key's length is examined.
+  var badRaws = [
+    ["raw", "AES-GCM 15 octets", "AES-GCM", new Uint8Array(15), ["sign"], true],
+    ["raw", "AES-KW 15 octets", "AES-KW", new Uint8Array(15), ["encrypt"], true],
+    ["raw", "HMAC 16 octets with length 64", { name: "HMAC", hash: "SHA-256", length: 64 }, k16, ["encrypt"], true],
+    ["raw", "HMAC 0 octets", { name: "HMAC", hash: "SHA-256" }, new Uint8Array(0), ["encrypt"], true],
+    ["raw-secret", "KMAC128 0 octets", { name: "KMAC128" }, new Uint8Array(0), ["encrypt"], false],
+  ];
+  for (var br = 0; br < badRaws.length; br++) {
+    await both("UT-raw. importKey " + badRaws[br][0] + " " + badRaws[br][1] + " for " + JSON.stringify(badRaws[br][4]),
+      (function (x) { return function (s) { return s.importKey(x[0], x[3], x[2], false, x[4]); }; })(badRaws[br]), badRaws[br][5]);
+  }
+  check("UT-raw. CONTROL importKey raw AES-GCM 15 octets for encrypt is webcrypto/data", (await code(function () {
+    return subtle.importKey("raw", new Uint8Array(15), "AES-GCM", false, ["encrypt"]); })) === "webcrypto/data");
+  check("UT-jwk. CONTROL importKey jwk HMAC with key_ops [\"sign\"] for [\"verify\"] is webcrypto/data", (await code(function () {
+    return subtle.importKey("jwk", { kty: "oct", k: octK, key_ops: ["sign"] }, { name: "HMAC", hash: "SHA-256" }, false, ["verify"]); })) === "webcrypto/data");
+
+  check("UT-imp. CONTROL importKey spki ECDH with no usage", (await code(function () {
+    return subtle.importKey("spki", ecSpki, ecdh, true, []); })) === "NO-THROW");
+  check("UT-imp. CONTROL importKey raw-secret KMAC128 for verify", (await code(function () {
+    return subtle.importKey("raw-secret", k16, { name: "KMAC128" }, false, ["verify"]); })) === "NO-THROW");
+  check("UT-imp. CONTROL importKey spki RSA-OAEP for encrypt and wrapKey", (await code(function () {
+    return subtle.importKey("spki", rsa.publicKey.export({ format: "der", type: "spki" }), { name: "RSA-OAEP", hash: "SHA-256" }, true, ["encrypt", "wrapKey"]); })) === "NO-THROW");
+}
+
+/* deriveKey checks the derived key's algorithm, length and usages before it runs the key-derivation
+   function. A PBKDF2 base key with an unsupported hash makes the KDF itself fail with
+   webcrypto/not-supported, so any other answer shows the target was refused first. */
+async function testDeriveKeyTargetCheckedBeforeDerivation() {
+  var pw = await subtle.importKey("raw", Buffer.from("pw"), "PBKDF2", false, ["deriveKey"]);
+  var badKdf = { name: "PBKDF2", hash: "MD5", salt: Buffer.alloc(16), iterations: 1 };
+  var goodKdf = { name: "PBKDF2", hash: "SHA-256", salt: Buffer.alloc(16), iterations: 1 };
+  function dk(kdf, target, usages) { return code(function () { return subtle.deriveKey(kdf, pw, target, true, usages); }); }
+  var c;
+  c = await dk(badKdf, { name: "KMAC128", length: 8192 }, ["sign"]);
+  check("DK1. a KMAC128 target of 8192 bits is refused before derivation with webcrypto/operation (" + c + ")", c === "webcrypto/operation");
+  c = await dk(goodKdf, { name: "KMAC256", length: 4104 }, ["sign"]);
+  check("DK2. a KMAC256 target of 4104 bits is webcrypto/operation (" + c + ")", c === "webcrypto/operation");
+  c = await dk(badKdf, { name: "KMAC256", length: 129 }, ["sign"]);
+  check("DK3. a KMAC256 target of 129 bits is refused before derivation (" + c + ")", c === "webcrypto/operation");
+  c = await dk(badKdf, { name: "KMAC256", length: 16 }, ["sign"]);
+  check("DK4. a KMAC256 target of 16 bits is refused before derivation (" + c + ")", c === "webcrypto/operation");
+  c = await dk(badKdf, { name: "KMAC128" }, ["encrypt"]);
+  check("DK5. a KMAC128 target for encrypt is refused before derivation with webcrypto/syntax (" + c + ")", c === "webcrypto/syntax");
+  c = await dk(badKdf, { name: "AES-GCM", length: 256 }, ["sign"]);
+  check("DK6. an AES-GCM target for sign is refused before derivation with webcrypto/syntax (" + c + ")", c === "webcrypto/syntax");
+  c = await dk(badKdf, { name: "AES-GCM", length: 256 }, []);
+  check("DK7. an AES-GCM target with no usage is refused before derivation with webcrypto/syntax (" + c + ")", c === "webcrypto/syntax");
+  c = await dk(badKdf, { name: "AES-GCM", length: 100 }, ["encrypt"]);
+  check("DK8. an AES-GCM target of 100 bits is refused before derivation with webcrypto/syntax (" + c + ")", c === "webcrypto/syntax");
+  c = await dk(badKdf, { name: "HMAC", hash: "SHA-256", length: Math.pow(2, 45) }, ["sign"]);
+  check("DK9. an HMAC target above the ceiling is refused before derivation (" + c + ")", c === "webcrypto/operation");
+  c = await dk(goodKdf, { name: "ECDSA", namedCurve: "P-256" }, ["sign"]);
+  check("DK10. an ECDSA target is webcrypto/not-supported (" + c + ")", c === "webcrypto/not-supported");
+  c = await dk(goodKdf, { name: "HMAC", hash: "SHA-256" }, ["encrypt"]);
+  check("DK11. an HMAC target for encrypt is webcrypto/syntax (" + c + ")", c === "webcrypto/syntax");
+  c = await dk(goodKdf, { name: "KMAC256", length: 4096 }, ["sign"]);
+  check("DK12. CONTROL a KMAC256 target of 4096 bits derives", c === "NO-THROW");
+  c = await dk(goodKdf, { name: "KMAC128" }, ["sign", "verify"]);
+  check("DK13. CONTROL a KMAC128 target at the default length derives", c === "NO-THROW");
+  var a = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey"]);
+  var bk = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey"]);
+  var hk = await code(function () {
+    return subtle.deriveKey({ name: "ECDH", public: bk.publicKey }, a.privateKey, "HKDF", false, ["deriveBits"]); });
+  check("DK14. CONTROL ECDH derives an HKDF key from the whole shared secret", hk === "NO-THROW");
+}
+
+/* subtle.encapsulateKey and subtle.decapsulateKey (WICG "Modern Algorithms in the Web Cryptography
+   API"): the ML-KEM shared secret is imported as a raw-secret key of sharedKeyAlgorithm. The result
+   agrees with node's WebCrypto in both directions. */
+async function testMlKemEncapsulateKey() {
+  check("EK1. subtle.encapsulateKey is a function", typeof subtle.encapsulateKey === "function");
+  check("EK2. subtle.decapsulateKey is a function", typeof subtle.decapsulateKey === "function");
+  if (typeof subtle.encapsulateKey !== "function" || typeof subtle.decapsulateKey !== "function") return;
+  var nodeSubtle = globalThis.crypto.subtle;
+  var kem = { name: "ML-KEM-768" };
+  var aes = { name: "AES-GCM", length: 256 };
+  var nk = await nodeSubtle.generateKey(kem, true, ["encapsulateKey", "decapsulateKey"]);
+  var pub = await subtle.importKey("spki", await nodeSubtle.exportKey("spki", nk.publicKey), kem, true, ["encapsulateKey"]);
+  var priv = await subtle.importKey("pkcs8", await nodeSubtle.exportKey("pkcs8", nk.privateKey), kem, true, ["decapsulateKey"]);
+  var ours = await subtle.encapsulateKey(kem, pub, aes, true, ["encrypt", "decrypt"]);
+  check("EK3. encapsulateKey returns a 1088-octet ciphertext for ML-KEM-768", ours.ciphertext.byteLength === 1088);
+  check("EK4. the shared key is an AES-GCM 256 secret key with the requested usages",
+    ours.sharedKey.type === "secret" && ours.sharedKey.algorithm.name === "AES-GCM" && ours.sharedKey.algorithm.length === 256 &&
+    ours.sharedKey.usages.join(",") === "encrypt,decrypt" && ours.sharedKey.extractable === true);
+  var theirs = await nodeSubtle.decapsulateKey(kem, nk.privateKey, ours.ciphertext, aes, true, ["decrypt"]);
+  check("EK5. node's decapsulateKey recovers the key encapsulateKey produced",
+    hex(await subtle.exportKey("raw", ours.sharedKey)) === hex(await nodeSubtle.exportKey("raw", theirs)));
+  var nEnc = await nodeSubtle.encapsulateKey(kem, nk.publicKey, aes, true, ["encrypt"]);
+  var ourDec = await subtle.decapsulateKey(kem, priv, nEnc.ciphertext, aes, true, ["decrypt"]);
+  check("EK6. decapsulateKey recovers the key node's encapsulateKey produced",
+    hex(await subtle.exportKey("raw", ourDec)) === hex(await nodeSubtle.exportKey("raw", nEnc.sharedKey)) &&
+    ourDec.usages.join(",") === "decrypt");
+  var hm = await subtle.encapsulateKey(kem, pub, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  check("EK7. an HMAC shared key reports the hash and a 256-bit length and is not extractable",
+    hm.sharedKey.algorithm.name === "HMAC" && hm.sharedKey.algorithm.hash.name === "SHA-256" &&
+    hm.sharedKey.algorithm.length === 256 && hm.sharedKey.extractable === false);
+  var bitsOnly = await subtle.generateKey(kem, true, ["encapsulateBits", "decapsulateBits"]);
+  check("EK8. encapsulateKey with a key that lacks encapsulateKey is webcrypto/invalid-access",
+    (await code(function () { return subtle.encapsulateKey(kem, bitsOnly.publicKey, aes, true, ["encrypt"]); })) === "webcrypto/invalid-access");
+  check("EK9. decapsulateKey with a key that lacks decapsulateKey is webcrypto/invalid-access",
+    (await code(function () { return subtle.decapsulateKey(kem, bitsOnly.privateKey, ours.ciphertext, aes, true, ["encrypt"]); })) === "webcrypto/invalid-access");
+  check("EK10. encapsulateKey with a shared-key usage outside the algorithm's is webcrypto/syntax",
+    (await code(function () { return subtle.encapsulateKey(kem, pub, aes, true, ["sign"]); })) === "webcrypto/syntax");
+  check("EK11. encapsulateKey to an ECDSA shared key is webcrypto/not-supported",
+    (await code(function () { return subtle.encapsulateKey(kem, pub, { name: "ECDSA", namedCurve: "P-256" }, true, ["sign"]); })) === "webcrypto/not-supported");
+  check("EK12. encapsulateKey under another ML-KEM parameter set is webcrypto/invalid-access",
+    (await code(function () { return subtle.encapsulateKey({ name: "ML-KEM-512" }, pub, aes, true, ["encrypt"]); })) === "webcrypto/invalid-access");
+  check("EK13. decapsulateKey of a ciphertext of the wrong length is webcrypto/bad-kem-ciphertext",
+    (await code(function () { return subtle.decapsulateKey(kem, priv, new Uint8Array(1087), aes, true, ["encrypt"]); })) === "webcrypto/bad-kem-ciphertext");
+  check("EK14. encapsulateKey with a private key is webcrypto/invalid-access",
+    (await code(function () { return subtle.encapsulateKey(kem, priv, aes, true, ["encrypt"]); })) === "webcrypto/invalid-access");
+}
+
+/* An HMAC length above 2^31 - 1 bits, the most the platform's key generation takes, is refused before
+   any octet is drawn or derived, as a typed webcrypto/operation. */
+async function testHmacLengthCeiling() {
+  var ceiling = 2147483647;
+  var gen = function (len) { return code(function () { return subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: len }, true, ["sign"]); }); };
+  check("generateKey HMAC with length 2^45 is webcrypto/operation (" + (await gen(Math.pow(2, 45))) + ")", (await gen(Math.pow(2, 45))) === "webcrypto/operation");
+  check("generateKey HMAC with length 2^32 is webcrypto/operation (" + (await gen(Math.pow(2, 32))) + ")", (await gen(Math.pow(2, 32))) === "webcrypto/operation");
+  check("generateKey HMAC with length 2^31 is webcrypto/operation", (await gen(ceiling + 1)) === "webcrypto/operation");
+  var pw = await subtle.importKey("raw", Buffer.from("pw"), "PBKDF2", false, ["deriveKey"]);
+  var der = await code(function () {
+    return subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt: Buffer.alloc(16), iterations: 1 }, pw,
+      { name: "HMAC", hash: "SHA-256", length: Math.pow(2, 45) }, true, ["sign"]);
+  });
+  check("deriveKey PBKDF2 to an HMAC key of 2^45 bits is webcrypto/operation (" + der + ")", der === "webcrypto/operation");
+  check("CONTROL generateKey HMAC with length 1024 succeeds", (await gen(1024)) === "NO-THROW");
+}
+
+/* An HMAC length that ends inside an octet: generateKey keeps the first `length` bits of the octets it
+   draws, deriveKey hands the length to the KDF (which refuses one that is not a whole number of octets,
+   as the platform's does), and a zero length is refused at both. */
+async function testHmacPartialOctetGenerateAndDerive() {
+  var platform = globalThis.crypto.subtle;
+  var msg = Buffer.from("partial-octet HMAC");
+  var allClear = true, allSame = true;
+  for (var i = 0; i < 16; i++) {
+    var g;
+    try { g = await subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: 121 }, true, ["sign"]); }
+    catch (_e) { allClear = false; allSame = false; break; }
+    var raw = Buffer.from(await subtle.exportKey("raw", g));
+    if (raw.length !== 16 || (raw[15] & 0x7f) !== 0 || g.algorithm.length !== 121) allClear = false;
+    var nk = await platform.importKey("raw", raw, { name: "HMAC", hash: "SHA-256", length: 121 }, true, ["sign"]);
+    if (!Buffer.from(await subtle.sign("HMAC", g, msg)).equals(Buffer.from(await platform.sign("HMAC", nk, msg)))) allSame = false;
+  }
+  check("generateKey HMAC length 121 draws 16 octets and clears the last 7 bits", allClear);
+  check("and each generated key signs as the platform's import of its exported bytes", allSame);
+  var genZero = await code(function () { return subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: 0 }, true, ["sign"]); });
+  check("generateKey HMAC length 0 is webcrypto/operation (" + genZero + ")", genZero === "webcrypto/operation");
+  var ikm = Buffer.alloc(32, 7);
+  var hkdf = await subtle.importKey("raw", ikm, "HKDF", false, ["deriveKey"]);
+  var pbkdf2 = await subtle.importKey("raw", ikm, "PBKDF2", false, ["deriveKey"]);
+  var hkdfAlg = { name: "HKDF", hash: "SHA-256", salt: Buffer.alloc(0), info: Buffer.alloc(0) };
+  var pbkdf2Alg = { name: "PBKDF2", hash: "SHA-256", salt: Buffer.alloc(8), iterations: 1000 };
+  var d127h = await code(function () { return subtle.deriveKey(hkdfAlg, hkdf, { name: "HMAC", hash: "SHA-256", length: 127 }, true, ["sign"]); });
+  var d127p = await code(function () { return subtle.deriveKey(pbkdf2Alg, pbkdf2, { name: "HMAC", hash: "SHA-256", length: 127 }, true, ["sign"]); });
+  check("deriveKey HKDF / PBKDF2 to a 127-bit HMAC key is webcrypto/operation from the KDF (" + d127h + ", " + d127p + ")",
+    d127h === "webcrypto/operation" && d127p === "webcrypto/operation");
+  var d0 = await code(function () { return subtle.deriveKey(hkdfAlg, hkdf, { name: "HMAC", hash: "SHA-256", length: 0 }, true, ["sign"]); });
+  check("deriveKey to a 0-bit HMAC key is webcrypto/syntax (" + d0 + ")", d0 === "webcrypto/syntax");
+  var d120 = await subtle.deriveKey(hkdfAlg, hkdf, { name: "HMAC", hash: "SHA-256", length: 120 }, true, ["sign"]);
+  var hkdfN = await platform.importKey("raw", ikm, "HKDF", false, ["deriveKey"]);
+  var d120N = await platform.deriveKey(hkdfAlg, hkdfN, { name: "HMAC", hash: "SHA-256", length: 120 }, true, ["sign"]);
+  check("deriveKey HKDF to a 120-bit HMAC key matches the platform",
+    Buffer.from(await subtle.exportKey("raw", d120)).equals(Buffer.from(await platform.exportKey("raw", d120N))));
+}
+
+/* W3C importKey jwk steps for every algorithm: a `use` other than the algorithm's ("sig" or "enc"), a
+   `key_ops` that is malformed or does not hold every requested usage, and `ext: false` with
+   `extractable` true are each webcrypto/data. */
+async function testJwkUseKeyOpsExt() {
+  var k16 = Buffer.alloc(16, 1).toString("base64url");
+  var ed = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  var x = await subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
+  var ec = await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  var oaep = await subtle.generateKey({ name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["encrypt", "decrypt"]);
+  var mldsa = await subtle.generateKey({ name: "ML-DSA-44" }, true, ["sign", "verify"]);
+  var mlkem = await subtle.generateKey({ name: "ML-KEM-768" }, true, ["encapsulateBits", "decapsulateBits"]);
+  function strip(j) { var o = Object.assign({}, j); delete o.key_ops; delete o.ext; delete o.use; return o; }
+  var cases = [
+    { alg: { name: "HMAC", hash: "SHA-256" }, jwk: { kty: "oct", k: k16 }, usages: ["sign"], use: "sig" },
+    { alg: { name: "KMAC128" }, jwk: { kty: "oct", k: k16 }, usages: ["sign"], use: "sig" },
+    { alg: { name: "KMAC256" }, jwk: { kty: "oct", k: k16 }, usages: ["verify"], use: "sig" },
+    { alg: { name: "AES-GCM" }, jwk: { kty: "oct", k: k16 }, usages: ["encrypt"], use: "enc" },
+    { alg: { name: "AES-CBC" }, jwk: { kty: "oct", k: k16 }, usages: ["decrypt"], use: "enc" },
+    { alg: { name: "AES-CTR" }, jwk: { kty: "oct", k: k16 }, usages: ["encrypt"], use: "enc" },
+    { alg: { name: "AES-KW" }, jwk: { kty: "oct", k: k16 }, usages: ["wrapKey"], use: "enc" },
+    { alg: { name: "Ed25519" }, jwk: strip(await subtle.exportKey("jwk", ed.privateKey)), usages: ["sign"], use: "sig" },
+    { alg: { name: "X25519" }, jwk: strip(await subtle.exportKey("jwk", x.privateKey)), usages: ["deriveBits"], use: "enc" },
+    { alg: { name: "ECDSA", namedCurve: "P-256" }, jwk: strip(await subtle.exportKey("jwk", ec.publicKey)), usages: ["verify"], use: "sig" },
+    { alg: { name: "RSA-OAEP", hash: "SHA-256" }, jwk: strip(await subtle.exportKey("jwk", oaep.publicKey)), usages: ["encrypt"], use: "enc" },
+    { alg: { name: "ML-DSA-44" }, jwk: strip(await subtle.exportKey("jwk", mldsa.privateKey)), usages: ["sign"], use: "sig" },
+    { alg: { name: "ML-KEM-768" }, jwk: strip(await subtle.exportKey("jwk", mlkem.publicKey)), usages: ["encapsulateBits"], use: "enc" },
+  ];
+  function importer(c) {
+    return function imp(extra, extractable) {
+      var j = Object.assign({}, c.jwk, extra);
+      return function () { return subtle.importKey("jwk", j, c.alg, extractable === undefined ? true : extractable, c.usages); };
+    };
+  }
+  for (var c of cases) {
+    var label = "importKey jwk " + c.alg.name + ": ";
+    var imp = importer(c);
+    var other = c.use === "sig" ? "enc" : "sig";
+    var verdicts = {
+      wrongUse: await code(imp({ use: other })),
+      nonStringUse: await code(imp({ use: 1 })),
+      missingOp: await code(imp({ key_ops: [c.usages[0] === "verify" ? "sign" : "verify"] })),
+      dupOp: await code(imp({ key_ops: [c.usages[0], c.usages[0]] })),
+      notArrayOps: await code(imp({ key_ops: c.usages[0] })),
+      nonStringOp: await code(imp({ key_ops: [c.usages[0], 5] })),
+      extFalse: await code(imp({ ext: false })),
+      extNotBool: await code(imp({ ext: "true" })),
+    };
+    for (var v in verdicts) {
+      check(label + v + " is webcrypto/data (" + verdicts[v] + ")", verdicts[v] === "webcrypto/data");
+    }
+    var ok = {
+      rightUse: await code(imp({ use: c.use })),
+      superset: await code(imp({ key_ops: c.usages.concat(["unknownOp"]) })),
+      extFalseNotExtractable: await code(imp({ ext: false }, false)),
+      extTrue: await code(imp({ ext: true })),
+    };
+    for (var o in ok) check(label + o + " imports (" + ok[o] + ")", ok[o] === "NO-THROW");
+  }
+  // W3C checks `use` only when usages is non-empty, so a public key imported with no usage keeps a `use`
+  // naming the other class, as the platform's WebCrypto does.
+  var pubCases = [
+    [{ name: "ECDSA", namedCurve: "P-256" }, ec.publicKey, "enc"],
+    [{ name: "Ed25519" }, ed.publicKey, "enc"],
+    [{ name: "X25519" }, x.publicKey, "sig"],
+    [{ name: "RSA-OAEP", hash: "SHA-256" }, oaep.publicKey, "sig"],
+    [{ name: "ML-DSA-44" }, mldsa.publicKey, "enc"],
+    [{ name: "ML-KEM-768" }, mlkem.publicKey, "sig"],
+  ];
+  for (var pc of pubCases) {
+    var wj = Object.assign(strip(await subtle.exportKey("jwk", pc[1])), { use: pc[2] });
+    var noUsage = await code(function () { return subtle.importKey("jwk", wj, pc[0], true, []); });
+    check("importKey jwk " + pc[0].name + ": a public key with use " + pc[2] + " and no usage imports (" + noUsage + ")", noUsage === "NO-THROW");
+  }
+  // The platform's WebCrypto refuses the same three for the algorithms it shares.
+  var platform = globalThis.crypto.subtle;
+  var pj = { kty: "oct", k: k16 };
+  var nUse = await code(function () { return platform.importKey("jwk", Object.assign({}, pj, { use: "enc" }), { name: "HMAC", hash: "SHA-256" }, true, ["sign"]); });
+  var pUse = await code(function () { return subtle.importKey("jwk", Object.assign({}, pj, { use: "enc" }), { name: "HMAC", hash: "SHA-256" }, true, ["sign"]); });
+  check("an HMAC JWK with use enc is refused here and by the platform (" + pUse + ")", nUse !== "NO-THROW" && pUse === "webcrypto/data");
+}
+
+/* A caller's `key_ops` or usage list longer than the cap is refused on its length, before any member is
+   read or copied. Two measurements: a Proxy over an array counts the member reads, and a sparse array
+   of length 2^32-1 times the refusal (a copy that walks it runs four billion own-property reads). */
+function _countingList(target) {
+  var reads = { n: 0 };
+  function isIndex(k) { return typeof k === "string" && k !== "" && String(Number(k)) === k; }
+  var list = new Proxy(target, {
+    get: function (t, k, r) { if (isIndex(k)) reads.n++; return Reflect.get(t, k, r); },
+    getOwnPropertyDescriptor: function (t, k) { if (isIndex(k)) reads.n++; return Reflect.getOwnPropertyDescriptor(t, k); },
+  });
+  return { list: list, reads: reads };
+}
+function _hugeSparse() { var a = []; a.length = 4294967295; return a; }
+async function _timed(fn) {
+  var t0 = process.hrtime.bigint();
+  var c = await code(fn);
+  return { code: c, ms: Number(process.hrtime.bigint() - t0) / 1e6 };
+}
+
+async function testUsageListsCappedBeforeCopy() {
+  var ec = await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  var pubJwk = await subtle.exportKey("jwk", ec.publicKey);
+  delete pubJwk.key_ops; delete pubJwk.ext;
+  var ecdsa = { name: "ECDSA", namedCurve: "P-256" };
+  var k16 = Buffer.alloc(16, 1).toString("base64url");
+
+  var ops33 = ["verify"];
+  for (var i = 1; i < 33; i++) ops33.push("op" + i);
+  var keyOpsProxy = _countingList(ops33.slice());
+  var c1 = await code(function () { return subtle.importKey("jwk", Object.assign({}, pubJwk, { key_ops: keyOpsProxy.list }), ecdsa, true, ["verify"]); });
+  check("importKey jwk: a 33-member key_ops is webcrypto/data (" + c1 + ")", c1 === "webcrypto/data");
+  check("importKey jwk: a 33-member key_ops is refused before any member is read (" + keyOpsProxy.reads.n + " reads)", keyOpsProxy.reads.n === 0);
+  var t1 = await _timed(function () { return subtle.importKey("jwk", Object.assign({}, pubJwk, { key_ops: _hugeSparse() }), ecdsa, true, ["verify"]); });
+  check("importKey jwk: a key_ops of length 2^32-1 is webcrypto/data in under a second (" + t1.code + ", " + t1.ms + " ms)",
+    t1.code === "webcrypto/data" && t1.ms < 1000);
+  var ops32 = ops33.slice(0, 32);
+  check("CONTROL importKey jwk: a 32-member key_ops holding the usage imports",
+    (await code(function () { return subtle.importKey("jwk", Object.assign({}, pubJwk, { key_ops: ops32 }), ecdsa, true, ["verify"]); })) === "NO-THROW");
+
+  var use33 = [];
+  for (var u = 0; u < 33; u++) use33.push("verify");
+  var useProxy = _countingList(use33.slice());
+  var c2 = await code(function () { return subtle.importKey("jwk", pubJwk, ecdsa, true, useProxy.list); });
+  check("importKey: a 33-member keyUsages is webcrypto/syntax (" + c2 + ")", c2 === "webcrypto/syntax");
+  check("importKey: a 33-member keyUsages is refused before any member is read (" + useProxy.reads.n + " reads)", useProxy.reads.n === 0);
+  var t2 = await _timed(function () { return subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, true, _hugeSparse()); });
+  check("generateKey: a keyUsages of length 2^32-1 is webcrypto/syntax in under a second (" + t2.code + ", " + t2.ms + " ms)",
+    t2.code === "webcrypto/syntax" && t2.ms < 1000);
+  var t3 = await _timed(function () { return subtle.importKey("raw", Buffer.from(k16, "base64url"), "AES-GCM", true, _hugeSparse()); });
+  check("importKey raw: a keyUsages of length 2^32-1 is webcrypto/syntax in under a second (" + t3.code + ", " + t3.ms + " ms)",
+    t3.code === "webcrypto/syntax" && t3.ms < 1000);
+  var t4 = await _timed(async function () {
+    return pki.webcrypto.subtle.importKey("raw-public", Buffer.from(await subtle.exportKey("raw", ec.publicKey)), ecdsa, true, _hugeSparse());
+  });
+  check("importKey raw-public: a keyUsages of length 2^32-1 is webcrypto/syntax in under a second (" + t4.code + ", " + t4.ms + " ms)",
+    t4.code === "webcrypto/syntax" && t4.ms < 1000);
+  var ctorProxy = _countingList(use33.slice());
+  var c5 = await code(async function () { return new pki.webcrypto.CryptoKey("public", true, ecdsa, ctorProxy.list, undefined); });
+  check("new CryptoKey: a 33-member usages is webcrypto/syntax before any member is read (" + c5 + ", " + ctorProxy.reads.n + " reads)",
+    c5 === "webcrypto/syntax" && ctorProxy.reads.n === 0);
+  var use32 = use33.slice(0, 32);
+  check("CONTROL importKey: a 32-member keyUsages imports",
+    (await code(function () { return subtle.importKey("jwk", pubJwk, ecdsa, true, use32); })) === "NO-THROW");
+  // wrapKey and unwrapKey run with a wrapping key that already holds the most usages a list may hold.
+  var kw32 = [];
+  for (var w = 0; w < 16; w++) { kw32.push("wrapKey"); kw32.push("unwrapKey"); }
+  var gcmWrap = await subtle.importKey("raw", Buffer.alloc(32, 4), "AES-GCM", false, kw32);
+  var hmacInner = await subtle.importKey("raw", Buffer.alloc(32, 5), { name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
+  var wrapIv = Buffer.alloc(12, 6);
+  var wrapped = await subtle.wrapKey("raw", hmacInner, gcmWrap, { name: "AES-GCM", iv: wrapIv });
+  var unwrapped = await subtle.unwrapKey("raw", wrapped, gcmWrap, { name: "AES-GCM", iv: wrapIv }, { name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
+  check("wrapKey and unwrapKey run under a wrapping key holding 32 usages",
+    Buffer.from(await subtle.exportKey("raw", unwrapped)).equals(Buffer.alloc(32, 5)));
+  // A list whose length is not a non-negative integer, or whose length read throws, is a typed refusal.
+  function lying(len) {
+    return new Proxy(["verify"], { get: function (t, k, r) {
+      if (k === "length") { if (len === "throw") throw new Error("length read"); return len; }
+      return Reflect.get(t, k, r);
+    } });
+  }
+  var lies = [-1, "3", 1.5, Math.pow(2, 53), "throw"];
+  for (var li = 0; li < lies.length; li++) {
+    var lj = await code(function () { return subtle.importKey("jwk", Object.assign({}, pubJwk, { key_ops: lying(lies[li]) }), ecdsa, true, ["verify"]); });
+    check("importKey jwk: a key_ops whose length is " + String(lies[li]) + " is webcrypto/data (" + lj + ")", lj === "webcrypto/data");
+    var lu = await code(function () { return subtle.importKey("jwk", pubJwk, ecdsa, true, lying(lies[li])); });
+    check("importKey: a keyUsages whose length is " + String(lies[li]) + " is webcrypto/syntax (" + lu + ")", lu === "webcrypto/syntax");
+    var lg = await code(function () { return subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, true, lying(lies[li])); });
+    check("generateKey: a keyUsages whose length is " + String(lies[li]) + " is webcrypto/syntax (" + lg + ")", lg === "webcrypto/syntax");
+    var lc = await code(async function () { return new pki.webcrypto.CryptoKey("public", true, ecdsa, lying(lies[li]), undefined); });
+    check("new CryptoKey: a usages whose length is " + String(lies[li]) + " is webcrypto/syntax (" + lc + ")", lc === "webcrypto/syntax");
+  }
+}
+
+/* The engine reads the SubjectPublicKeyInfo of a public key it made whether or not that key is
+   extractable, and refuses a private key and a key it did not make. */
+async function testPublicSpkiOfNonExtractableKey() {
+  var engine = require("../../lib/webcrypto");
+  var kinds = [
+    [{ name: "ECDSA", namedCurve: "P-256" }, ["sign", "verify"]],
+    [{ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, ["sign", "verify"]],
+    [{ name: "Ed25519" }, ["sign", "verify"]],
+    [{ name: "ML-DSA-65" }, ["sign", "verify"]],
+  ];
+  for (var k of kinds) {
+    var kp = await subtle.generateKey(k[0], true, k[1]);
+    var spki = Buffer.from(await subtle.exportKey("spki", kp.publicKey));
+    var jwk = await subtle.exportKey("jwk", kp.publicKey);
+    jwk.ext = false;
+    var locked = await subtle.importKey("jwk", jwk, k[0], false, []);
+    check("publicSpki of a non-extractable " + k[0].name + " public key equals its SubjectPublicKeyInfo",
+      locked.extractable === false && Buffer.from(engine.publicSpki(locked)).equals(spki));
+    check("publicSpki refuses a " + k[0].name + " private key",
+      (await code(async function () { return engine.publicSpki(kp.privateKey); })) === "webcrypto/invalid-access");
+  }
+  check("publicSpki refuses an object this engine did not make",
+    (await code(async function () { return engine.publicSpki({ type: "public", extractable: true, algorithm: { name: "Ed25519" }, usages: [] }); })) === "webcrypto/invalid-access");
+}
+
+/* The jwk export carries key_ops (the key's usages) and ext, and an HMAC or AES key carries the JWA alg
+   its import checks, member for member with the platform's WebCrypto. */
+async function testJwkSecretAlgAndExportMembers() {
+  var platform = globalThis.crypto.subtle;
+  var k16 = Buffer.alloc(16, 1).toString("base64url");
+  var k32 = Buffer.alloc(32, 2).toString("base64url");
+  var rows = [
+    [{ name: "HMAC", hash: "SHA-1" }, k16, ["sign", "verify"], "HS1"],
+    [{ name: "HMAC", hash: "SHA-256" }, k16, ["sign"], "HS256"],
+    [{ name: "HMAC", hash: "SHA-384" }, k16, ["verify"], "HS384"],
+    [{ name: "HMAC", hash: "SHA-512" }, k32, ["sign"], "HS512"],
+    [{ name: "HMAC", hash: "SHA3-256" }, k16, ["sign"], undefined],
+    [{ name: "AES-GCM" }, k16, ["encrypt", "decrypt"], "A128GCM"],
+    [{ name: "AES-GCM" }, k32, ["encrypt"], "A256GCM"],
+    [{ name: "AES-CBC" }, k16, ["decrypt"], "A128CBC"],
+    [{ name: "AES-CTR" }, k32, ["encrypt"], "A256CTR"],
+    [{ name: "AES-KW" }, k16, ["wrapKey", "unwrapKey"], "A128KW"],
+    [{ name: "KMAC128" }, k16, ["sign"], "K128"],
+    [{ name: "KMAC256" }, k32, ["verify"], "K256"],
+  ];
+  for (var r of rows) {
+    var label = r[0].name + (r[0].hash ? "/" + r[0].hash : "") + " " + (Buffer.from(r[1], "base64url").length * 8);
+    var pk = await subtle.importKey("jwk", { kty: "oct", k: r[1] }, r[0], true, r[2]);
+    var pj = await subtle.exportKey("jwk", pk);
+    check("exportKey jwk " + label + " carries alg " + r[3] + ", key_ops and ext (" + JSON.stringify(pj) + ")",
+      pj.alg === r[3] && JSON.stringify(pj.key_ops) === JSON.stringify(r[2]) && pj.ext === true && pj.kty === "oct" && pj.k === r[1]);
+    // KMAC and SHA-3 are left out of the platform comparison: Node prints an experimental-feature
+    // warning for each.
+    var nj = null;
+    if (r[0].name.indexOf("KMAC") !== 0 && !(r[0].hash && r[0].hash.indexOf("SHA3") === 0)) try { nj = await platform.exportKey("jwk", await platform.importKey("jwk", { kty: "oct", k: r[1] }, r[0], true, r[2])); } catch (_e) { nj = null; }
+    if (nj !== null) {
+      check("and the same members as the platform's export",
+        JSON.stringify(Object.keys(pj).sort()) === JSON.stringify(Object.keys(nj).sort()) && pj.alg === nj.alg &&
+        JSON.stringify(pj.key_ops) === JSON.stringify(nj.key_ops) && pj.ext === nj.ext);
+    }
+    var back = await code(function () { return subtle.importKey("jwk", pj, r[0], true, r[2]); });
+    check("and imports back (" + back + ")", back === "NO-THROW");
+    if (r[3] !== undefined) {
+      var wrongAlg = r[3] === "HS256" ? "HS384" : r[3] === "A128GCM" ? "A256GCM" : r[3] === "K128" ? "K256" : "HS256";
+      var bad = await code(function () { return subtle.importKey("jwk", { kty: "oct", k: r[1], alg: wrongAlg }, r[0], true, r[2]); });
+      check("importKey jwk " + label + " with alg " + wrongAlg + " is webcrypto/data (" + bad + ")", bad === "webcrypto/data");
+    }
+  }
+  // An asymmetric export carries the key's own usages and ext as well.
+  var ed = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  var edPriv = await subtle.exportKey("jwk", ed.privateKey);
+  var edPub = await subtle.exportKey("jwk", ed.publicKey);
+  check("exportKey jwk Ed25519 carries key_ops and ext on both halves",
+    JSON.stringify(edPriv.key_ops) === "[\"sign\"]" && edPriv.ext === true &&
+    JSON.stringify(edPub.key_ops) === "[\"verify\"]" && edPub.ext === true);
+  // The exported key_ops is a copy: changing it leaves the key's usages as they were.
+  edPriv.key_ops.push("verify");
+  check("and the exported key_ops is not the key's usage list", ed.privateKey.usages.length === 1);
+}
+
+/* A key holds each usage once, in the order the platform's WebCrypto lists them, whatever order and
+   repetition the caller's list had. A repeated usage copied into the JWK key_ops is refused when the
+   JWK is imported again (RFC 7517 sec. 4.3). */
+async function testUsagesDedupedInPlatformOrder() {
+  var platform = globalThis.crypto.subtle;
+  var raw16 = Buffer.alloc(16, 9);
+  var rows = [
+    ["generateKey AES-GCM", function (s) { return s.generateKey({ name: "AES-GCM", length: 128 }, true, ["encrypt", "encrypt"]); }],
+    ["generateKey AES-CBC", function (s) { return s.generateKey({ name: "AES-CBC", length: 128 }, true, ["unwrapKey", "decrypt", "wrapKey", "encrypt", "decrypt"]); }],
+    ["importKey raw AES-KW", function (s) { return s.importKey("raw", raw16, { name: "AES-KW" }, true, ["unwrapKey", "wrapKey", "unwrapKey"]); }],
+    ["importKey raw HMAC", function (s) { return s.importKey("raw", raw16, { name: "HMAC", hash: "SHA-256" }, true, ["verify", "sign", "verify"]); }],
+    ["importKey jwk AES-GCM", function (s) { return s.importKey("jwk", { kty: "oct", k: raw16.toString("base64url") }, { name: "AES-GCM" }, true, ["decrypt", "encrypt", "decrypt"]); }],
+    ["generateKey RSA-OAEP", function (s) { return s.generateKey({ name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["unwrapKey", "wrapKey", "decrypt", "wrapKey"]); }],
+    ["generateKey ECDH", function (s) { return s.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits", "deriveKey", "deriveBits"]); }],
+    ["generateKey Ed25519", function (s) { return s.generateKey({ name: "Ed25519" }, true, ["verify", "sign", "verify", "sign"]); }],
+    ["generateKey ML-KEM-768", function (s) { return s.generateKey({ name: "ML-KEM-768" }, true, ["decapsulateBits", "encapsulateKey", "decapsulateKey", "encapsulateBits", "encapsulateKey"]); }],
+  ];
+  function halves(k) { return k.privateKey ? [k.privateKey, k.publicKey] : [k]; }
+  for (var r of rows) {
+    var ours = halves(await r[1](subtle)), theirs = halves(await r[1](platform));
+    for (var h = 0; h < ours.length; h++) {
+      check(r[0] + " " + ours[h].type + " holds the usages the platform's key holds, in its order (" +
+        JSON.stringify(ours[h].usages) + " vs " + JSON.stringify(theirs[h].usages) + ")",
+        JSON.stringify(ours[h].usages) === JSON.stringify(theirs[h].usages));
+      if (ours[h].type === "public" && ours[h].usages.length === 0) continue;
+      var j = await subtle.exportKey("jwk", ours[h]);
+      check(r[0] + " " + ours[h].type + " exports a key_ops naming each usage once (" + JSON.stringify(j.key_ops) + ")",
+        JSON.stringify(j.key_ops) === JSON.stringify(theirs[h].usages));
+      var back = await code(function () { return subtle.importKey("jwk", j, ours[h].algorithm, true, ours[h].usages); });
+      check("and that JWK imports again (" + back + ")", back === "NO-THROW");
+    }
+  }
+  var direct = new pki.webcrypto.CryptoKey("secret", true, { name: "AES-GCM" }, ["decrypt", "encrypt", "decrypt"], null);
+  check("the CryptoKey constructor holds each usage once, in the platform's order (" + JSON.stringify(direct.usages) + ")",
+    JSON.stringify(direct.usages) === "[\"encrypt\",\"decrypt\"]");
+}
+
+// An asymmetric JWK carries the alg the W3C export steps write for its algorithm and hash (RSA-OAEP,
+// RSA-PSS, RSASSA-PKCS1-v1_5, Ed25519, Ed448; WICG for ML-DSA and ML-KEM), and none for ECDSA, ECDH or
+// X25519. An import refuses a JWK whose alg names another algorithm, hash or curve with webcrypto/data.
+// Each verdict is compared against node's WebCrypto for the same call.
+async function testAsymmetricJwkAlg() {
+  var nodeSubtle = globalThis.crypto.subtle;
+  var e65537 = new Uint8Array([1, 0, 1]);
+  var gens = [
+    [{ name: "RSA-OAEP", modulusLength: 2048, publicExponent: e65537, hash: "SHA-1" }, ["encrypt", "decrypt"], "RSA-OAEP"],
+    [{ name: "RSA-OAEP", modulusLength: 2048, publicExponent: e65537, hash: "SHA-256" }, ["encrypt", "decrypt"], "RSA-OAEP-256"],
+    [{ name: "RSA-OAEP", modulusLength: 2048, publicExponent: e65537, hash: "SHA-512" }, ["encrypt", "decrypt"], "RSA-OAEP-512"],
+    [{ name: "RSA-PSS", modulusLength: 2048, publicExponent: e65537, hash: "SHA-384" }, ["sign", "verify"], "PS384"],
+    [{ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: e65537, hash: "SHA-256" }, ["sign", "verify"], "RS256"],
+    [{ name: "Ed25519" }, ["sign", "verify"], "Ed25519"],
+    [{ name: "ECDSA", namedCurve: "P-384" }, ["sign", "verify"], undefined],
+    [{ name: "ECDH", namedCurve: "P-256" }, ["deriveBits"], undefined],
+    [{ name: "X25519" }, ["deriveBits"], undefined],
+    [{ name: "ML-DSA-65" }, ["sign", "verify"], "ML-DSA-65"],
+    [{ name: "ML-KEM-768" }, ["encapsulateBits", "decapsulateBits"], "ML-KEM-768"],
+  ];
+  for (var g = 0; g < gens.length; g++) {
+    var kp = await subtle.generateKey(gens[g][0], true, gens[g][1]);
+    var pub = await subtle.exportKey("jwk", kp.publicKey);
+    var priv = await subtle.exportKey("jwk", kp.privateKey);
+    var theirs = (await nodeSubtle.exportKey("jwk", (await nodeSubtle.generateKey(gens[g][0], true, gens[g][1])).publicKey)).alg;
+    var label = gens[g][0].name + (gens[g][0].hash ? " " + gens[g][0].hash : "");
+    check("AJ-exp. a " + label + " JWK carries alg " + gens[g][2] + " on both halves, as node's does (" +
+      pub.alg + ", " + priv.alg + ", node " + theirs + ")", pub.alg === gens[g][2] && priv.alg === gens[g][2] && theirs === gens[g][2]);
+  }
+  async function both(label, jwk, alg, usages, want) {
+    var ours = await code(function () { return subtle.importKey("jwk", jwk, alg, true, usages); });
+    var node = await nodeSubtle.importKey("jwk", jwk, alg, true, usages).then(function () { return "NO-THROW"; }, function (e) { return e.name; });
+    check("AJ-imp. " + label + " (" + ours + ", node " + node + ")", ours === want && node === (want === "NO-THROW" ? "NO-THROW" : "DataError"));
+  }
+  var oaep = await nodeSubtle.generateKey(gens[1][0], true, ["encrypt", "decrypt"]);
+  var oj = await nodeSubtle.exportKey("jwk", oaep.publicKey);
+  var oaepAlg = { name: "RSA-OAEP", hash: "SHA-256" };
+  await both("an RSA-OAEP SHA-256 JWK labeled PS256 is refused", Object.assign({}, oj, { alg: "PS256" }), oaepAlg, ["encrypt"], "webcrypto/data");
+  await both("an RSA-OAEP SHA-256 JWK labeled RSA-OAEP (SHA-1) is refused", Object.assign({}, oj, { alg: "RSA-OAEP" }), oaepAlg, ["encrypt"], "webcrypto/data");
+  await both("an RSA-OAEP SHA-256 JWK labeled RSA-OAEP-256 is accepted", Object.assign({}, oj, { alg: "RSA-OAEP-256" }), oaepAlg, ["encrypt"], "NO-THROW");
+  var pss = await nodeSubtle.generateKey(gens[3][0], true, ["sign", "verify"]);
+  var pj = await nodeSubtle.exportKey("jwk", pss.publicKey);
+  await both("an RSA-PSS SHA-384 JWK labeled PS256 is refused", Object.assign({}, pj, { alg: "PS256" }), { name: "RSA-PSS", hash: "SHA-384" }, ["verify"], "webcrypto/data");
+  await both("an RSA-PSS SHA-384 JWK labeled PS384 is refused under RSASSA-PKCS1-v1_5 SHA-384", Object.assign({}, pj, { alg: "PS384" }),
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-384" }, ["verify"], "webcrypto/data");
+  var ed = await nodeSubtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  var ej = await nodeSubtle.exportKey("jwk", ed.publicKey);
+  await both("an Ed25519 JWK labeled ES256 is refused", Object.assign({}, ej, { alg: "ES256" }), { name: "Ed25519" }, ["verify"], "webcrypto/data");
+  await both("an Ed25519 JWK labeled EdDSA is accepted", Object.assign({}, ej, { alg: "EdDSA" }), { name: "Ed25519" }, ["verify"], "NO-THROW");
+  var ec = await nodeSubtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  var cj = await nodeSubtle.exportKey("jwk", ec.publicKey);
+  var p256 = { name: "ECDSA", namedCurve: "P-256" };
+  await both("a P-256 ECDSA JWK labeled ES384 is refused", Object.assign({}, cj, { alg: "ES384" }), p256, ["verify"], "webcrypto/data");
+  await both("a P-256 ECDSA JWK labeled RS256 is refused", Object.assign({}, cj, { alg: "RS256" }), p256, ["verify"], "webcrypto/data");
+  await both("a P-256 ECDSA JWK labeled ES256 is accepted", Object.assign({}, cj, { alg: "ES256" }), p256, ["verify"], "NO-THROW");
+  var kem = await nodeSubtle.generateKey({ name: "ML-KEM-768" }, true, ["encapsulateBits", "decapsulateBits"]);
+  var kj = await nodeSubtle.exportKey("jwk", kem.publicKey);
+  await both("an ML-KEM-768 JWK labeled ML-KEM-512 is refused", Object.assign({}, kj, { alg: "ML-KEM-512" }), { name: "ML-KEM-768" }, ["encapsulateBits"], "webcrypto/data");
+}
+
+// A JWK alg is held to the algorithm the import resolves: for ECDSA named without a namedCurve that is
+// the curve the JWK crv carries, and for RSA the hash the import records, read once. Node's WebCrypto
+// takes the hash and name spellings below, and requires namedCurve for ECDSA.
+async function testAsymmetricJwkAlgAgainstResolvedAlgorithm() {
+  var nodeSubtle = globalThis.crypto.subtle;
+  var curves = [["P-256", "ES256"], ["P-384", "ES384"], ["P-521", "ES512"]];
+  var p256Jwk;
+  for (var c = 0; c < curves.length; c++) {
+    var kp = await subtle.generateKey({ name: "ECDSA", namedCurve: curves[c][0] }, true, ["sign", "verify"]);
+    var pubJ = Object.assign({}, await subtle.exportKey("jwk", kp.publicKey), { alg: curves[c][1] });
+    var privJ = Object.assign({}, await subtle.exportKey("jwk", kp.privateKey), { alg: curves[c][1] });
+    if (c === 0) p256Jwk = pubJ;
+    var shapes = [["{ name: \"ECDSA\" }", { name: "ECDSA" }], ["\"ECDSA\"", "ECDSA"], ["{ name: \"ecdsa\" }", { name: "ecdsa" }]];
+    for (var s = 0; s < shapes.length; s++) {
+      var gotPub = null, gotPriv = null;
+      var cp = await code(function () { return subtle.importKey("jwk", pubJ, shapes[s][1], true, ["verify"]).then(function (k) { gotPub = k; }); });
+      var cv = await code(function () { return subtle.importKey("jwk", privJ, shapes[s][1], true, ["sign"]).then(function (k) { gotPriv = k; }); });
+      check("AJR-ec. a " + curves[c][0] + " JWK labeled " + curves[c][1] + " imports under " + shapes[s][0] + " on the curve its crv names (" +
+        cp + ", " + cv + ")", cp === "NO-THROW" && cv === "NO-THROW" &&
+        gotPub.algorithm.namedCurve === curves[c][0] && gotPriv.algorithm.namedCurve === curves[c][0]);
+    }
+    var withCurve = await code(function () { return subtle.importKey("jwk", pubJ, { name: "ECDSA", namedCurve: curves[c][0] }, true, ["verify"]); });
+    var nodeWithCurve = await nodeSubtle.importKey("jwk", pubJ, { name: "ECDSA", namedCurve: curves[c][0] }, true, ["verify"])
+      .then(function () { return "NO-THROW"; }, function (e) { return e.name; });
+    check("CONTROL AJR-ec. and under its namedCurve, as node's does (" + withCurve + ", node " + nodeWithCurve + ")",
+      withCurve === "NO-THROW" && nodeWithCurve === "NO-THROW");
+  }
+  var wrongLabel = Object.assign({}, p256Jwk, { alg: "ES384" });
+  check("AJR-ec. a P-256 JWK labeled ES384 is refused under { name: \"ECDSA\" }",
+    (await code(function () { return subtle.importKey("jwk", wrongLabel, { name: "ECDSA" }, true, ["verify"]); })) === "webcrypto/data");
+  check("AJR-ec. a P-256 JWK labeled RS256 is refused under \"ECDSA\"",
+    (await code(function () { return subtle.importKey("jwk", Object.assign({}, p256Jwk, { alg: "RS256" }), "ECDSA", true, ["verify"]); })) === "webcrypto/data");
+  check("AJR-ec. a P-256 JWK labeled ES256 is refused under namedCurve P-384",
+    (await code(function () { return subtle.importKey("jwk", p256Jwk, { name: "ECDSA", namedCurve: "P-384" }, true, ["verify"]); })) === "webcrypto/data");
+  check("AJR-ec. a P-256 JWK labeled ES384 is refused under namedCurve P-384",
+    (await code(function () { return subtle.importKey("jwk", wrongLabel, { name: "ECDSA", namedCurve: "P-384" }, true, ["verify"]); })) === "webcrypto/data");
+
+  var e65537 = new Uint8Array([1, 0, 1]);
+  var pss = await subtle.generateKey({ name: "RSA-PSS", modulusLength: 2048, publicExponent: e65537, hash: "SHA-384" }, true, ["sign", "verify"]);
+  var pj = await subtle.exportKey("jwk", pss.publicKey);
+  var hashShapes = [["\"SHA-384\"", "SHA-384"], ["\"sha-384\"", "sha-384"], ["{ name: \"SHA-384\" }", { name: "SHA-384" }]];
+  for (var h = 0; h < hashShapes.length; h++) {
+    var alg = { name: "RSA-PSS", hash: hashShapes[h][1] };
+    var ours = await code(function () { return subtle.importKey("jwk", pj, alg, true, ["verify"]); });
+    var node = await nodeSubtle.importKey("jwk", pj, alg, true, ["verify"]).then(function () { return "NO-THROW"; }, function (e) { return e.name; });
+    check("AJR-rsa. a PS384 JWK imports under RSA-PSS hash " + hashShapes[h][0] + ", as node's does (" + ours + ", node " + node + ")",
+      ours === "NO-THROW" && node === "NO-THROW");
+  }
+  var reads = 0;
+  var shifting = { get name() { reads++; return reads === 1 ? "SHA-384" : "SHA-1"; } };
+  var gotShift = null;
+  var shift = await code(function () {
+    return subtle.importKey("jwk", pj, { name: "RSA-PSS", hash: shifting }, true, ["verify"]).then(function (k) { gotShift = k; });
+  });
+  check("AJR-rsa. a PS384 JWK is not recorded under a hash other than SHA-384 when the hash name answers differently " +
+    "on a later read (" + shift + (gotShift ? ", recorded " + gotShift.algorithm.hash.name : "") + ")",
+    shift === "webcrypto/data" || (gotShift !== null && gotShift.algorithm.hash.name === "SHA-384"));
+
+  var hmacJwk = { kty: "oct", k: Buffer.alloc(48, 7).toString("base64url"), alg: "HS384" };
+  var hmacReads = 0;
+  var hmacShifting = { get name() { hmacReads++; return hmacReads === 1 ? "SHA-384" : "SHA-1"; } };
+  var gotHmac = null;
+  var hmacShift = await code(function () {
+    return subtle.importKey("jwk", hmacJwk, { name: "HMAC", hash: hmacShifting }, true, ["sign"]).then(function (k) { gotHmac = k; });
+  });
+  check("AJR-hmac. an HS384 oct JWK is not recorded under a hash other than SHA-384 when the hash name answers " +
+    "differently on a later read (" + hmacShift + (gotHmac ? ", recorded " + gotHmac.algorithm.hash.name : "") + ")",
+    hmacShift === "webcrypto/data" || (gotHmac !== null && gotHmac.algorithm.hash.name === "SHA-384"));
+  var hmacOk = await code(function () { return subtle.importKey("jwk", hmacJwk, { name: "HMAC", hash: "SHA-384" }, true, ["sign"]); });
+  var hmacNode = await nodeSubtle.importKey("jwk", hmacJwk, { name: "HMAC", hash: "SHA-384" }, true, ["sign"])
+    .then(function () { return "NO-THROW"; }, function (e) { return e.name; });
+  check("CONTROL AJR-hmac. an HS384 oct JWK imports under HMAC SHA-384, as node's does (" + hmacOk + ", node " + hmacNode + ")",
+    hmacOk === "NO-THROW" && hmacNode === "NO-THROW");
+  check("AJR-hmac. an HS384 oct JWK is refused under HMAC SHA-256",
+    (await code(function () { return subtle.importKey("jwk", hmacJwk, { name: "HMAC", hash: "SHA-256" }, true, ["sign"]); })) === "webcrypto/data");
+
+  var genReads = 0;
+  var genShifting = { get name() { genReads++; return genReads === 1 ? "SHA-256" : "BOGUS"; } };
+  var gotGen = null;
+  var genShift = await code(function () {
+    return subtle.generateKey({ name: "HMAC", hash: genShifting }, true, ["sign"]).then(function (k) { gotGen = k; });
+  });
+  check("AJR-hmac. generateKey HMAC records the hash it sized the key by when the hash name answers differently " +
+    "on a later read (" + genShift + (gotGen ? ", recorded " + gotGen.algorithm.hash.name + " " + gotGen.algorithm.length : "") + ")",
+    genReads === 1 && gotGen !== null && gotGen.algorithm.hash.name === "SHA-256" && gotGen.algorithm.length === 512);
+  var drvReads = 0;
+  var drvShifting = { get name() { drvReads++; return drvReads === 1 ? "SHA-512" : "SHA-1"; } };
+  var hkdfBase = await subtle.importKey("raw", new Uint8Array(32), "HKDF", false, ["deriveKey"]);
+  var gotDrv = null;
+  var drvShift = await code(function () {
+    return subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: new Uint8Array(0) }, hkdfBase,
+      { name: "HMAC", hash: drvShifting }, true, ["sign"]).then(function (k) { gotDrv = k; });
+  });
+  check("AJR-hmac. deriveKey HMAC records the hash it sized the key by when the hash name answers differently " +
+    "on a later read (" + drvShift + (gotDrv ? ", recorded " + gotDrv.algorithm.hash.name + " " + gotDrv.algorithm.length : "") + ")",
+    drvReads === 1 && gotDrv !== null && gotDrv.algorithm.hash.name === "SHA-512" && gotDrv.algorithm.length === 1024);
+
+  var ed = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  var ej = await subtle.exportKey("jwk", ed.publicKey);
+  var edShapes = [["\"ed25519\" labeled EdDSA", "ed25519", "EdDSA"], ["{ name: \"ED25519\" } labeled Ed25519", { name: "ED25519" }, "Ed25519"]];
+  for (var d = 0; d < edShapes.length; d++) {
+    var edJ = Object.assign({}, ej, { alg: edShapes[d][2] });
+    var edOurs = await code(function () { return subtle.importKey("jwk", edJ, edShapes[d][1], true, ["verify"]); });
+    var edNode = await nodeSubtle.importKey("jwk", edJ, edShapes[d][1], true, ["verify"]).then(function () { return "NO-THROW"; }, function (e) { return e.name; });
+    check("AJR-ed. an Ed25519 JWK imports under " + edShapes[d][0] + ", as node's does (" + edOurs + ", node " + edNode + ")",
+      edOurs === "NO-THROW" && edNode === "NO-THROW");
+  }
+  check("AJR-ed. an Ed25519 JWK labeled Ed448 is refused under \"ed25519\"",
+    (await code(function () { return subtle.importKey("jwk", Object.assign({}, ej, { alg: "Ed448" }), "ed25519", true, ["verify"]); })) === "webcrypto/data");
+
+  var dsa = await subtle.generateKey({ name: "ML-DSA-65" }, true, ["sign", "verify"]);
+  var dj = await subtle.exportKey("jwk", dsa.publicKey);
+  var dOurs = await code(function () { return subtle.importKey("jwk", dj, "ml-dsa-65", true, ["verify"]); });
+  var dNode = await nodeSubtle.importKey("jwk", dj, "ml-dsa-65", true, ["verify"]).then(function () { return "NO-THROW"; }, function (e) { return e.name; });
+  check("AJR-pq. an ML-DSA-65 JWK imports under \"ml-dsa-65\", as node's does (" + dOurs + ", node " + dNode + ")",
+    dOurs === "NO-THROW" && dNode === "NO-THROW");
+  check("AJR-pq. an ML-DSA-65 JWK labeled ML-DSA-44 is refused under \"ml-dsa-65\"",
+    (await code(function () { return subtle.importKey("jwk", Object.assign({}, dj, { alg: "ML-DSA-44" }), "ml-dsa-65", true, ["verify"]); })) === "webcrypto/data");
+}
+
+/* A decoded oct JWK secret is cleared on every way out of the import, a refusal included. A short
+   base64url value decodes into node's shared Buffer pool, which any code in the process can read
+   through another pooled Buffer, so the probe scans the pool slab after each refusal. */
+async function testDecodedJwkSecretClearedOnRefusal() {
+  var secret = Buffer.alloc(16);
+  for (var i = 0; i < 16; i++) secret[i] = (i * 37 + 11) & 0xff;
+  var k = secret.toString("base64url");
+  // The last of 22 characters carries 2 bits of the key and 4 zero bits; setting one of those 4 spells
+  // the same 16 octets non-canonically.
+  var b64u = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  var nonCanonical = k.slice(0, -1) + b64u[b64u.indexOf(k[k.length - 1]) | 1];
+  function inPool() { var slab = Buffer.from("p"); return Buffer.from(slab.buffer).indexOf(secret) !== -1; }
+  var probe = Buffer.from(k, "base64url");
+  check("CONTROL the pool probe sees a decoded value left in the pool", inPool() === true);
+  probe.fill(0);
+  check("CONTROL and no longer sees it once cleared", inPool() === false);
+  var refusals = [
+    ["an alg that does not match", function () { return subtle.importKey("jwk", { kty: "oct", k: k, alg: "A256GCM" }, { name: "AES-GCM" }, true, ["encrypt"]); }],
+    ["an HMAC length that does not match", function () { return subtle.importKey("jwk", { kty: "oct", k: k }, { name: "HMAC", hash: "SHA-256", length: 512 }, true, ["sign"]); }],
+    ["an empty usage list", function () { return subtle.importKey("jwk", { kty: "oct", k: k }, { name: "AES-GCM" }, true, []); }],
+    ["a KMAC length that does not match", function () { return subtle.importKey("jwk", { kty: "oct", k: k }, { name: "KMAC128", length: 256 }, true, ["sign"]); }],
+    ["a non-canonical spelling of k", function () { return subtle.importKey("jwk", { kty: "oct", k: nonCanonical }, { name: "AES-GCM" }, true, ["encrypt"]); }],
+  ];
+  for (var r of refusals) {
+    var c = await code(r[1]);
+    check("importKey jwk oct refused for " + r[0] + " (" + c + ") leaves no copy of the secret in the Buffer pool",
+      c !== "NO-THROW" && inPool() === false);
+  }
+  var ok = await code(function () { return subtle.importKey("jwk", { kty: "oct", k: k }, { name: "AES-GCM" }, true, ["encrypt"]); });
+  check("CONTROL a successful import leaves no copy either (" + ok + ")", ok === "NO-THROW" && inPool() === false);
+}
+
+/* Runs in a child process, so the recorders are installed before the toolkit loads and the toolkit
+   captures the recording operations. Every buffer the random-octet draw, `Buffer.alloc`,
+   `Buffer.allocUnsafe` and `ArrayBuffer.prototype.slice` return while a verb runs is kept, and once the
+   verb has returned each one still holding the secret is counted, the value handed to the caller
+   excepted. */
+function secretCopyProbe() {
+  var c = require("node:crypto");
+  var recorded = [], on = false;
+  function rec(x) { if (on) recorded.push(x instanceof ArrayBuffer ? new Uint8Array(x) : x); return x; }
+  var rb = c.randomBytes;
+  c.randomBytes = function () { return rec(rb.apply(this, arguments)); };
+  var hk = c.hkdfSync, pb = c.pbkdf2;
+  c.hkdfSync = function () { return rec(hk.apply(this, arguments)); };
+  c.pbkdf2 = function (pw, salt, iter, len, digest, cb) {
+    return pb.call(this, pw, salt, iter, len, digest, function (err, out) { cb(err, out === undefined ? out : rec(out)); });
+  };
+  var al = Buffer.alloc, au = Buffer.allocUnsafe;
+  Buffer.alloc = function () { return rec(al.apply(this, arguments)); };
+  Buffer.allocUnsafe = function () { return rec(au.apply(this, arguments)); };
+  var sl = ArrayBuffer.prototype.slice;
+  Object.defineProperty(ArrayBuffer.prototype, "slice", { value: function () { return rec(sl.apply(this, arguments)); }, writable: true, configurable: true });
+  var pki = require(process.argv[1]);
+  var subtle = pki.webcrypto.subtle;
+  async function during(fn) { recorded.length = 0; on = true; try { return await fn(); } finally { on = false; } }
+  function leftovers(secret, kept) {
+    var n = 0;
+    for (var i = 0; i < recorded.length; i++) {
+      var v = recorded[i];
+      if (kept !== undefined && v.buffer === kept) continue;
+      if (Buffer.from(v.buffer, v.byteOffset, v.byteLength).indexOf(secret) !== -1) n++;
+    }
+    return n;
+  }
+  function errCode(e) { return (e && e.code) || String(e); }
+  return (async function () {
+    var out = {};
+    var gens = [["AES-GCM", { name: "AES-GCM", length: 256 }, ["encrypt"]], ["AES-KW", { name: "AES-KW", length: 128 }, ["wrapKey"]],
+      ["HMAC", { name: "HMAC", hash: "SHA-256" }, ["sign"]], ["KMAC128", { name: "KMAC128" }, ["sign"]],
+      ["KMAC256", { name: "KMAC256", length: 512 }, ["sign"]]];
+    for (var g of gens) {
+      var gk = await during(function () { return subtle.generateKey(g[1], true, g[2]); });
+      var draws = recorded.length;
+      var graw = Buffer.from(await subtle.exportKey("raw", gk));
+      out["generateKey " + g[0]] = { left: leftovers(graw), recorded: draws };
+    }
+    var plain = Buffer.alloc(48);
+    for (var i = 0; i < plain.length; i++) plain[i] = (i * 53 + 7) & 0xff;
+    var iv = Buffer.alloc(16, 1);
+    var modes = [["AES-GCM", { name: "AES-GCM", iv: iv.subarray(0, 12) }], ["AES-CBC", { name: "AES-CBC", iv: iv }],
+      ["AES-CTR", { name: "AES-CTR", counter: iv, length: 128 }]];
+    for (var m of modes) {
+      var key = await subtle.generateKey({ name: m[0], length: 256 }, true, ["encrypt", "decrypt"]);
+      var ct = await subtle.encrypt(m[1], key, plain);
+      var back = await during(function () { return subtle.decrypt(m[1], key, ct); });
+      out["decrypt " + m[0]] = { left: leftovers(plain, back), same: Buffer.from(back).equals(plain), recorded: recorded.length };
+    }
+    var notJson = Buffer.alloc(56, 0x20);
+    notJson.write("{\"kty\":\"oct\",\"k\":\"AAAAAAAAAAAAAAAAAAAAAA\" not JSON");
+    var kek = await subtle.generateKey({ name: "AES-KW", length: 256 }, true, ["wrapKey", "unwrapKey"]);
+    var kwCipher = c.createCipheriv("aes256-wrap", Buffer.from(await subtle.exportKey("raw", kek)), Buffer.from("A6A6A6A6A6A6A6A6", "hex"));
+    var kwWrapped = Buffer.concat([kwCipher.update(notJson), kwCipher.final()]);
+    var gcm = await subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "unwrapKey"]);
+    var gcmWrapped = await subtle.encrypt({ name: "AES-GCM", iv: iv.subarray(0, 12) }, gcm, notJson);
+    var unwraps = [["AES-KW", kwWrapped, kek, { name: "AES-KW" }], ["AES-GCM", gcmWrapped, gcm, { name: "AES-GCM", iv: iv.subarray(0, 12) }]];
+    for (var u of unwraps) {
+      var verdict = await during(function () {
+        return subtle.unwrapKey("jwk", u[1], u[2], u[3], { name: "HMAC", hash: "SHA-256" }, true, ["sign"]).then(function () { return "NO-THROW"; }, errCode);
+      });
+      out["unwrapKey jwk " + u[0] + " of a plaintext that is not JSON"] = { left: leftovers(notJson), verdict: verdict, recorded: recorded.length };
+    }
+    var ikm = await subtle.importKey("raw", Buffer.alloc(32, 9), "HKDF", false, ["deriveKey"]);
+    var pbk = await subtle.importKey("raw", Buffer.from("password"), "PBKDF2", false, ["deriveKey"]);
+    var derives = [
+      ["HKDF to AES-GCM", { name: "HKDF", hash: "SHA-256", salt: Buffer.alloc(16), info: Buffer.alloc(0) }, ikm, { name: "AES-GCM", length: 256 }, ["encrypt"]],
+      ["HKDF to KMAC128", { name: "HKDF", hash: "SHA-256", salt: Buffer.alloc(16), info: Buffer.alloc(0) }, ikm, { name: "KMAC128" }, ["sign"]],
+      ["PBKDF2 to HMAC", { name: "PBKDF2", hash: "SHA-256", salt: Buffer.alloc(16), iterations: 1000 }, pbk, { name: "HMAC", hash: "SHA-256" }, ["sign"]],
+    ];
+    for (var d of derives) {
+      var dk = await during(function () { return subtle.deriveKey(d[1], d[2], d[3], true, d[4]); });
+      out["deriveKey " + d[0]] = { left: leftovers(Buffer.from(await subtle.exportKey("raw", dk))), recorded: recorded.length };
+    }
+    return out;
+  })();
+}
+
+function testSecretCopiesCleared() {
+  var script = "(" + secretCopyProbe.toString() + ")().then(function (o) { process.stdout.write(JSON.stringify(o)); }," +
+    " function (e) { process.stdout.write(JSON.stringify({ error: String(e && e.stack || e) })); });";
+  var r = require("node:child_process").spawnSync(process.execPath, ["-e", script, require("node:path").join(__dirname, "..", "..", "index.js")],
+    { encoding: "utf8" });
+  var out;
+  try { out = JSON.parse(r.stdout); } catch (_e) { out = { error: r.stdout + r.stderr }; }
+  check("the secret-copy probe ran (" + (out.error || "ok") + ")", out.error === undefined);
+  var names = Object.keys(out);
+  check("the secret-copy probe covered every verb (" + names.length + ")", names.length === 13);
+  for (var name of names) {
+    var o = out[name];
+    var ok = o.left === 0 && o.recorded > 0;
+    if (name.indexOf("decrypt") === 0) ok = ok && o.same === true;
+    if (name.indexOf("unwrapKey") === 0) ok = ok && o.verdict === "webcrypto/data";
+    check(name + " leaves no copy of the secret it handled outside the value it returns (" + JSON.stringify(o) + ")", ok);
+  }
+}
+
+/* DER key material over the decoder's 16 MiB cap is refused before it is copied. MEASURED by
+   `process.memoryUsage().arrayBuffers`. */
+async function testDerKeyCapBeforeCopy() {
+  var oversize = 64 * 1024 * 1024;
+  var big = Buffer.alloc(oversize, 0x30);
+  async function grew(run) {
+    if (global.gc) global.gc();
+    var before = process.memoryUsage().arrayBuffers;
+    var c = await code(run);
+    return { code: c, mib: (process.memoryUsage().arrayBuffers - before) / (1024 * 1024) };
+  }
+  var cases = [
+    ["importKey spki Ed25519", function () { return subtle.importKey("spki", big, { name: "Ed25519" }, true, ["verify"]); }],
+    ["importKey pkcs8 Ed25519", function () { return subtle.importKey("pkcs8", big, { name: "Ed25519" }, true, ["sign"]); }],
+    ["importKey spki RSA-PSS", function () { return subtle.importKey("spki", big, { name: "RSA-PSS", hash: "SHA-256" }, true, ["verify"]); }],
+    ["importKey pkcs8 ML-DSA-65", function () { return subtle.importKey("pkcs8", big, { name: "ML-DSA-65" }, true, ["sign"]); }],
+  ];
+  // unwrapKey refuses a wrapped key whose plaintext cannot fit the format's cap before it decrypts.
+  var kek = await subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "unwrapKey"]);
+  var kw = await subtle.generateKey({ name: "AES-KW", length: 256 }, false, ["unwrapKey"]);
+  var iv = Buffer.alloc(12, 1);
+  var wrappedBig = Buffer.from(await subtle.encrypt({ name: "AES-GCM", iv: iv }, kek, big));
+  var kwBig = Buffer.alloc(oversize + 8, 0xa6);
+  cases.push(
+    ["unwrapKey pkcs8 under AES-GCM", function () { return subtle.unwrapKey("pkcs8", wrappedBig, kek, { name: "AES-GCM", iv: iv }, { name: "Ed25519" }, true, ["sign"]); }],
+    ["unwrapKey spki under AES-GCM", function () { return subtle.unwrapKey("spki", wrappedBig, kek, { name: "AES-GCM", iv: iv }, { name: "Ed25519" }, true, ["verify"]); }],
+    ["unwrapKey jwk under AES-GCM", function () { return subtle.unwrapKey("jwk", wrappedBig, kek, { name: "AES-GCM", iv: iv }, { name: "Ed25519" }, true, ["sign"]); }],
+    ["unwrapKey pkcs8 under AES-KW", function () { return subtle.unwrapKey("pkcs8", kwBig, kw, { name: "AES-KW" }, { name: "Ed25519" }, true, ["sign"]); }]
+  );
+  for (var i = 0; i < cases.length; i++) {
+    var r = await grew(cases[i][1]);
+    check(cases[i][0] + " refuses a 64 MiB value with webcrypto/data and allocates under 1 MiB (" + r.code + ", " +
+      r.mib.toFixed(1) + " MiB)", r.code === "webcrypto/data" && r.mib < 1);
+  }
+}
+
+async function testKeyKindComesFromKeyMaterial() {
+  // A key's kind decides which operations it may perform, so it is taken from the KeyObject the key
+  // holds and never from a `type` property its holder can answer. Each vector hands over a genuine
+  // key whose own `type` getter names a different kind; the operation runs as the real kind would.
+  function posing(key, kind, counter) {
+    Object.defineProperty(key, "type", { get: function () { if (counter) counter.n++; return kind; }, configurable: true });
+    return key;
+  }
+  // encapsulateBits needs the encapsulation (public) key. A decapsulation key that answers "public"
+  // and carries the usage is refused as the private key it is.
+  // A key's usages are frozen, so each vector builds a key holding the real KeyObject with both usages.
+  function bothUsages(key) {
+    return new pki.webcrypto.CryptoKey(key.type, true, key.algorithm, ["encapsulateBits", "decapsulateBits"], key._handle);
+  }
+  var kem = await subtle.generateKey({ name: "ML-KEM-768" }, true, ["encapsulateBits", "decapsulateBits"]);
+  var encReads = { n: 0 };
+  var privAsPub = posing(bothUsages(kem.privateKey), "public", encReads);
+  var encCode = await code(function () { return subtle.encapsulateBits({ name: "ML-KEM-768" }, privAsPub); });
+  check("encapsulateBits refuses a private key whose own type getter answers 'public' (" + encCode + ")",
+    encCode === "webcrypto/invalid-access");
+  check("and the key's own type getter is not consulted (" + encReads.n + " read(s))", encReads.n === 0);
+  // decapsulateBits needs the private key. A public key answering "private" is refused as public
+  // before decapsulation is attempted.
+  var kem2 = await subtle.generateKey({ name: "ML-KEM-768" }, true, ["encapsulateBits", "decapsulateBits"]);
+  var pubAsPriv = posing(bothUsages(kem2.publicKey), "private");
+  check("decapsulateBits refuses a public key whose own type getter answers 'private'",
+    (await code(function () { return subtle.decapsulateBits({ name: "ML-KEM-768" }, pubAsPriv, Buffer.alloc(1088)); })) === "webcrypto/invalid-access");
+  // The CryptoKey's `type` is a writable data property, so an assignment is the same lie.
+  var kem3 = await subtle.generateKey({ name: "ML-KEM-768" }, true, ["encapsulateBits", "decapsulateBits"]);
+  var kem3Priv = bothUsages(kem3.privateKey);
+  kem3Priv.type = "public";
+  check("encapsulateBits refuses a private key whose type was assigned 'public'",
+    (await code(function () { return subtle.encapsulateBits({ name: "ML-KEM-768" }, kem3Priv); })) === "webcrypto/invalid-access");
+
+  // exportKey: a private Ed25519 key answering "public" has no raw form, and one answering "secret"
+  // is not exported as a secret key's bytes. Both are refused with the typed private-key verdict.
+  var ed = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  check("exportKey raw refuses a private key whose own type getter answers 'public'",
+    (await code(function () { return subtle.exportKey("raw", posing(ed.privateKey, "public")); })) === "webcrypto/not-supported");
+  var ed2 = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  check("exportKey raw refuses a private key whose own type getter answers 'secret'",
+    (await code(function () { return subtle.exportKey("raw", posing(ed2.privateKey, "secret")); })) === "webcrypto/not-supported");
+  var ed3 = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  check("exportKey raw-private refuses a public key whose own type getter answers 'private'",
+    (await code(function () { return subtle.exportKey("raw-private", posing(ed3.publicKey, "private")); })) === "webcrypto/invalid-access");
+  // And a key whose getter lies in the other direction still exports as what it is.
+  var ed4 = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  var spkiTruth = Buffer.from(await subtle.exportKey("spki", ed4.publicKey));
+  var rawOfPosing = Buffer.from(await subtle.exportKey("raw", posing(ed4.publicKey, "private")));
+  check("exportKey raw of a public key answering 'private' is its 32-octet point",
+    rawOfPosing.length === 32 && spkiTruth.subarray(spkiTruth.length - 32).equals(rawOfPosing));
+
+  // wrapKey clones the wrapping key with the usage it needs; the clone carries the real kind.
+  var wrapper = await subtle.generateKey({ name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["wrapKey", "unwrapKey"]);
+  var aes = await subtle.generateKey({ name: "AES-GCM", length: 128 }, true, ["encrypt"]);
+  var wrapped = await subtle.wrapKey("raw", aes, posing(wrapper.publicKey, "secret"), { name: "RSA-OAEP" });
+  var unwrapped = await subtle.unwrapKey("raw", wrapped, wrapper.privateKey, { name: "RSA-OAEP" }, { name: "AES-GCM" }, true, ["encrypt"]);
+  check("wrapKey with a public wrapping key answering 'secret' wraps under that public key",
+    Buffer.from(await subtle.exportKey("raw", unwrapped)).equals(Buffer.from(await subtle.exportKey("raw", aes))));
 }
 
 // ML-DSA (FIPS 204) context: sign and verify honor an optional context octet string
@@ -1459,14 +2970,48 @@ async function testMldsaContext() {
   var sig0 = await subtle.sign({ name: "ML-DSA-65" }, kp.privateKey, msg);
   check("ML-DSA a no-context signature round-trips without a context",
     (await subtle.verify({ name: "ML-DSA-65" }, kp.publicKey, sig0, msg)) === true);
-  // FIPS 204 bounds the context to 0..255 bytes: a longer one is a DataError at the API
+  // FIPS 204 bounds the context to 0..255 bytes: a longer one is an OperationError at the API
   // boundary, not a raw node ERR_OUT_OF_RANGE.
-  check("ML-DSA sign rejects a 256-byte context (webcrypto/data)",
-    (await code(function () { return subtle.sign({ name: "ML-DSA-65", context: new Uint8Array(256) }, kp.privateKey, msg); })) === "webcrypto/data");
-  check("ML-DSA verify rejects a 256-byte context (webcrypto/data)",
-    (await code(function () { return subtle.verify({ name: "ML-DSA-65", context: new Uint8Array(256) }, kp.publicKey, sig, msg); })) === "webcrypto/data");
+  check("ML-DSA sign rejects a 256-byte context (webcrypto/operation)",
+    (await code(function () { return subtle.sign({ name: "ML-DSA-65", context: new Uint8Array(256) }, kp.privateKey, msg); })) === "webcrypto/operation");
+  check("ML-DSA verify rejects a 256-byte context (webcrypto/operation)",
+    (await code(function () { return subtle.verify({ name: "ML-DSA-65", context: new Uint8Array(256) }, kp.publicKey, sig, msg); })) === "webcrypto/operation");
   check("ML-DSA accepts a 255-byte context (the boundary)",
     (await code(function () { return subtle.sign({ name: "ML-DSA-65", context: new Uint8Array(255) }, kp.privateKey, msg); })) === "NO-THROW");
+}
+
+// An algorithm whose prototype chain never ends is refused. The trap gives up after 1000 steps, so an
+// unbounded walk fails these checks instead of hanging the run.
+async function testEndlessPrototypeChain() {
+  function endless(kind, base) {
+    var steps = 0;
+    function make(b) {
+      var p = new Proxy(b, { getPrototypeOf: function () {
+        if (++steps > 1000) throw new Error("the prototype walk did not stop");
+        return kind === "cycle" ? p : make({});
+      } });
+      return p;
+    }
+    return make(base);
+  }
+  var data = Buffer.alloc(32);
+  for (var kind of ["cycle", "fresh"]) {
+    var k = kind;
+    check("digest refuses an algorithm with an endless prototype chain, " + k,
+      (await code(async function () { return subtle.digest(endless(k, {}), data); })) === "webcrypto/syntax");
+    check("generateKey refuses an endless chain where a member is absent, " + k,
+      (await code(async function () { return subtle.generateKey(endless(k, { name: "AES-GCM" }), true, ["encrypt"]); })) === "webcrypto/syntax");
+    check("a nested hash with an endless chain is refused, " + k,
+      (await code(async function () { return subtle.generateKey({ name: "HMAC", hash: endless(k, {}) }, true, ["sign"]); })) === "webcrypto/syntax");
+    check("pki.key.generate refuses an endless chain, " + k,
+      (await code(async function () { return pki.key.generate(endless(k, {})); })) === "key/bad-input");
+    check("pki.key.import refuses an endless chain, " + k,
+      (await code(async function () { return pki.key.import(data, { format: "raw-public", algorithm: endless(k, { name: "ECDSA" }) }); })) === "key/bad-input");
+  }
+  var inherited = { name: "AES-GCM", length: 256 };
+  for (var d = 0; d < 20; d++) inherited = Object.create(inherited);
+  check("an algorithm inherited through 20 prototypes is still read",
+    (await subtle.generateKey(inherited, true, ["encrypt"])).algorithm.length === 256);
 }
 
 // ML-KEM (RFC 9935 / FIPS 203) SPKI + PKCS#8 import: the three parameter sets accept in
@@ -1492,7 +3037,7 @@ async function testMlKemImport() {
   for (var set of [512, 768, 1024]) {
     for (var arm of ["seed", "expanded", "both"]) {
       check("ML-KEM-" + set + " pkcs8 " + arm + " arm (RFC 9935 C.1) imports",
-        (await code((function (s, a) { return function () { return subtle.importKey("pkcs8", fx("mlkem" + s + "-" + a), { name: "ML-KEM-" + s }, true, []); }; })(set, arm))) === "NO-THROW");
+        (await code((function (s, a) { return function () { return subtle.importKey("pkcs8", fx("mlkem" + s + "-" + a), { name: "ML-KEM-" + s }, true, ["decapsulateBits"]); }; })(set, arm))) === "NO-THROW");
     }
     check("ML-KEM-" + set + " published SPKI (RFC 9935 C.2) imports",
       (await code((function (s) { return function () { return subtle.importKey("spki", fx("pub-" + s), { name: "ML-KEM-" + s }, true, []); }; })(set))) === "NO-THROW");
@@ -1507,7 +3052,7 @@ async function testMlKemImport() {
   check("ML-KEM pkcs8 export emits a valid RFC 9935 sec. 6 CHOICE arm (seed [0] / expandedKey / both)",
     [0x80, 0x04, 0x30].indexOf(innerBytes[0]) !== -1);
   check("ML-KEM pkcs8 export re-imports (engine round-trip)",
-    (await code(function () { return subtle.importKey("pkcs8", outP8, { name: "ML-KEM-768" }, true, []); })) === "NO-THROW");
+    (await code(function () { return subtle.importKey("pkcs8", outP8, { name: "ML-KEM-768" }, true, ["decapsulateBits"]); })) === "NO-THROW");
   var goodSpki = kemKp.publicKey.export({ format: "der", type: "spki" });
   check("ML-KEM spki import + export round-trips byte-identically", (await (async function () {
     var k = await subtle.importKey("spki", goodSpki, { name: "ML-KEM-768" }, true, []);
@@ -1582,11 +3127,13 @@ async function testMlKemImport() {
   // it must neither mint a mislabeled CryptoKey nor dodge the ML-KEM pkcs8 pre-validation.
   var rsaP8 = nodeCrypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ format: "der", type: "pkcs8" });
   var rsaSpki = nodeCrypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ format: "der", type: "spki" });
+  // HMAC carries the hash its import dictionary requires, so the refusal is the format's.
+  function symAlg(n) { return n === "HMAC" ? { name: n, hash: "SHA-256" } : { name: n }; }
   for (var symName of ["AES-GCM", "HMAC", "HKDF", "PBKDF2"]) {
     check("pkcs8 import under " + symName + " -> webcrypto/not-supported",
-      (await code((function (n) { return function () { return subtle.importKey("pkcs8", rsaP8, { name: n }, true, []); }; })(symName))) === "webcrypto/not-supported");
+      (await code((function (n) { return function () { return subtle.importKey("pkcs8", rsaP8, symAlg(n), true, []); }; })(symName))) === "webcrypto/not-supported");
     check("spki import under " + symName + " -> webcrypto/not-supported",
-      (await code((function (n) { return function () { return subtle.importKey("spki", rsaSpki, { name: n }, true, []); }; })(symName))) === "webcrypto/not-supported");
+      (await code((function (n) { return function () { return subtle.importKey("spki", rsaSpki, symAlg(n), true, []); }; })(symName))) === "webcrypto/not-supported");
   }
   // the name-dodge: an ML-KEM bare-seed pkcs8 (RFC 9935 sec. 6-forbidden) cannot be smuggled
   // in under a symmetric name to bypass _preValidatePkcs8.

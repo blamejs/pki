@@ -423,6 +423,14 @@ async function run() {
     (await codeOf(function () { return pki.cms.decrypt(v15EnvNoSsl, { key: rsa.key, cert: rsa.cert }, { recipientIndex: 0 }); })) === "cms/unauthenticated-rsa-v15");
   check("CB2: CONTROL and the opt-in is what the vector above passes to reach the unwrap at all",
     (await codeOf(function () { return pki.cms.decrypt(v15EnvNoSsl, { key: rsa.key, cert: rsa.cert }, { recipientIndex: 0, allowUnauthenticatedRsa15: true }); })) !== "cms/unauthenticated-rsa-v15");
+  // The opt-in is read once: the value checked at the door is the value the refusal decides on. A getter
+  // answering false and then true would otherwise pass the type check as "off" and open the gate.
+  var rsa15Reads = 0;
+  var flipping = { recipientIndex: 0 };
+  Object.defineProperty(flipping, "allowUnauthenticatedRsa15", { enumerable: true, get: function () { rsa15Reads++; return rsa15Reads > 1; } });
+  var flipCode = await codeOf(function () { return pki.cms.decrypt(v15EnvNoSsl, { key: rsa.key, cert: rsa.cert }, flipping); });
+  check("CB2a: allowUnauthenticatedRsa15 is read once, so a getter turning it on after the check is refused (" + flipCode + ", " + rsa15Reads + " reads)",
+    flipCode === "cms/unauthenticated-rsa-v15" && rsa15Reads === 1);
   // OAEP needs no opt-in: its own padding check is the integrity signal, so a failed unwrap throws rather
   // than substituting. The CONTROL above already drives an OAEP message over the same CBC content and gets
   // `cms/decrypt-failed` rather than this refusal, which is what says the gate is scoped to v1.5.

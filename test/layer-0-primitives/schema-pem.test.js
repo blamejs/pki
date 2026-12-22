@@ -141,6 +141,11 @@ function testRefusals() {
       pem.decodeBundle("-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123\n\n" +
         wrap(CERT_DER) + "\n-----END RSA PRIVATE KEY-----\n");
     }) === "pem/legacy-headers");
+  check("16b. the single-object reader names an RFC 1421 encrypted body the same way",
+    code(function () {
+      pki.schema.x509.pemDecode("-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123\n\n" +
+        wrap(CERT_DER) + "\n-----END CERTIFICATE-----\n");
+    }) === "pem/legacy-headers");
   check("17. a body carrying a character outside the alphabet is a base64 fault naming its object",
     code(function () {
       pem.decodeBundle(block("CERTIFICATE", CERT_DER) + "-----BEGIN CERTIFICATE-----\n**\n-----END CERTIFICATE-----\n");
@@ -472,9 +477,9 @@ function testBoundaryTrailingWhitespace() {
 function testOversizedInputIsRefusedBeforeItIsRead() {
   var cap = pki.constants.LIMITS.PEM_MAX_BYTES;
   var oversized = Buffer.alloc(cap + (1024 * 1024), 0x2d);
-  var started = Date.now();
+  var started = helpers.monotonicNow();
   var got = code(function () { pki.schema.x509.parse(oversized); });
-  var took = Date.now() - started;
+  var took = helpers.monotonicNow() - started;
   check("50. a buffer past the ceiling is refused for its size", got === "x509/too-large");
   // The bound is one large input against a wall-clock ceiling rather than a ratio, which a
   // loaded machine makes meaningless. Reading 17 MiB of printable bytes took seconds.
@@ -608,6 +613,135 @@ async function run() {
   testWritesBack();
   testSingleObjectDoorsRefuseAFile();
   await testEntityDoorsReadTheSameFile();
+  testNamesFormat();
+  testCheckLabel();
+}
+
+// pki.schema.pem.namesFormat is true for a label naming a structure the toolkit reads, the legacy and
+// OpenSSL certificate labels and PKCS7 included, and false for any other label or a non-string.
+function testNamesFormat() {
+  var known = ["CERTIFICATE", "X509 CERTIFICATE", "TRUSTED CERTIFICATE", "X509 CRL", "CERTIFICATE REQUEST", "CMS", "PKCS7",
+    "PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "PUBLIC KEY", "ATTRIBUTE CERTIFICATE", "PKCS12", "OCSP REQUEST", "OCSP RESPONSE"];
+  check("namesFormat is true for every label naming a structure the toolkit reads (" +
+    known.filter(function (l) { return pki.schema.pem.namesFormat(l) !== true; }).join(", ") + ")",
+    known.every(function (l) { return pki.schema.pem.namesFormat(l) === true; }));
+  check("namesFormat is false for a caller's own label, a lowercase spelling and a non-string",
+    pki.schema.pem.namesFormat("EXTENSIONS") === false && pki.schema.pem.namesFormat("certificate") === false &&
+    pki.schema.pem.namesFormat(undefined) === false && pki.schema.pem.namesFormat(5) === false);
+}
+
+// pki.schema.pem.checkLabel holds every label namesFormat answers true for to the structure the bytes
+// carry, and answers null for a label naming none.
+function testCheckLabel() {
+  var fs = require("fs"), path = require("path"), nc = require("node:crypto");
+  var b = pki.asn1.build;
+  var pem = pki.schema.pem;
+  function seed(dir, file) { return fs.readFileSync(path.join(__dirname, "..", "..", "fuzz", dir + "_seed_corpus", file)); }
+  function code(fn) { try { fn(); return "NO-THROW"; } catch (e) { return e instanceof pki.errors.PkiError ? e.code : "RAW:" + e; } }
+  var rsa = nc.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  var ec = nc.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  var cert = pki.schema.x509.pemDecode(require("../helpers/vectors").CERT_EC_PEM);
+  var spki = ec.publicKey.export({ type: "spki", format: "der" });
+  var cms = seed("cms-digest", "sha256-attached.bin");
+  // OpenSSL's X509_CERT_AUX: trust, [0] reject, alias, keyid, [1] other, each optional. The first is
+  // what `openssl x509 -addtrust serverAuth -trustout` appends to the certificate.
+  var serverAuth = b.oid("1.3.6.1.5.5.7.3.1"), clientAuth = b.oid("1.3.6.1.5.5.7.3.2");
+  var auxTrust = b.sequence([b.sequence([serverAuth])]);
+  var auxFull = b.sequence([b.sequence([serverAuth]), b.contextConstructed(0, clientAuth), b.utf8("my root"),
+    b.octetString(Buffer.alloc(20, 1)), b.contextConstructed(1, b.sequence([clientAuth]))]);
+  var trusted = Buffer.concat([cert, auxTrust]);
+  check("checkLabel reads a TRUSTED CERTIFICATE with every trust setting, one, or none",
+    [trusted, Buffer.concat([cert, auxFull]), cert].every(function (d) { return pem.checkLabel("TRUSTED CERTIFICATE", d) === "x509-trusted"; }));
+  var badAux = [b.sequence([b.integer(5n)]), Buffer.from([0xff, 0xff]), Buffer.concat([auxTrust, auxTrust]), b.integer(1n), auxTrust.subarray(0, 4)];
+  var badCodes = badAux.map(function (x) { return code(function () { pem.checkLabel("TRUSTED CERTIFICATE", Buffer.concat([cert, x])); }); });
+  check("checkLabel refuses a TRUSTED CERTIFICATE whose trust settings do not read (" + badCodes.join(", ") + ")",
+    badCodes[0] === "x509/bad-trust-settings" && badCodes[1] === "x509/bad-der" && badCodes[2] === "x509/bad-der" &&
+    badCodes[3] === "x509/bad-trust-settings" && badCodes[4] === "x509/bad-der");
+  // The trust settings are DER: PEM text holding them, after the certificate, is not.
+  var auxArmor = "-----BEGIN TRUSTED CERTIFICATE-----\n" + auxTrust.toString("base64") + "\n-----END TRUSTED CERTIFICATE-----\n";
+  var armorCodes = [auxArmor, "hello\n" + auxArmor].map(function (t) {
+    return code(function () { pem.checkLabel("TRUSTED CERTIFICATE", Buffer.concat([cert, Buffer.from(t)])); });
+  });
+  check("checkLabel refuses PEM text in the place of a TRUSTED CERTIFICATE's trust settings (" + armorCodes.join(", ") + ")",
+    armorCodes.every(function (c) { return c === "x509/bad-der"; }));
+  check("checkLabel refuses a TRUSTED CERTIFICATE that is not DER, or nests past the depth cap",
+    code(function () { pem.checkLabel("TRUSTED CERTIFICATE", Buffer.from([0x30, 0x05, 0x01])); }) === "x509/bad-der" &&
+    code(function () {
+      var deep = b.nullValue();
+      for (var i = 0; i < pki.C.LIMITS.DER_MAX_DEPTH + 2; i++) deep = b.sequence([deep]);
+      pem.checkLabel("TRUSTED CERTIFICATE", deep);
+    }) === "x509/too-large");
+  var badCert = Buffer.from(cert);
+  badCert[badCert.indexOf(Buffer.from([0xa0, 0x03, 0x02, 0x01, 0x02])) + 4] = 0x05;
+  check("checkLabel gives the certificate parser's code for a TRUSTED CERTIFICATE whose certificate does not parse",
+    [badCert, Buffer.concat([badCert, auxTrust])].every(function (d) { return code(function () { pem.checkLabel("TRUSTED CERTIFICATE", d); }).indexOf("x509/") === 0; }));
+  var taList = pki.trustanchor.build({ anchors: [{ taInfo: { pubKey: spki, keyId: Buffer.alloc(20, 1), certPath: { taName: "Example Root" } } }] });
+  var taInfo = pki.asn1.decode(taList).children[0].children[0].bytes;
+  var right = {
+    "CERTIFICATE": [cert, "x509"], "X509 CERTIFICATE": [cert, "x509"], "TRUSTED CERTIFICATE": [trusted, "x509-trusted"],
+    "CMS": [cms, "cms"], "PKCS7": [cms, "cms"],
+    "OCSP REQUEST": [seed("ocsp-parse", "ocsp-request.der"), "ocsp-request"],
+    "OCSP RESPONSE": [seed("ocsp-parse", "ocsp-response.der"), "ocsp-response"],
+    "TIMESTAMP QUERY": [seed("tsp-parse", "req.der"), "tsp-request"],
+    "TIMESTAMP REQUEST": [seed("tsp-parse", "req.der"), "tsp-request"],
+    "TIMESTAMP RESPONSE": [seed("tsp-parse", "resp.der"), "tsp"],
+    "CMP": [seed("cmp-parse", "ir.der"), "cmp"],
+    "CERTIFICATE REQUEST MESSAGE": [seed("crmf-parse", "full.der"), "crmf"],
+    "CERT REQUEST MESSAGES": [seed("crmf-parse", "full.der"), "crmf"],
+    "TRUST ANCHOR LIST": [seed("trustanchor-parse", "full.der"), "trustanchor"],
+    "TRUST ANCHOR INFO": [taInfo, "trustanchor-info"],
+    "PUBLIC KEY": [spki, "spki"],
+    "PRIVATE KEY": [ec.privateKey.export({ type: "pkcs8", format: "der" }), "pkcs8"],
+    "ENCRYPTED PRIVATE KEY": [ec.privateKey.export({ type: "pkcs8", format: "der", cipher: "aes-256-cbc", passphrase: "x" }), "pkcs8-encrypted"],
+    "EC PRIVATE KEY": [ec.privateKey.export({ type: "sec1", format: "der" }), "sec1"],
+    "RSA PRIVATE KEY": [rsa.privateKey.export({ type: "pkcs1", format: "der" }), "pkcs1"],
+    "RSA PUBLIC KEY": [rsa.publicKey.export({ type: "pkcs1", format: "der" }), "pkcs1-public"],
+  };
+  var labels = Object.keys(right);
+  // Every label a writer in lib/ puts on its output, a parser there requires, or a documented example
+  // passes, names a structure.
+  var libDir = path.join(__dirname, "..", "..", "lib"), written = {};
+  fs.readdirSync(libDir).filter(function (n) { return /\.js$/.test(n); }).forEach(function (n) {
+    var src = fs.readFileSync(path.join(libDir, n), "utf8");
+    var re = /(?:pemEncode\([^\n]*?|pemLabel: |_LABEL = |\bLABEL = )"([A-Z0-9 ]+)"/g, m;
+    while ((m = re.exec(src)) !== null) written[m[1]] = n;
+  });
+  // `DER` marks bytes the toolkit hands to its own readers and is never output.
+  delete written.DER;
+  var unnamed = Object.keys(written).filter(function (l) { return pem.namesFormat(l) !== true; });
+  check("namesFormat is true for every label lib/ writes, requires or documents (" + Object.keys(written).length + " found; missing " + unnamed.join(", ") + ")",
+    Object.keys(written).length >= 16 && unnamed.length === 0);
+  var wrongName = labels.filter(function (l) { return pem.namesFormat(l) !== true || pem.checkLabel(l, right[l][0]) !== right[l][1]; });
+  check("checkLabel names the structure each label claims and the bytes carry (" + wrongName.join(", ") + ")", wrongName.length === 0);
+  var accepted = [];
+  labels.forEach(function (l) {
+    labels.forEach(function (other) {
+      if (right[other][1] === right[l][1] || (l === "TRUSTED CERTIFICATE" && right[other][1] === "x509")) return;
+      var c = code(function () { pem.checkLabel(l, right[other][0]); });
+      if (c === "NO-THROW" || c.indexOf("RAW:") === 0) accepted.push(l + "<-" + right[other][1] + ":" + c);
+    });
+  });
+  check("checkLabel refuses every one of those structures under a label naming another (" + accepted.join(", ") + ")", accepted.length === 0);
+  check("checkLabel refuses a certificate under each other label as pem/label-structure-mismatch",
+    labels.every(function (l) { return right[l][1].indexOf("x509") === 0 || code(function () { pem.checkLabel(l, cert); }) === "pem/label-structure-mismatch"; }));
+  check("checkLabel gives the named format's own code for bytes no format matches",
+    code(function () { pem.checkLabel("CERTIFICATE", b.sequence([b.integer(1n)])); }).indexOf("x509/") === 0);
+  // No detector names a trust anchor list holding one untagged certificate. The parser the label names
+  // decides, and under another label the refusal carries that parser's own code.
+  var certOnly = b.sequence([b.raw(cert)]);
+  check("checkLabel reads a trust anchor list of one certificate under its label, and no other label takes it",
+    pki.schema.trustanchor.parse(certOnly).anchors.length === 1 &&
+    pem.checkLabel("TRUST ANCHOR LIST", certOnly) === "trustanchor" &&
+    code(function () { pem.checkLabel("OCSP REQUEST", certOnly); }).indexOf("ocsp/") === 0 &&
+    code(function () { pem.checkLabel("CERTIFICATE", certOnly); }).indexOf("x509/") === 0);
+  // RFC 7468 sec. 8: "Generators MUST NOT generate the "CERTIFICATE CHAIN" label."
+  var chainText = "-----BEGIN CERTIFICATE CHAIN-----\n" + cms.toString("base64") + "\n-----END CERTIFICATE CHAIN-----\n";
+  check("no PEM writer writes the CERTIFICATE CHAIN label, and a block carrying it is still read",
+    code(function () { pem.encodeBundle([{ label: "CERTIFICATE CHAIN", der: cms }]); }) === "pem/bad-label" &&
+    code(function () { pki.schema.cms.pemEncode(cms, "CERTIFICATE CHAIN"); }) === "pem/bad-label" &&
+    pem.decodeBundle(chainText)[0].label === "CERTIFICATE CHAIN");
+  check("checkLabel answers null for a label naming no structure, whatever the bytes",
+    pem.checkLabel("EXTENSIONS", cert) === null && pem.checkLabel("certificate", cert) === null);
 }
 
 module.exports = { run: run };

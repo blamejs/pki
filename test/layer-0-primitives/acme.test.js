@@ -639,6 +639,37 @@ async function testBuilders() {
   var ipSanCsr = buildCsrAttrs({ spki: cert.spki, attrs: [ipSanExtReqAttr([192, 168, 1, 1])] });
   check("65l. an iPAddress SAN matches an order ip identifier", (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: ipSanCsr, identifiers: [{ type: "ip", value: "192.168.1.1" }], accountJwk: acct.jwk })); })) === "NO-THROW");
   check("65m. an iPAddress-SAN CSR mismatched against a dns order rejected", (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: ipSanCsr, identifiers: [{ type: "dns", value: "example.org" }], accountJwk: acct.jwk })); })) === "acme/csr-identifier-mismatch");
+  // 65n. The identifier count is read once, as a non-negative integer, and capped at
+  // C.LIMITS.ACME_MAX_IDENTIFIERS before any element is read. A length that lies (an object, a
+  // negative, a fraction, a string, 2^53, a throwing getter) is acme/bad-input, never an empty list
+  // compared against the CSR and never a raw TypeError.
+  function lyingIds(len) {
+    return new Proxy([{ type: "dns", value: "example.org" }], { get: function (t, k, r) {
+      if (k === "length") { if (len === "throw") throw new Error("length read"); return len; }
+      return Reflect.get(t, k, r);
+    } });
+  }
+  var idLies = [-1, "3", 1.5, Math.pow(2, 53), "throw"];
+  for (var il = 0; il < idLies.length; il++) {
+    var lieCode = await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: goodCsr, identifiers: lyingIds(idLies[il]), accountJwk: acct.jwk })); });
+    check("65n. finalize refuses an identifiers length of " + String(idLies[il]) + " (" + lieCode + ")", lieCode === "acme/bad-input");
+  }
+  var idElementReads = 0;
+  var overCap = new Proxy([], { get: function (t, k, r) {
+    if (k === "length") return pki.C.LIMITS.ACME_MAX_IDENTIFIERS + 1;
+    if (typeof k === "string" && String(Number(k)) === k) idElementReads++;
+    return Reflect.get(t, k, r);
+  }, getOwnPropertyDescriptor: function (t, k) {
+    if (typeof k === "string" && String(Number(k)) === k) idElementReads++;
+    return Reflect.getOwnPropertyDescriptor(t, k);
+  } });
+  check("65o. finalize refuses more than C.LIMITS.ACME_MAX_IDENTIFIERS identifiers before reading one",
+    (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: goodCsr, identifiers: overCap, accountJwk: acct.jwk })); })) === "acme/bad-input" &&
+      idElementReads === 0);
+  var shrinking = [{ type: "dns", value: "example.org" }, { type: "dns", value: "www.example.org" }];
+  Object.defineProperty(shrinking, 0, { get: function () { shrinking.length = 1; return { type: "dns", value: "example.org" }; }, enumerable: true, configurable: true });
+  check("65p. finalize walks the count it took, so an element that shrinks the list does not shorten the order compared",
+    (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: goodCsr, identifiers: shrinking, accountJwk: acct.jwk })); })) !== "NO-THROW");
 
   // 66. CSR public key == account key -> acme/key-reuse (sec. 11.1).
   var reuseCsr = buildCsr({ spki: acct.spki, san: ["example.org"] });
@@ -663,6 +694,19 @@ async function testBuilders() {
   var hmacCryptoKey = await subtle.importKey("raw", Buffer.from("0123456789abcdef0123456789abcdef", "ascii"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   var eabCk = await pki.acme.externalAccountBinding({ macKey: hmacCryptoKey, kid: "mac-kid-ck", url: base.url, accountJwk: acct.jwk });
   check("67p. EAB accepts a secret HMAC CryptoKey macKey", (await acode(function () { return pki.jose.verify(eabCk, { profile: "eab-inner", key: { kty: "oct", k: pki.jose.base64url.encode(Buffer.from("0123456789abcdef0123456789abcdef", "ascii")) } }); })) === "NO-THROW");
+  // The macKey's kind is taken from the key material, never from a `type` the caller's object answers.
+  // A private ECDSA CryptoKey with an own `type` getter answering "secret" is refused at the EAB door,
+  // and a genuine HMAC key answering "public" is still the secret key it is.
+  var posingPriv = (await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])).privateKey;
+  Object.defineProperty(posingPriv, "type", { get: function () { return "secret"; } });
+  check("67q. EAB refuses a private CryptoKey whose own type getter answers 'secret'", (await acode(function () { return pki.acme.externalAccountBinding({ macKey: posingPriv, kid: "k", url: base.url, accountJwk: acct.jwk }); })) === "acme/bad-input");
+  var nativePriv = (await require("node:crypto").webcrypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])).privateKey;
+  Object.defineProperty(nativePriv, "type", { get: function () { return "secret"; } });
+  check("67r. EAB refuses a native private CryptoKey whose own type getter answers 'secret'", (await acode(function () { return pki.acme.externalAccountBinding({ macKey: nativePriv, kid: "k", url: base.url, accountJwk: acct.jwk }); })) === "acme/bad-input");
+  check("67s. EAB refuses a plain object carrying type 'secret' and no key material", (await acode(function () { return pki.acme.externalAccountBinding({ macKey: { type: "secret" }, kid: "k", url: base.url, accountJwk: acct.jwk }); })) === "acme/bad-input");
+  var posingHmac = await subtle.importKey("raw", Buffer.from("0123456789abcdef0123456789abcdef", "ascii"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  Object.defineProperty(posingHmac, "type", { get: function () { return "public"; } });
+  check("67t. EAB accepts an HMAC CryptoKey whose own type getter answers 'public'", (await acode(function () { return pki.acme.externalAccountBinding({ macKey: posingHmac, kid: "k", url: base.url, accountJwk: acct.jwk }); })) === "NO-THROW");
   var acctPrivJwk = await subtle.exportKey("jwk", acct.key);   // carries the private `d`
   check("67d3. EAB rejects a private account jwk (no key leak in the payload)", (await acode(function () { return pki.acme.externalAccountBinding({ macKey: macKey, kid: "k", url: base.url, accountJwk: acctPrivJwk }); })) === "jose/private-key-material");
   check("67e. EAB inner refused by the outer profile (no HS* outside EAB)", (await acode(function () { return pki.jose.verify(eab, { profile: "acme-outer", key: macJwk }); })) !== "NO-THROW");
@@ -677,6 +721,17 @@ async function testBuilders() {
   check("67j. newAccount without an embedded jwk rejected", (await acode(function () { return pki.acme.newAccount({ key: acct.key, alg: "ES256", nonce: base.nonce, url: base.url }); })) === "acme/bad-input");
   check("67k. newAccount non-URI contact rejected", (await acode(function () { return pki.acme.newAccount({ key: acct.key, alg: "ES256", nonce: base.nonce, url: base.url, jwk: acct.jwk, contact: ["not a uri"] }); })) === "acme/bad-contact");
   check("67l. newAccount bare-email contact rejected", (await acode(function () { return pki.acme.newAccount({ key: acct.key, alg: "ES256", nonce: base.nonce, url: base.url, jwk: acct.jwk, contact: ["admin@example.org"] }); })) === "acme/bad-contact");
+  // The contact list and resignKeys are counted before their first entry is read.
+  await helpers.checkRefusedOnCount("LC1. pki.acme.newAccount contact", function () {
+    return pki.acme.newAccount({ key: acct.key, alg: "ES256", nonce: base.nonce, url: base.url, jwk: acct.jwk, contact: helpers.hugeSparseList() });
+  }, "acme/bad-contact");
+  await helpers.checkRefusedOnCount("LC2. pki.acme.updateAccount contact", function () {
+    return pki.acme.updateAccount({ key: acct.key, alg: "ES256", nonce: base.nonce, url: "https://ca.example/acct/1", kid: "https://ca.example/acct/1", contact: helpers.hugeSparseList() });
+  }, "acme/bad-contact");
+  await helpers.checkRefusedOnCount("LC3. pki.acme.client opts.resignKeys", function () {
+    return pki.acme.client("https://ca.example/dir", { accountKey: acct.key, accountJwk: acct.jwk, alg: "ES256",
+      transport: function () { throw new Error("the count is refused before any request"); }, resignKeys: helpers.hugeSparseList() });
+  }, "acme/bad-input");
   // a kid-mode builder called without a kid must fail closed, not emit a keyless header.
   check("67m. newOrder with an undefined kid rejected", (await acode(function () { return pki.acme.newOrder({ key: acct.key, alg: "ES256", nonce: base.nonce, url: "https://ca/o", identifiers: [{ type: "dns", value: "example.org" }] }); })) === "jose/bad-header");
   // account flags must be actual booleans -- never coerce "false"/0 to true.
@@ -780,6 +835,157 @@ async function testBuilders() {
   var akpKp = await subtle.generateKey({ name: "ML-DSA-65" }, true, ["sign", "verify"]);
   var akpJwk = await subtle.exportKey("jwk", akpKp.publicKey);
   check("95e. finalize with an AKP (ML-DSA-65) account JWK accepted", (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: goodCsr, accountJwk: akpJwk })); })) === "NO-THROW");
+  // 95f. A public account JWK that carries `ext: false` (RFC 7517 sec. 4.3 member; W3C importKey jwk)
+  // is a valid account key. Deriving its SubjectPublicKeyInfo does not ask for an extractable key, so
+  // finalize accepts it, and the key-reuse refusal still fires when the CSR carries that same key.
+  // Driven for every account key type the comparison covers (EC, RSA, AKP).
+  var rsaSpki = Buffer.from(await subtle.exportKey("spki", rsaKp.publicKey));
+  var akpSpki = Buffer.from(await subtle.exportKey("spki", akpKp.publicKey));
+  var extFalseCases = [
+    { label: "EC", jwk: Object.assign({}, acct.jwk, { ext: false, key_ops: ["verify"] }), spki: acct.spki },
+    { label: "RSA", jwk: Object.assign({}, rsaJwk, { ext: false }), spki: rsaSpki },
+    { label: "AKP (ML-DSA-65)", jwk: Object.assign({}, akpJwk, { ext: false }), spki: akpSpki },
+  ];
+  for (var efi = 0; efi < extFalseCases.length; efi++) {
+    var efc = extFalseCases[efi];
+    check("95f. finalize accepts an " + efc.label + " account JWK with ext false",
+      (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: goodCsr, identifiers: [{ type: "dns", value: "example.org" }], accountJwk: efc.jwk })); })) === "NO-THROW");
+    var efReuse = buildCsr({ spki: efc.spki, san: ["example.org"] });
+    check("95g. finalize refuses key reuse against an " + efc.label + " account JWK with ext false",
+      (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: efReuse, identifiers: [{ type: "dns", value: "example.org" }], accountJwk: efc.jwk })); })) === "acme/key-reuse");
+  }
+  // 95h. A private JWK is not an account public key; it stays refused, with or without ext.
+  var ecPrivJwk = await subtle.exportKey("jwk", (await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])).privateKey);
+  check("95h. finalize refuses a private account JWK", (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: goodCsr, accountJwk: ecPrivJwk })); })) === "acme/bad-key");
+  check("95h. finalize refuses a private account JWK with ext false", (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: goodCsr, accountJwk: Object.assign({}, ecPrivJwk, { ext: false }) })); })) === "acme/bad-key");
+  // 95i. The account JWK's alg member names the JWS algorithm the account signs with (RFC 8555 sec. 6.2
+  // admits any JWS algorithm the server supports), not a property of the public key. finalize compares
+  // the CSR key with the account key for every RSA alg (RS256/384/512, PS256/384/512) and for an EC key
+  // on P-384 labeled ES384: a different CSR key is accepted, and the same key is acme/key-reuse.
+  var es384Kp = await subtle.generateKey({ name: "ECDSA", namedCurve: "P-384" }, true, ["sign", "verify"]);
+  var es384Jwk = await subtle.exportKey("jwk", es384Kp.publicKey);
+  var es384Spki = Buffer.from(await subtle.exportKey("spki", es384Kp.publicKey));
+  var algCases = [
+    { alg: "RS256", jwk: Object.assign({}, rsaJwk, { alg: "RS256" }), spki: rsaSpki },
+    { alg: "RS384", jwk: Object.assign({}, rsaJwk, { alg: "RS384" }), spki: rsaSpki },
+    { alg: "RS512", jwk: Object.assign({}, rsaJwk, { alg: "RS512" }), spki: rsaSpki },
+    { alg: "PS256", jwk: Object.assign({}, rsaJwk, { alg: "PS256" }), spki: rsaSpki },
+    { alg: "PS384", jwk: Object.assign({}, rsaJwk, { alg: "PS384" }), spki: rsaSpki },
+    { alg: "PS512", jwk: Object.assign({}, rsaJwk, { alg: "PS512" }), spki: rsaSpki },
+    { alg: "ES384", jwk: Object.assign({}, es384Jwk, { alg: "ES384" }), spki: es384Spki },
+  ];
+  for (var aci = 0; aci < algCases.length; aci++) {
+    var acs = algCases[aci];
+    var acOk = await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: goodCsr, identifiers: [{ type: "dns", value: "example.org" }], accountJwk: acs.jwk })); });
+    check("95i. finalize accepts a " + acs.alg + " account JWK with a different CSR key (" + acOk + ")", acOk === "NO-THROW");
+    var acReuseCsr = buildCsr({ spki: acs.spki, san: ["example.org"] });
+    var acReuse = await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: acReuseCsr, identifiers: [{ type: "dns", value: "example.org" }], accountJwk: acs.jwk })); });
+    check("95i. finalize refuses key reuse against a " + acs.alg + " account JWK (" + acReuse + ")", acReuse === "acme/key-reuse");
+  }
+  // 95j. One public key has more than one SubjectPublicKeyInfo encoding: an EC point in compressed form
+  // (RFC 5480 sec. 2.2) and an RSA modulus under id-RSASSA-PSS (RFC 4055 sec. 1.2). A CSR carrying the
+  // account key in either encoding is still the account key, so it is acme/key-reuse.
+  var nodeCrypto = require("crypto");
+  var es384Point = es384Spki.subarray(es384Spki.length - 97);
+  var es384Compressed = nodeCrypto.ECDH.convertKey(es384Point, "secp384r1", undefined, undefined, "compressed");
+  var es384CompSpki = b.sequence([b.sequence([b.oid(oid.byName("ecPublicKey")), b.oid(oid.byName("secp384r1"))]), b.bitString(es384Compressed, 0)]);
+  var rsaPkcs1 = nodeCrypto.createPublicKey({ key: rsaSpki, format: "der", type: "spki" }).export({ format: "der", type: "pkcs1" });
+  var rsaPssSpki = b.sequence([b.sequence([b.oid(oid.byName("rsassaPss"))]), b.bitString(rsaPkcs1, 0)]);
+  // The hybrid form 0x06 / 0x07 (X9.62) is refused by the toolkit's key import but read by OpenSSL as the
+  // same point, and an RSA modulus under id-RSAES-OAEP is not imported by node; a CA can still read either
+  // as the account key, so both are acme/key-reuse too.
+  var es384Hybrid = Buffer.from(es384Point);
+  es384Hybrid[0] = (es384Point[es384Point.length - 1] & 1) ? 0x07 : 0x06;
+  var es384HybridSpki = b.sequence([b.sequence([b.oid(oid.byName("ecPublicKey")), b.oid(oid.byName("secp384r1"))]), b.bitString(es384Hybrid, 0)]);
+  var rsaOaepSpki = b.sequence([b.sequence([b.oid(oid.byName("rsaesOaep"))]), b.bitString(rsaPkcs1, 0)]);
+  var encodingCases = [
+    { label: "a compressed P-384 point", jwk: es384Jwk, spki: es384CompSpki },
+    { label: "the RSA key under id-RSASSA-PSS", jwk: Object.assign({}, rsaJwk, { alg: "PS256" }), spki: rsaPssSpki },
+    { label: "the RSA key under id-RSAES-OAEP", jwk: Object.assign({}, rsaJwk, { alg: "RS256" }), spki: rsaOaepSpki },
+    { label: "a hybrid-form P-384 point", jwk: es384Jwk, spki: es384HybridSpki },
+  ];
+  for (var eci = 0; eci < encodingCases.length; eci++) {
+    var ecs = encodingCases[eci];
+    var ecsCsr = buildCsr({ spki: ecs.spki, san: ["example.org"] });
+    var ecsCode = await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: ecsCsr, identifiers: [{ type: "dns", value: "example.org" }], accountJwk: ecs.jwk })); });
+    check("95j. finalize refuses the account key in a CSR as " + ecs.label + " (" + ecsCode + ")", ecsCode === "acme/key-reuse");
+  }
+  // 95k. Only the subjectPublicKey BIT STRING names the CSR's key. A CSR whose key is a different P-256
+  // point, with explicit curve parameters (RFC 3279 sec. 2.3.5 ECParameters) whose base point is the
+  // account key's point, is not the account key. An ML-DSA-44 key whose first 32 octets (rho) equal an
+  // Ed25519 account key is not that account key either. Both are accepted; the same key spellings with
+  // the account key as the CSR key stay acme/key-reuse.
+  var p256 = {
+    p: Buffer.from("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", "hex"),
+    a: Buffer.from("ffffffff00000001000000000000000000000000fffffffffffffffffffffffc", "hex"),
+    b: Buffer.from("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", "hex"),
+    n: Buffer.from("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", "hex"),
+  };
+  function explicitP256Spki(point, basePoint) {
+    var params = b.sequence([
+      b.integer(1n),
+      b.sequence([b.oid("1.2.840.10045.1.1"), b.integer(BigInt("0x" + p256.p.toString("hex")))]),
+      b.sequence([b.octetString(p256.a), b.octetString(p256.b)]),
+      b.octetString(basePoint),
+      b.integer(BigInt("0x" + p256.n.toString("hex"))),
+      b.integer(1n),
+    ]);
+    return b.sequence([b.sequence([b.oid(oid.byName("ecPublicKey")), params]), b.bitString(point, 0)]);
+  }
+  var acctPoint = acct.spki.subarray(acct.spki.length - 65);
+  var otherPoint = cert.spki.subarray(cert.spki.length - 65);
+  var explicitIds = [{ type: "dns", value: "example.org" }];
+  var explicitOther = buildCsr({ spki: explicitP256Spki(otherPoint, acctPoint), san: ["example.org"] });
+  var explicitOtherCode = await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: explicitOther, identifiers: explicitIds, accountJwk: acct.jwk })); });
+  check("95k. finalize accepts a different P-256 key whose explicit base point is the account key (" + explicitOtherCode + ")", explicitOtherCode === "NO-THROW");
+  var explicitSame = buildCsr({ spki: explicitP256Spki(acctPoint, otherPoint), san: ["example.org"] });
+  check("95k. finalize refuses the account key with explicit P-256 parameters",
+    (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: explicitSame, identifiers: explicitIds, accountJwk: acct.jwk })); })) === "acme/key-reuse");
+  var acctCompressed = nodeCrypto.ECDH.convertKey(acctPoint, "prime256v1", undefined, undefined, "compressed");
+  var explicitCompressed = buildCsr({ spki: explicitP256Spki(acctCompressed, otherPoint), san: ["example.org"] });
+  check("95k. finalize refuses the account key as a compressed point with explicit P-256 parameters",
+    (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: explicitCompressed, identifiers: explicitIds, accountJwk: acct.jwk })); })) === "acme/key-reuse");
+  var edRaw = pki.jose.base64url.decode(edJwk.x);
+  var mlKp = await subtle.generateKey({ name: "ML-DSA-44" }, true, ["sign", "verify"]);
+  var mlSpki = Buffer.from(await subtle.exportKey("spki", mlKp.publicKey));
+  var mlPub = Buffer.from(mlSpki.subarray(mlSpki.length - 1312));
+  edRaw.copy(mlPub, 0);
+  var mlRhoSpki = b.sequence([b.sequence([b.oid(oid.byName("id-ml-dsa-44"))]), b.bitString(mlPub, 0)]);
+  var mlRhoCsr = buildCsr({ spki: mlRhoSpki, san: ["example.org"] });
+  var mlRhoCode = await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: mlRhoCsr, identifiers: explicitIds, accountJwk: edJwk })); });
+  check("95k. finalize accepts an ML-DSA-44 key whose first 32 octets are an Ed25519 account key (" + mlRhoCode + ")", mlRhoCode === "NO-THROW");
+  var edSpki = Buffer.from(await subtle.exportKey("spki", edKp.publicKey));
+  check("95k. finalize refuses the Ed25519 account key itself",
+    (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: buildCsr({ spki: edSpki, san: ["example.org"] }), identifiers: explicitIds, accountJwk: edJwk })); })) === "acme/key-reuse");
+  var rsaMod = pki.jose.base64url.decode(rsaJwk.n);
+  var rsaNoZero = b.sequence([Buffer.concat([Buffer.from([0x02, 0x82, rsaMod.length >> 8, rsaMod.length & 0xff]), rsaMod]), b.integer(65537n)]);
+  var rsaNoZeroSpki = b.sequence([b.sequence([b.oid(oid.byName("rsaEncryption")), b.nullValue()]), b.bitString(rsaNoZero, 0)]);
+  check("95k. finalize refuses the RSA account key whose modulus INTEGER omits the leading zero octet",
+    (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: buildCsr({ spki: rsaNoZeroSpki, san: ["example.org"] }), identifiers: explicitIds, accountJwk: rsaJwk })); })) === "acme/key-reuse");
+  // An RSA key whose BIT STRING is not strict DER (here, one trailing octet after the RSAPublicKey) is
+  // still searched for the modulus; the same octets under a non-RSA algorithm are not an RSA key.
+  var rsaTrailing = Buffer.concat([Buffer.from(rsaPkcs1), Buffer.from([0x00])]);
+  var rsaTrailingSpki = b.sequence([b.sequence([b.oid(oid.byName("rsaEncryption")), b.nullValue()]), b.bitString(rsaTrailing, 0)]);
+  check("95k. finalize refuses the RSA account key in a BIT STRING that is not strict DER",
+    (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: buildCsr({ spki: rsaTrailingSpki, san: ["example.org"] }), identifiers: explicitIds, accountJwk: rsaJwk })); })) === "acme/key-reuse");
+  var notRsaSpki = b.sequence([b.sequence([b.oid(oid.byName("id-ml-dsa-44"))]), b.bitString(rsaTrailing, 0)]);
+  var notRsaCode = await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: buildCsr({ spki: notRsaSpki, san: ["example.org"] }), identifiers: explicitIds, accountJwk: rsaJwk })); });
+  check("95k. finalize accepts the RSA modulus octets inside a non-RSA key that is not an RSAPublicKey (" + notRsaCode + ")", notRsaCode === "NO-THROW");
+  // 95l. OpenSSL reads an RSA key under id-ea-rsa (X.509 2.5.8.1.1) the same as under rsaEncryption, so
+  // a BER RSAPublicKey (a non-minimal outer length) under that OID, with or without NULL parameters, is
+  // the account key.
+  var rsaBer = Buffer.concat([Buffer.from([0x30, 0x83, 0x00, rsaPkcs1[2], rsaPkcs1[3]]), rsaPkcs1.subarray(4)]);
+  var eaRsaCases = [
+    { label: "a BER RSAPublicKey under id-ea-rsa with NULL parameters", alg: b.sequence([b.oid(oid.byName("rsa")), b.nullValue()]), bits: rsaBer },
+    { label: "a BER RSAPublicKey under id-ea-rsa with no parameters", alg: b.sequence([b.oid(oid.byName("rsa"))]), bits: rsaBer },
+    { label: "a DER RSAPublicKey under id-ea-rsa", alg: b.sequence([b.oid(oid.byName("rsa")), b.nullValue()]), bits: rsaPkcs1 },
+  ];
+  for (var eri = 0; eri < eaRsaCases.length; eri++) {
+    var erc = eaRsaCases[eri];
+    var ercCsr = buildCsr({ spki: b.sequence([erc.alg, b.bitString(erc.bits, 0)]), san: ["example.org"] });
+    var ercCode = await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: ercCsr, identifiers: explicitIds, accountJwk: rsaJwk })); });
+    check("95l. finalize refuses the RSA account key as " + erc.label + " (" + ercCode + ")", ercCode === "acme/key-reuse");
+  }
 
   // newOrder: empty identifiers, a non-string replaces, and a malformed notBefore each fail closed;
   // a non-leading wildcard is rejected; a valid ip identifier + notBefore/notAfter are accepted.
@@ -792,6 +998,60 @@ async function testBuilders() {
   check("96f. newOrder ip identifier with a wildcard rejected", (await acode(function () { return pki.acme.newOrder(Object.assign({}, base, { url: "https://ca/o", identifiers: [{ type: "ip", value: "192.168.*.1" }] })); })) === "acme/bad-identifier");
   // a malformed notAfter (present but not RFC 3339) fails closed, matching the notBefore guard.
   check("96g. newOrder malformed notAfter rejected", (await acode(function () { return pki.acme.newOrder(Object.assign({}, base, { url: "https://ca/o", identifiers: [{ type: "dns", value: "example.org" }], notAfter: "not-a-date" })); })) === "acme/bad-order");
+  // 96g2. newOrder reads the identifier count once and validates every index it counted. A hole is
+  // refused rather than skipped (map skips it and JSON writes null), and a count that answers 1 to
+  // the emptiness check and 0 to the copy does not sign an empty order.
+  var sparseIds = [{ type: "dns", value: "a.example" }];
+  sparseIds.length = 2;
+  check("96g2. newOrder refuses a sparse identifiers array",
+    (await acode(function () { return pki.acme.newOrder(Object.assign({}, base, { url: "https://ca/o", identifiers: sparseIds })); })) === "acme/bad-order");
+  function flipLength(first, then) {
+    var reads = 0;
+    return new Proxy([{ type: "dns", value: "a.example" }], { get: function (t, k, r) {
+      if (k === "length") { reads++; return reads === 1 ? first : then; }
+      return Reflect.get(t, k, r);
+    } });
+  }
+  var flipOrder = await acode(function () { return pki.acme.newOrder(Object.assign({}, base, { url: "https://ca/o", identifiers: flipLength(1, 0) })); });
+  check("96g2. newOrder reads the identifier count once, so a count of 1 then 0 is not an empty order (" + flipOrder + ")",
+    flipOrder === "NO-THROW");
+  var flipJws = await pki.acme.newOrder(Object.assign({}, base, { url: "https://ca/o", identifiers: flipLength(1, 2) }));
+  check("96g2. and a count of 1 then 2 signs the one identifier it counted",
+    JSON.stringify(b64uJson(flipJws.payload).identifiers) === JSON.stringify([{ type: "dns", value: "a.example" }]));
+  // 96g3. One ceiling, C.LIMITS.ACME_MAX_IDENTIFIERS, applies to every verb that takes an order's
+  // identifiers, so an order newOrder signs is one finalize accepts.
+  var maxIds = pki.C.LIMITS.ACME_MAX_IDENTIFIERS;
+  function manyIds(n) {
+    var out = [];
+    for (var mi = 0; mi < n; mi++) out.push({ type: "dns", value: "h" + mi + ".example.org" });
+    return out;
+  }
+  check("96g3. the identifier ceiling is above the 250 names a public CA allows on one order", maxIds >= 250);
+  check("96g3. newOrder signs an order of C.LIMITS.ACME_MAX_IDENTIFIERS identifiers",
+    (await acode(function () { return pki.acme.newOrder(Object.assign({}, base, { url: "https://ca/o", identifiers: manyIds(maxIds) })); })) === "NO-THROW");
+  check("96g3. finalize compares the CSR against an order of C.LIMITS.ACME_MAX_IDENTIFIERS identifiers",
+    (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: goodCsr, identifiers: manyIds(maxIds), accountJwk: acct.jwk })); })) === "acme/csr-identifier-mismatch");
+  check("96g3. newOrder refuses one identifier more than the ceiling",
+    (await acode(function () { return pki.acme.newOrder(Object.assign({}, base, { url: "https://ca/o", identifiers: manyIds(maxIds + 1) })); })) === "acme/bad-order");
+  check("96g3. finalize refuses one identifier more than the ceiling",
+    (await acode(function () { return pki.acme.finalize(Object.assign({}, base, { csr: goodCsr, identifiers: manyIds(maxIds + 1), accountJwk: acct.jwk })); })) === "acme/bad-input");
+  // 96g4. Each identifier is validated and copied before the next slot is read. Slot 1 is a getter that
+  // rewrites slot 0's record to the second name when it is read, so an order whose records were copied
+  // first and validated afterwards signed the second name twice.
+  function rewritingIds() {
+    var first = { type: "dns", value: "first.example" };
+    var ids = [first];
+    Object.defineProperty(ids, 1, { enumerable: true, configurable: true, get: function () {
+      first.value = "second.example";
+      return { type: "dns", value: "second.example" };
+    } });
+    return ids;
+  }
+  var rewritten = await pki.acme.newOrder(Object.assign({}, base, { url: "https://ca/o", identifiers: rewritingIds() }));
+  var rewrittenIds = b64uJson(rewritten.payload).identifiers;
+  check("96g4. newOrder signs the two names it was given when reading slot 1 rewrites slot 0's record (" +
+    JSON.stringify(rewrittenIds) + ")",
+    JSON.stringify(rewrittenIds) === JSON.stringify([{ type: "dns", value: "first.example" }, { type: "dns", value: "second.example" }]));
 
   // newAuthz: a single-identifier pre-authorization (RFC 8555 sec. 7.4.1) -> a kid-signed { identifier } payload;
   // a missing identifier fails closed, and (unlike an order) a wildcard authorization identifier is rejected.

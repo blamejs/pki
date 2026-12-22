@@ -307,6 +307,35 @@ async function testBounds() {
   for (var r = 0; r <= pki.constants.LIMITS.IDENTITY_MAX_REFERENCES; r++) refs.push("r" + r + ".example.com");
   check("64. a reference list past its cap is refused at the door",
     code(function () { pki.identity.match(cOne, refs); }) === "identity/too-many-references");
+  // Each reference is read and validated before the next slot is read: slot 1 is a getter that
+  // rewrites slot 0's record to the certificate's name when it is read, and the match still answers
+  // for the names the list held when each was read.
+  var firstRef = { type: "dns", value: "elsewhere.example" };
+  var rewritingRefs = [firstRef];
+  Object.defineProperty(rewritingRefs, 1, { enumerable: true, configurable: true, get: function () {
+    firstRef.value = "www.example.com";
+    return "other.example";
+  } });
+  var rewrittenMatch = pki.identity.match(cOne, rewritingRefs);
+  check("64a. a getter on reference 1 that rewrites reference 0's record does not make reference 0 match (" +
+    JSON.stringify(rewrittenMatch.matched) + ")", rewrittenMatch.matched === false);
+  // The reference count is read once: the cap and the walk see one number, and a length that is not
+  // a non-negative integer is identity/bad-input.
+  var refLenReads = 0;
+  var growingRefs = new Proxy(["www.example.com"], { get: function (t, k, rcv) {
+    if (k === "length") { refLenReads++; return refLenReads <= 2 ? 1 : 4294967295; }
+    return Reflect.get(t, k, rcv);
+  } });
+  var growStart = helpers.monotonicNow();
+  var growCode = code(function () { pki.identity.match(cOne, growingRefs); });
+  check("64b. a reference list answering 1 to the cap and 2^32-1 to the walk is read once (" + refLenReads +
+    " reads, " + growCode + ", " + (helpers.monotonicNow() - growStart) + " ms)", refLenReads === 1 && helpers.monotonicNow() - growStart < 2000);
+  var lyingRefs = new Proxy(["www.example.com"], { get: function (t, k, rcv) {
+    if (k === "length") return -1;
+    return Reflect.get(t, k, rcv);
+  } });
+  check("64c. a reference list whose length is not a non-negative integer is identity/bad-input",
+    code(function () { pki.identity.match(cOne, lyingRefs); }) === "identity/bad-input");
 
   var atCap = [];
   for (var k = 0; k < cap; k++) atCap.push(dnsEntry("k" + k + ".example.com"));

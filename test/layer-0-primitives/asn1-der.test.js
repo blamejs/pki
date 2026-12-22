@@ -1450,6 +1450,112 @@ function run() {
   testOidSubIdentifierCap();
   testReadStringValidation();
   testImplicitRetag();
+  testLengthGetterReplaced();
+  testEncodingsAreOwnAllocations();
+  testSequenceTlvContentViews();
+}
+
+// Every byte string the codec assembles is an allocation of its own. Buffer.concat places a short
+// result in node's shared Buffer pool, where an OCTET STRING holding a private key stays after the
+// caller clears or drops the encoding.
+function testEncodingsAreOwnAllocations() {
+  var a = pki.asn1, b = a.build;
+  function own(buf) { return buf.byteOffset === 0 && buf.buffer.byteLength === buf.length; }
+  var secret = Buffer.alloc(32, 0x5a);
+  var seg1 = b.octetString(Buffer.alloc(3, 1)), seg2 = b.octetString(Buffer.alloc(2, 2));
+  var ber = Buffer.alloc(4 + seg1.length + seg2.length);
+  ber[0] = 0x24; ber[1] = 0x80; seg1.copy(ber, 2); seg2.copy(ber, 2 + seg1.length);
+  var berNode = a.decode(ber, { ber: true });
+  var ctxBer = Buffer.from(ber);
+  ctxBer[0] = 0xa0;
+  var cases = [
+    ["build.octetString", b.octetString(secret)],
+    ["build.integer", b.integer(secret)],
+    ["build.bitString", b.bitString(secret)],
+    ["build.sequence", b.sequence([b.octetString(secret)])],
+    ["encode", a.encode(0x80, false, 0, secret)],
+    ["sequenceTlv over a primitive node", a.sequenceTlv(a.decode(b.octetString(b.integer(1n))))],
+    ["sequenceTlv over a constructed node", a.sequenceTlv(a.decode(b.contextConstructed(6, b.octetString(secret))))],
+    ["a BER constructed OCTET STRING's reassembled content", berNode.content],
+    ["read.octetStringImplicit over BER segments", a.read.octetStringImplicit(a.decode(ctxBer, { ber: true }), 0)],
+  ];
+  for (var i = 0; i < cases.length; i++) {
+    check("OA-" + i + ". " + cases[i][0] + " returns an allocation of its own, outside the shared Buffer pool",
+      own(cases[i][1]));
+  }
+}
+
+// Every reader and builder measures a byte view through the captured byte-length getter. On a typed
+// array `length` is a configurable accessor on the shared prototype, and a Buffer also accepts an own
+// `length` property, so a measure read from `.length` is whatever that property answers while the
+// bytes stay the same. Each case is run twice: once with an own `length` on the one view the case
+// hands in, and once with the prototype getter replaced. The replacement lies only for views of the
+// case's real size and reports the truth for every other view, so the parse around the measured view
+// is untouched and the one decision the vector moves is the measure. The verdict under the lie has to
+// equal the verdict without it.
+function testLengthGetterReplaced() {
+  var a = pki.asn1, r = a.read, b = a.build;
+  var taProto = Object.getPrototypeOf(Uint8Array.prototype);
+  var realLen = Object.getOwnPropertyDescriptor(taProto, "length");
+  var realGet = realLen.get;
+  function D(h) { return a.decode(Buffer.from(h, "hex")); }
+  function render(res) {
+    if (res.e) return "err:" + (res.e.code || res.e.name);
+    var v = res.v;
+    if (v === null) return "ok:null";
+    if (typeof v === "bigint" || typeof v === "boolean" || typeof v === "string") return "ok:" + typeof v + ":" + String(v);
+    if (Buffer.isBuffer(v)) return "ok:hex:" + v.toString("hex");
+    if (v && typeof v === "object" && "unusedBits" in v) return "ok:bits:" + v.unusedBits + ":" + Buffer.from(v.bytes).toString("hex");
+    return "ok:" + Object.prototype.toString.call(v);
+  }
+  function attempt(fn) { try { return { v: fn() }; } catch (e) { return { e: e }; } }
+  // Each case: `make` returns { view, call } fresh per run, `size` is the view's real byte length,
+  // and `lie` is the length the replaced property reports for it.
+  var CASES = [
+    { name: "read.boolean", size: 1, lie: 2, make: function () { var n = D("0101ff"); return { view: n.content, call: function () { return r.boolean(n); } }; } },
+    { name: "read.booleanImplicit", size: 1, lie: 2, make: function () { var n = D("8001ff"); return { view: n.content, call: function () { return r.booleanImplicit(n, 0); } }; } },
+    { name: "read.integer", size: 1, lie: 2, make: function () { var n = D("020180"); return { view: n.content, call: function () { return r.integer(n); } }; } },
+    { name: "read.integerImplicit", size: 1, lie: 2, make: function () { var n = D("800180"); return { view: n.content, call: function () { return r.integerImplicit(n, 0); } }; } },
+    { name: "read.enumerated", size: 1, lie: 2, make: function () { var n = D("0a0180"); return { view: n.content, call: function () { return r.enumerated(n); } }; } },
+    { name: "read.bitString", size: 2, lie: 1, make: function () { var n = D("03020102"); return { view: n.content, call: function () { return r.bitString(n); } }; } },
+    { name: "read.bitStringImplicit", size: 2, lie: 1, make: function () { var n = D("81020102"); return { view: n.content, call: function () { return r.bitStringImplicit(n, 1); } }; } },
+    { name: "read.nullValue", size: 0, lie: 8, make: function () { var n = D("0500"); return { view: n.content, call: function () { return r.nullValue(n); } }; } },
+    { name: "read.nullImplicit", size: 0, lie: 8, make: function () { var n = D("8000"); return { view: n.content, call: function () { return r.nullImplicit(n, 0); } }; } },
+    { name: "read.oid", size: 3, lie: 2, make: function () { var n = D("06032a0304"); return { view: n.content, call: function () { return r.oid(n); } }; } },
+    { name: "read.string IA5String with a high byte", size: 2, lie: 1, make: function () { var n = D("16026180"); return { view: n.content, call: function () { return r.string(n); } }; } },
+    { name: "read.string VisibleString with a control byte", size: 2, lie: 1, make: function () { var n = D("1a024101"); return { view: n.content, call: function () { return r.string(n); } }; } },
+    { name: "read.string BMPString", size: 2, lie: 3, make: function () { var n = D("1e020041"); return { view: n.content, call: function () { return r.string(n); } }; } },
+    { name: "read.string UniversalString", size: 4, lie: 5, make: function () { var n = D("1c0400000041"); return { view: n.content, call: function () { return r.string(n); } }; } },
+    { name: "decode with a trailing byte", size: 3, lie: 2, make: function () { var buf = Buffer.from("050000", "hex"); return { view: buf, call: function () { return a.decode(buf); } }; } },
+    { name: "build.integer from non-minimal content", size: 2, lie: 1, make: function () { var buf = Buffer.from("0001", "hex"); return { view: buf, call: function () { return b.integer(buf); } }; } },
+    { name: "build.octetString", size: 3, lie: 2, make: function () { var buf = Buffer.from("aabbcc", "hex"); return { view: buf, call: function () { return b.octetString(buf); } }; } },
+    { name: "build.bitString with a set unused bit", size: 1, lie: 2, make: function () { var buf = Buffer.from("01", "hex"); return { view: buf, call: function () { return b.bitString(buf, 1); } }; } },
+    { name: "build.sequence", size: 5, lie: 4, make: function () { var buf = Buffer.from("0403aabbcc", "hex"); return { view: buf, call: function () { return b.sequence([buf]); } }; } },
+    { name: "sequenceTlv", size: 3, lie: 2, make: function () { var buf = Buffer.from("aabbcc", "hex"); return { view: buf, call: function () { return a.sequenceTlv({ content: buf }); } }; } },
+    { name: "build.implicit", size: 3, lie: 4, make: function () { var buf = Buffer.from("020102", "hex"); return { view: buf, call: function () { return b.implicit(0, buf); } }; } },
+  ];
+  CASES.forEach(function (c) {
+    var truth = render(attempt(c.make().call));
+
+    var own = c.make();
+    Object.defineProperty(own.view, "length", { value: c.lie, configurable: true });
+    var ownOut = render(attempt(own.call));
+    check("an own `length` on the view does not change " + c.name + " (" + ownOut + ", want " + truth + ")", ownOut === truth);
+
+    var shared = c.make();
+    var res;
+    try {
+      Object.defineProperty(taProto, "length", {
+        get: function () { var n = realGet.call(this); return n === c.size ? c.lie : n; },
+        configurable: true,
+      });
+      res = attempt(shared.call);
+    } finally {
+      Object.defineProperty(taProto, "length", realLen);
+    }
+    var protoOut = render(res);
+    check("a replaced typed-array `length` getter does not change " + c.name + " (" + protoOut + ", want " + truth + ")", protoOut === truth);
+  });
 }
 
 // build.implicit -- IMPLICIT [tag] retag of a UNIVERSAL TLV: replace the tag, preserve the source P/C bit
@@ -1602,6 +1708,21 @@ function testNamedBitString() {
   }
   check("and the encoder stored at no array index while it built them (" + encStores + " stores)",
     encStores === 0);
+}
+
+// A SEQUENCE's content may be any byte view: its bytes are copied whatever the view's element type, so
+// a DataView or a Uint16Array over `05 00` writes `30 02 05 00`, never a length with zeros behind it.
+function testSequenceTlvContentViews() {
+  var bytes = Uint8Array.from([0x05, 0x00]);
+  var dv = new DataView(bytes.buffer.slice(0));
+  var u16 = new Uint16Array(bytes.buffer.slice(0));
+  var withOffset = new DataView(Uint8Array.from([0xff, 0x05, 0x00, 0xff]).buffer, 1, 2);
+  [["a DataView", dv], ["a Uint16Array", u16], ["a DataView at an offset", withOffset]].forEach(function (row) {
+    var out = null, err = null;
+    try { out = pki.asn1.sequenceTlv({ content: row[1] }); } catch (e) { err = e; }
+    check("sequenceTlv copies the bytes of " + row[0] + " content (" + (out ? out.toString("hex") : err && err.message) + ")",
+      out !== null && out.toString("hex") === "30020500");
+  });
 }
 
 module.exports = { run: run };

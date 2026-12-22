@@ -28,6 +28,8 @@
  *              [--time ISO] [--distrusted-key H[,H...]]
  *   pki sign <file> --cert <c> --key <k>  produce a CMS SignedData over the file (pki.cms.sign)
  *              [--detached] [--pss] [--digest D] [--pem] [--out F]
+ *   pki mcp [--allow-network]             a Model Context Protocol server on stdin and stdout (pki.mcp.serve)
+ *              [--allow-private-network] [--allow-port N] [--root <dir>]
  *
  * H in --distrusted-key is the SHA-256 digest of a certificate's DER SubjectPublicKeyInfo, as 64
  * hexadecimal characters. The flag repeats, and one value may hold several digests separated by
@@ -44,6 +46,7 @@
  */
 
 var fs  = require("node:fs");
+var net = require("node:net");
 var pki = require("../index.js");
 
 // One line stays one line. A path comes from the command line, and a carriage return or newline in one
@@ -82,7 +85,19 @@ function fail(msg) {
 // on disk rather than on stdout; for every other verb stdout IS the product and a failure to write it
 // is the command failing.
 var wroteToDisk = false;
+// Set by the MCP server while it runs: stderr carries only its log lines then, and a stderr that fails
+// (a client that closed its end) stops the logging instead of ending a session still served on stdin
+// and stdout.
+var _onMcpStderrLost = null;
+// Set by the MCP server while it runs: a stdout failure is reported through its bounded log writer,
+// which does not wait on a stderr pipe the client is not reading, and the process then exits.
+var _mcpLogLine = null;
 function _onOutputError(stream, e) {
+  if (stream === "stderr" && _onMcpStderrLost !== null) { _onMcpStderrLost(); return; }
+  if (stream !== "stderr" && _mcpLogLine !== null) {
+    _mcpLogLine(stream + " could not be written (" + e.message + ")");
+    process.exit(1);
+  }
   if (stream !== "stderr") {
     try {
       process.stderr.write("pki: " + stream + " could not be written (" + e.message + ")" +
@@ -114,6 +129,7 @@ var VERB_FLAGS = {
   verify:  { anchor: "value", time: "value", "distrusted-key": "list" },
   sign:    { cert: "value", key: "value", detached: "switch", pss: "switch", digest: "value",
     pem: "switch", out: "value" },
+  mcp:     { "allow-network": "switch", "allow-private-network": "switch", "allow-port": "list", root: "value" },
 };
 
 // A refused command line: the reason on one line, then the verb's usage, on stderr, and a non-zero
@@ -201,8 +217,8 @@ function readForLib(file) {
   // DER reading's parse failure would send the reader after a fault in the wrong structure.
   if (PEM_BLOCK_RE.test(bytes.toString("latin1"))) {
     return fail(file + " reads as both one complete DER value and a PEM block, so which was meant " +
-      "cannot be read from the bytes: run `pki convert " + file + " --to pem` to settle it as the " +
-      "DER value, or delete the bytes before its -----BEGIN line to settle it as the PEM block");
+      "cannot be read from the bytes: run `pki convert " + file + " --to pem --label LABEL` to settle it as " +
+      "the DER value, with the label of the structure it is, or delete the bytes before its -----BEGIN line to settle it as the PEM block");
   }
   return bytes;
 }
@@ -382,7 +398,7 @@ var createdFiles = [];
 // size and timestamp carry the comparison alone, which cannot distinguish a replacement that matches
 // both.
 function _claimCreated(file, fd) {
-  var rec = { path: file, size: null, mtimeMs: null, ino: null, dev: null, nlink: null };
+  var rec = { path: file, size: null, mtimeNs: null, ino: null, dev: null, nlink: null };
   _identify(rec, fd);
   createdFiles.push(rec);
   return rec;
@@ -392,17 +408,21 @@ function _claimCreated(file, fd) {
 // replaced the file in between had its replacement's size and timestamp adopted as this run's own, and
 // cleanup then deleted that replacement: the comparison meant to prevent exactly that was reading the
 // wrong file.
+// The inode and device are read with `bigint: true`: a 64-bit NTFS file ID can exceed 2^53, and two
+// such IDs read as numbers can round to the same value, which would let a replacement pass as this
+// run's file.
+var STAT_BIGINT = { bigint: true };
 function _identify(rec, fd) {
   try {
-    var st = fs.fstatSync(fd);
-    rec.ino = st.ino; rec.dev = st.dev; rec.nlink = st.nlink;
+    var st = fs.fstatSync(fd, STAT_BIGINT);
+    rec.ino = st.ino; rec.dev = st.dev; rec.nlink = Number(st.nlink);
   } catch (_e) { /* allow:swallow-unverified unstattable; the record carries no identity and is kept */ }
 }
 function _sealCreated(rec, fd) {
   try {
-    var st = fs.fstatSync(fd);
-    rec.size = st.size; rec.mtimeMs = st.mtimeMs;
-    rec.ino = st.ino; rec.dev = st.dev; rec.nlink = st.nlink;
+    var st = fs.fstatSync(fd, STAT_BIGINT);
+    rec.size = st.size; rec.mtimeNs = st.mtimeNs;
+    rec.ino = st.ino; rec.dev = st.dev; rec.nlink = Number(st.nlink);
   } catch (_e) { /* allow:swallow-unverified unstattable; the claim-time identity stands */ }
 }
 // One line about one file, on the stream that reports them. A stream that cannot be written carries no
@@ -421,8 +441,10 @@ process.on("exit", function (code) {
   if (code === 0 || wroteToDisk) return;
   for (var i = 0; i < createdFiles.length; i++) {
     var rec = createdFiles[i];
+    // One stat call, so the identity and the size, timestamp and link count compared below are all of
+    // the one file at the path at that moment.
     var now = null, statErr = null;
-    try { now = fs.statSync(rec.path); }
+    try { now = fs.statSync(rec.path, STAT_BIGINT); }
     catch (e0) { statErr = e0; }
     if (statErr !== null) {
       // Anything but ENOENT means the path could not be looked at, which is not the same as the file
@@ -441,11 +463,11 @@ process.on("exit", function (code) {
     }
     // A different inode under the same name is a different file, whatever its size and timestamp say,
     // so that comparison runs first where the platform reports one.
-    var known = rec.ino !== null && rec.ino !== 0 && now.ino !== 0;
+    var known = rec.ino !== null && rec.ino !== 0n && now.ino !== 0n;
     var leave = null;
     if (known && (now.ino !== rec.ino || now.dev !== rec.dev)) {
       leave = " was replaced since this run created it and was left in place";
-    } else if (now.nlink > 1) {
+    } else if (now.nlink > 1n) {
       // An exclusive create gives a file ONE name, so a second one was added by somebody else, and
       // unlinking this name would remove the name and leave the content. Asked of what is on disk NOW
       // rather than against the count this run recorded: recorded, a link added before the record was
@@ -453,7 +475,7 @@ process.on("exit", function (code) {
       // the unlink through while another name still held the bytes.
       leave = " has more than one link, so removing this name would leave the content, and it was " +
         "left in place";
-    } else if (rec.size !== null && (now.size !== rec.size || now.mtimeMs !== rec.mtimeMs)) {
+    } else if (rec.size !== null && (now.size !== rec.size || now.mtimeNs !== rec.mtimeNs)) {
       leave = " changed since this run created it and was left in place";
     } else if (!known && rec.size === null) {
       // No identity from the platform and no completed write: the file at this path cannot be told
@@ -896,19 +918,55 @@ function cmdFetch(args) {
 // pki convert <file> --to der|pem -- transcode between DER and PEM. The input encoding is
 // auto-detected; the bytes must be well-formed DER (we never wrap/emit garbage).
 var CONVERT_USAGE = "usage: pki convert <file> --to der|pem [--label LABEL]";
+// The label --to pem writes for a structure when none is given.
+var CONVERT_DEFAULT_LABEL = { x509: "CERTIFICATE", crl: "X509 CRL", csr: "CERTIFICATE REQUEST", cms: "CMS",
+  attrcert: "ATTRIBUTE CERTIFICATE", "ocsp-request": "OCSP REQUEST", "ocsp-response": "OCSP RESPONSE",
+  tsp: "TIMESTAMP RESPONSE", cmp: "CMP", crmf: "CERT REQUEST MESSAGES", trustanchor: "TRUST ANCHOR LIST",
+  pkcs8: "PRIVATE KEY", pkcs12: "PKCS12" };
 function cmdConvert(args) {
   var file = args._[0], to = args.to;
   if (!file) fail(CONVERT_USAGE);
   if (to !== "der" && to !== "pem") fail("convert: --to must be 'der' or 'pem'");
   var input = readDer(file);
   try { pki.asn1.decode(input.der); } catch (e) { return fail("input is not well-formed DER: " + (e.code || e.message)); }
+  // readDer settled the bytes as DER. DER that is all text up to a PEM block has two readings as a
+  // Buffer, so it goes to the library as PEM text, which has one.
+  var settled = /^[\s!-~\xef\xbb\xbf]*?-----BEGIN/.test(input.der.toString("latin1"))
+    ? pki.schema.pem.encodeBundle([{ label: "DER", der: input.der }]) : input.der;
+  // The label, on the input PEM or on --label, says what the bytes are. One naming a structure the
+  // toolkit reads is held to that structure's parser, and under any other the bytes convert as
+  // generic DER. With no label the structure is detected, and must parse as the one detected.
+  var format = null;
+  if (!input.label && !args.label) {
+    try {
+      format = pki.schema.detectFormat(settled);
+      if (format !== null) pki.schema.parse(settled);
+    } catch (e) {
+      return fail((e.code || "convert/bad-input") + ": " + (format === null ? "" : "the " + format + " structure does not parse: ") + e.message);
+    }
+  }
+  var checkLabel = function (label) {
+    try { pki.schema.pem.checkLabel(label, settled); }
+    catch (e) { fail((e.code || "convert/bad-input") + ": the label " + label + " does not name the structure of the input: " + e.message); }
+  };
+  if (input.label) checkLabel(input.label);
+  if (args.label) checkLabel(args.label);
   if (to === "der") { process.stdout.write(input.der); return; }
-  var label = args.label || input.label || "CERTIFICATE";
+  var label = args.label || input.label ||
+    (format !== null && Object.prototype.hasOwnProperty.call(CONVERT_DEFAULT_LABEL, format) ? CONVERT_DEFAULT_LABEL[format] : null);
+  if (label === null) {
+    return fail(format !== null
+      ? "convert: a " + format + " structure has no default PEM label; pass --label"
+      : "convert: the input is not a structure pki recognizes; pass --label");
+  }
+  checkLabel(label);
   // The armor label must be re-readable by the library's PEM grammar (uppercase A-Z0-9 words,
   // single spaces) -- reject a lowercase/invalid label rather than emit an unparseable file.
   if (!/^[A-Z0-9]+( [A-Z0-9]+)*$/.test(label)) return fail("convert: --label must be an uppercase A-Z0-9 label with single spaces (RFC 7468)");
-  var b64 = input.der.toString("base64").replace(/(.{1,64})/g, "$1\n");
-  process.stdout.write("-----BEGIN " + label + "-----\n" + b64 + "-----END " + label + "-----\n");
+  var pemText;
+  try { pemText = pki.schema.pem.encodeBundle([{ label: label, der: input.der }]); }
+  catch (e) { return fail((e.code || "convert/bad-input") + ": " + e.message); }
+  process.stdout.write(pemText);
 }
 
 // pki verify <cert>... --anchor <cert> -- validate an ordered certification path
@@ -966,7 +1024,176 @@ function cmdSign(args) {
 // Buffer. cms.sign accepts either for the certificate and needs a string for a PEM private key.
 function _asPemOrDer(buf) { return buf[0] === 0x2d ? buf.toString("latin1") : buf; }
 
-var USAGE = "usage: pki <version|oid|parse|inspect|keygen|csr|issue|fetch|lint|convert|verify|sign> [args]\n";
+var MCP_USAGE = "usage: pki mcp [--allow-network [--allow-private-network] [--allow-port N]...] [--root <dir>]\n" +
+  "  Runs a Model Context Protocol server on stdin and stdout. An MCP client starts it; it is not\n" +
+  "  used interactively. Log lines go to stderr. The server speaks MCP 2026-07-28 and the\n" +
+  "  initialize-based revisions 2025-11-25 and 2025-06-18.\n" +
+  "  The tools are oid, inspect, parse_certificate, lint, lint_rules, verify_path and convert.\n" +
+  "  inspect, lint and convert read certificates, CRLs, requests, OCSP messages, timestamps and\n" +
+  "  CMS messages passed as PEM text or base64 DER; parse_certificate reads an X.509 certificate,\n" +
+  "  verify_path a chain and an anchor, and oid a name or dotted OID. Every tool refuses input\n" +
+  "  holding a PKCS#8, encrypted PKCS#8, PKCS#1,\n" +
+  "  SEC 1, DSA or PKCS#12 private-key structure, or a PEM block labeled as a private key. The\n" +
+  "  structure is found inside another structure and in the content of any primitive value, such\n" +
+  "  as an OCTET STRING, BIT STRING, INTEGER or text string, to 8 levels of encapsulation; input\n" +
+  "  that still holds DER at that depth is refused.\n" +
+  "  --allow-network          adds fetch_chain, which opens a TLS connection to a URL the client\n" +
+  "                           names; it reaches public addresses on port 443 only\n" +
+  "  --allow-private-network  lets fetch_chain reach loopback, private and link-local addresses\n" +
+  "  --allow-port N           lets fetch_chain connect to port N instead of 443; repeat for more\n" +
+  "  --root <dir>             lets tools read a file by a path relative to <dir>; only certificates,\n" +
+  "                           CRLs, requests, OCSP, timestamp, CMS and other public structures are read;\n" +
+  "                           a path through a symbolic link or junction is refused, and so is every\n" +
+  "                           path once <dir> or a directory above it is replaced. Outside Linux, no\n" +
+  "                           untrusted process may be able to rename <dir>, its parents or anything\n" +
+  "                           under it while the server runs\n" +
+  "  Tool results carry text from the input, such as subject names, which whoever made the input chose.";
+
+// The stream the MCP server writes its messages to. On Windows, Node's process.stdout writes to a pipe
+// synchronously: the net.Socket it builds for descriptor 1 calls setBlocking(true) on the pipe handle
+// and replaces its write with fs.writeSync. A client that stops reading stdout then holds the whole
+// process inside one write, so the output stall timer never fires and closing stdin does not end the
+// session. A writer built through fs.createWriteStream on descriptor 1 leaves the event loop free, but
+// its blocked write occupies a libuv thread-pool thread, and process.exit then waits for that thread
+// to finish the write it cannot finish.
+//
+// On Windows this returns a second net.Socket over the same pipe handle with blocking turned off.
+// libuv then writes to the pipe asynchronously: through overlapped I/O, or, on a pipe opened without
+// overlapped I/O, on a Windows thread-pool thread that process.exit does not wait for. The stall
+// timer fires and the process exits. Nothing else writes to stdout while the server runs, so the
+// messages are not interleaved with writes made through process.stdout.
+//
+// process.stdout is returned unchanged where it is not a pipe (a file or a console) and on other
+// platforms, where libuv already writes to a pipe asynchronously. A write error reaches the same
+// handler as a process.stdout write error.
+function _mcpOutput() {
+  if (process.platform !== "win32") return process.stdout;
+  var handle = process.stdout._handle;
+  if (!handle || typeof handle.setBlocking !== "function" || process.stdout._type !== "pipe") return process.stdout;
+  if (handle.setBlocking(false) !== 0) return process.stdout;
+  var out = new net.Socket({ handle: handle, readable: false, writable: true });
+  out.on("error", function (e) { _onOutputError("stdout", e); });
+  return out;
+}
+
+// The most bytes of log lines the MCP server holds for a piped stderr whose writes have not completed.
+// A line that would take the held bytes past this is dropped and counted.
+var MCP_LOG_QUEUE_BYTES = pki.C.BYTES.kib(64);
+
+// The writer the MCP server's log lines go to when stderr is a pipe. A client that pipes stderr and
+// stops reading it fills the pipe. On Windows, Node's process.stderr writes to a pipe synchronously,
+// in the same way as process.stdout (see _mcpOutput), and the process then stops inside one log write:
+// the session cannot see its input end, and a log line written before a stalled output is closed
+// stops that close from happening. On other platforms Node writes a piped stderr without blocking and
+// queues in memory every line the pipe has not taken, with no limit on the queue.
+//
+// With stderr a pipe, the writer holds at most MCP_LOG_QUEUE_BYTES of lines whose writes have not
+// completed. It drops a line past that and counts it, and once the held bytes fall below the cap it
+// writes one line giving the number dropped. On Windows the writer is a second net.Socket on the
+// stderr pipe handle with blocking turned off, and a write completes no sooner than the next turn of
+// the event loop, so lines logged in one turn count in full against the cap and a burst of more than
+// MCP_LOG_QUEUE_BYTES is dropped in part even when the client reads stderr. A write error on that
+// socket reaches the same handler as a process.stderr write error. restore() turns blocking back on,
+// so a message written through process.stderr before the process exits is written in full. On other
+// platforms the writer is process.stderr itself and restore() does nothing.
+//
+// Where stderr is a file or a console, the writer writes through process.stderr as before and
+// restore() does nothing.
+function _mcpLog() {
+  // A write error on stderr, reported through its 'error' event or thrown by the write, stops every
+  // later log line; the session goes on over stdin and stdout.
+  var lost = false;
+  _onMcpStderrLost = function () { lost = true; };
+  var plain = {
+    log: function (line) {
+      if (lost) return;
+      try { process.stderr.write("pki mcp: " + line + "\n"); } catch (_e) { lost = true; }
+    },
+    restore: function () {},
+  };
+  if (process.stderr._type !== "pipe") return plain;
+  var err = process.stderr;
+  var restore = function () {};
+  if (process.platform === "win32") {
+    var handle = process.stderr._handle;
+    if (!handle || typeof handle.setBlocking !== "function") return plain;
+    if (handle.setBlocking(false) !== 0) return plain;
+    err = new net.Socket({ handle: handle, readable: false, writable: true });
+    err.on("error", function (e) { _onOutputError("stderr", e); });
+    restore = function () { handle.setBlocking(true); };
+  }
+  var dropped = 0;
+  function room(bytes) { return err.writableLength + bytes <= MCP_LOG_QUEUE_BYTES; }
+  function reportDropped() {
+    if (dropped === 0) return;
+    var note = Buffer.from("pki mcp: " + dropped + " log line(s) were dropped while " +
+      (MCP_LOG_QUEUE_BYTES / pki.C.BYTES.kib(1)) + " KiB of earlier log output waited to be written to stderr\n", "utf8");
+    if (lost || !room(note.length)) return;
+    dropped = 0;
+    try { err.write(note, written); } catch (_e) { lost = true; }
+  }
+  // Each completed write checks for a pending count. A 'drain' event cannot carry it: the cap is no
+  // larger than the stream's default highWaterMark of 64 KiB, so a write seldom returns false and the
+  // stream seldom emits 'drain'.
+  function written(e) { if (!e) reportDropped(); }
+  return {
+    log: function (line) {
+      if (lost) return;
+      reportDropped();
+      var text = Buffer.from("pki mcp: " + line + "\n", "utf8");
+      if (dropped > 0 || !room(text.length)) { dropped++; return; }
+      try { err.write(text, written); } catch (_e) { lost = true; }
+    },
+    restore: restore,
+  };
+}
+
+// Whether `text` is one to five ASCII decimal digits, the form --allow-port takes.
+function _isPortDigits(text) {
+  if (typeof text !== "string" || text.length < 1 || text.length > 5) return false;
+  for (var i = 0; i < text.length; i++) {
+    var c = text.charCodeAt(i);
+    if (c < 0x30 || c > 0x39) return false;
+  }
+  return true;
+}
+
+// pki mcp -- the Model Context Protocol server on stdin and stdout. Every argument is checked before
+// the server starts. From then on stdout carries protocol messages only, so nothing here calls `fail`.
+function cmdMcp(args) {
+  if (args._.length) return usageError("mcp", "pki mcp takes no positional argument; it was given " + args._[0]);
+  if (args["allow-private-network"] && !args["allow-network"]) {
+    return usageError("mcp", "--allow-private-network needs --allow-network");
+  }
+  if (args["allow-port"] !== undefined && !args["allow-network"]) {
+    return usageError("mcp", "--allow-port needs --allow-network");
+  }
+  var opts = {
+    input: process.stdin,
+    output: _mcpOutput(),
+  };
+  if (args["allow-network"]) opts.allowNetwork = true;
+  if (args["allow-private-network"]) opts.allowPrivateNetwork = true;
+  if (args["allow-port"] !== undefined) {
+    opts.allowPorts = args["allow-port"].map(function (p) {
+      var n = _isPortDigits(p) ? Number(p) : NaN;
+      if (!(n >= 1 && n <= 65535)) return usageError("mcp", "--allow-port takes a port number from 1 to 65535, not " + p);
+      return n;
+    });
+  }
+  if (args.root !== undefined) opts.root = args.root;
+  // The argument checks above write a refusal through process.stderr while it still writes
+  // synchronously. On Windows, _mcpLog turns that off for a piped stderr.
+  var diagnostics = _mcpLog();
+  opts.log = diagnostics.log;
+  var session;
+  try { session = pki.mcp.serve(opts); }
+  catch (e) { diagnostics.restore(); return fail((e.code || "mcp/error") + ": " + e.message); }
+  _mcpLogLine = diagnostics.log;
+  return session.closed.then(function (end) { process.exit(end.inputFailed ? 1 : 0); });
+}
+
+var USAGE = "usage: pki <version|oid|parse|inspect|keygen|csr|issue|fetch|lint|convert|verify|sign|mcp> [args]\n";
 
 // The usage line each verb prints, by verb. `main` answers `pki <verb> --help` from this table, so
 // every verb answers help the way `pki --help` does: on stdout, with a zero exit code. A verb reached
@@ -976,7 +1203,7 @@ var VERB_USAGE = {
   version: VERSION_USAGE, "--version": VERSION_USAGE, "-v": VERSION_USAGE,
   oid: OID_USAGE, parse: PARSE_USAGE, inspect: INSPECT_USAGE, keygen: KEYGEN_USAGE,
   csr: CSR_USAGE, issue: ISSUE_USAGE, fetch: FETCH_USAGE, lint: LINT_USAGE,
-  convert: CONVERT_USAGE, verify: VERIFY_USAGE, sign: SIGN_USAGE,
+  convert: CONVERT_USAGE, verify: VERIFY_USAGE, sign: SIGN_USAGE, mcp: MCP_USAGE,
 };
 // Own properties only, so a verb name that happens to be a name on Object.prototype does not read as
 // a verb the table carries.
@@ -1014,6 +1241,7 @@ function main(argv) {
     case "convert": return cmdConvert(parseArgs(rest, "convert"));
     case "verify":  return cmdVerify(parseArgs(rest, "verify"));
     case "sign":    return cmdSign(parseArgs(rest, "sign"));
+    case "mcp":     return cmdMcp(parseArgs(rest, "mcp"));
     case undefined: case "help": case "--help": case "-h":
       process.stdout.write(USAGE);
       return;

@@ -151,6 +151,28 @@ async function run() {
   var o20 = await pki.pkcs12.open(pfx20, "P", { recipientKey: rsaR.key, recipientCert: rsaR.cert });
   check("20 the convenience form round-trips the key + cert", o20.keys.length === 1 && o20.certs.length === 1);
 
+  // ---- 21. each recipient certificate and each CA certificate is copied before the next slot is read ----
+  // An accessor at index 1 that zeroes the bytes at index 0 runs after index 0 was copied, so the
+  // store is still enveloped to recipient 0 and still carries CA certificate 0 as passed.
+  var otherR = makeRecipient("rsa");
+  var rcptSlotZero = Buffer.from(rsaR.cert);
+  var rcptAccessorList = [rcptSlotZero];
+  Object.defineProperty(rcptAccessorList, 1, { enumerable: true, configurable: true,
+    get: function () { rcptSlotZero.fill(0); return otherR.cert; } });
+  var caSlotZero = Buffer.from(sgn.cert);
+  var caAccessorList = [caSlotZero];
+  Object.defineProperty(caAccessorList, 1, { enumerable: true, configurable: true,
+    get: function () { caSlotZero.fill(0); return otherR.cert; } });
+  var o21 = null, o21Code = "NO-THROW";
+  try {
+    var pfx21 = await pki.pkcs12.build({ key: payload.key, cert: payload.cert, ca: caAccessorList },
+      { recipientCerts: rcptAccessorList, password: "P" });
+    o21 = await pki.pkcs12.open(pfx21, "P", { recipientKey: rsaR.key, recipientCert: rsaR.cert });
+  } catch (e) { o21Code = e.code || e.constructor.name; }
+  check("21 accessors at recipientCerts[1] and ca[1] that zero index 0 leave index 0 as passed (" + o21Code + ")",
+    o21 !== null && o21.keys.length === 1 && o21.certs.length === 3 &&
+    o21.certs.some(function (c) { return Buffer.compare(c.cert, sgn.cert) === 0; }));
+
   console.log("CHECKS " + helpers.getChecks());
 }
 

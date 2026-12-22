@@ -199,7 +199,17 @@ async function testCollidingSignerCert() {
   // a (code, message) error FACTORY, not a class -- passing a class made it call the class without
   // `new`. Fuzzer-found reproducer (control byte in the signer cert issuer CN).
   var CTRL_DN = "MIIDNgYJKoZIhvcNAQcCoIIDJzCCAyMCAQExDTALBglghkgBZQMEAgEwMAYJKoZIhvcNAQcBoCMEIWhlbGxvIENNUyBTaWduZWREYXRhIHZlcmlmaWNhdGlvbqCCAVUwggFRMIH5oAMCAQICFBKb5wRioFwAWFI0UitKp50hymL4MAoGCCqGSM49BAMCMBgxFjAUBgNVBAMMDUNNUyBFAAAAAAAAAAAwHhcNMjYwNzEzMTk0MTEwWhcNMzYwNzEwMTk0MTEwWjAYMRYwFAYDVQQDDA1DTVMgRUMgU2lnbmVyMFkwEwYHKoZIzj0CAQYIKobOPQFIAwcDQgAEO5Cm7ZlKPMJql9Kv0kc0kZM0ySzP3lsiwNocPb2v4YvZCKK3S2NnvwO80XibHg7/rvj9vbxH/c6oEYI1CkkamKMhMB8wHQYDVR0OBBYEFMfQePWAY9Mmh236ceGi6rP42qGcMAoGCCqGSM49BAMCA0cAMEQCIEy9WcbDNeH3QKawlrd8pTbdDBVk6P31Dp/9/ODG2k2AAiATyR1REzj+qCCSTftWgNZBdZw37PTh3SZTyWzd3WUj0jGCAYIwggF+AgEBMDAwGDEWMBQGA1UEAwwNQ01TIEVDIFNpZ25lcgIUEpvnBGKgXABYUjRSK0qnnSHKYvgwCwYJYIZIAWUDBAIBoIHkMBgGCSqGSIb3DQEJAzELBgkqhkiG9w0BBwEwHAYJ1nm3efcNAQkFMQ8XDTI2MDcxMzE5NDExMFowLwYJKoZIhvcNAQkEMSIEID8oZDYwsuqHSt0BLC4SbzD+QnSOaxX/Tfdd3wm+EtGkMHkGCSqGSIb3DQEJDzFsMGowCwYJYIZKAWUD+v7VzwsGCWCGSAFlAwQBFjALBglghkgBZQMEAQIwCgYIKoZIhvcNAwcwDgYIKoZIhvcNAwICAgCAMA0GCCqGSIb3DQMCAgFAMAcGBSsOAwIHMA0GCCqGSIb3DQMCAgEoMAoGCCqGSM49BAMCBEcwRQIgSz+DvXbv53iYxIfQeb+HQDT42qGcMAoGCCqGSM49BAMCA0cAMEQCIEy97W2S9TRqOeTXBvGJEryGcd1M6FOjaNu6RA==";
-  await rejects("control-byte issuer DN in signer cert -> typed cms/bad-name (not a raw TypeError)", function () { return pki.cms.verify(Buffer.from(CTRL_DN, "base64")); }, "cms/bad-name");
+  // The fuzzed bytes also carry an smimeCapabilities value whose OID ends inside a subidentifier
+  // (06 09 ... fa fe d5). An attribute value is held to DER, so that alone is refused first.
+  var ctrlRaw = Buffer.from(CTRL_DN, "base64");
+  await rejects("the reproducer's truncated OID in a signed attribute value -> cms/bad-attribute-values",
+    function () { return pki.cms.verify(ctrlRaw); }, "cms/bad-attribute-values");
+  // With that OID's last subidentifier closed (d5 -> 55), the control byte is what is refused.
+  var ctrlFixed = Buffer.from(ctrlRaw);
+  var oidTail = ctrlFixed.indexOf(Buffer.from("060960864a016503fafed5", "hex"));
+  check("the reproducer's truncated attribute OID is located", oidTail >= 0);
+  ctrlFixed[oidTail + 10] = 0x55;
+  await rejects("control-byte issuer DN in signer cert -> typed cms/bad-name (not a raw TypeError)", function () { return pki.cms.verify(ctrlFixed); }, "cms/bad-name");
 }
 
 // ---- input forms: DER Buffer (covered above), PEM string, parsed object ----
@@ -392,7 +402,6 @@ async function testRsaPssParams() {
   var structural = [
     ["hashAlgorithm inner not a SEQUENCE", b.sequence([b.explicit(0, b.oid(SHA256)), b.explicit(1, goodMgf), goodSaltF])],
     ["hashAlgorithm OID slot not an OID", b.sequence([b.explicit(0, b.sequence([b.integer(0), b.nullValue()])), b.explicit(1, goodMgf), goodSaltF])],
-    ["hashAlgorithm NULL params non-empty", b.sequence([b.explicit(0, b.sequence([b.oid(SHA256), nonEmptyNull])), b.explicit(1, goodMgf), goodSaltF])],
     ["saltLength slot not an INTEGER", b.sequence([b.explicit(0, goodHash), b.explicit(1, goodMgf), b.explicit(2, b.oid(SHA256))])],
     ["MGF OID slot not an OID", b.sequence([b.explicit(0, goodHash), b.explicit(1, b.sequence([b.integer(0), b.sequence([b.oid(SHA256), b.nullValue()])])), goodSaltF])],
     ["a field tag beyond [3]", b.sequence([b.explicit(0, goodHash), b.explicit(1, goodMgf), goodSaltF, b.explicit(4, b.integer(0))])],
@@ -404,6 +413,12 @@ async function testRsaPssParams() {
     var rs = await pki.cms.verify(withPss(structural[j][1]));
     check("RSA-PSS " + structural[j][0] + " -> unsupported-algorithm", rs.valid === false && rs.signers[0].code === "cms/unsupported-algorithm");
   }
+  // A NULL with content is not DER, so the parameters are refused where the message is parsed.
+  var nonDerNull = null;
+  try { await pki.cms.verify(withPss(b.sequence([b.explicit(0, b.sequence([b.oid(SHA256), nonEmptyNull])), b.explicit(1, goodMgf), goodSaltF]))); }
+  catch (e) { nonDerNull = e.code; }
+  check("RSA-PSS hashAlgorithm NULL params non-empty -> cms/bad-algorithm-parameters at parse",
+    nonDerNull === "cms/bad-algorithm-parameters");
 }
 
 // ---- signatureAlgorithm parameters shape (RFC 5754): NULL for RSA, absent for ECDSA/EdDSA ----
@@ -1424,7 +1439,42 @@ async function testSignedAttrsAndEContentSurface() {
   check("EG2. a detached SignedData surfaces eContent:null", (await pki.cms.verify(det, { content: CONTENT })).eContent === null);
 }
 
+// opts.certs is counted before it is walked: a walk over a sparse array of length 2^32-1 visits four
+// billion indices, and a walk that skips holes would accept the message at the end of it.
+async function testCallerListsCappedBeforeWalk() {
+  var s = makeSigner("ec-p256");
+  var signed = await pki.cms.sign(CONTENT, { cert: s.cert, key: s.key });
+  await helpers.checkRefusedOnCount("LC1. pki.cms.verify opts.certs", function () {
+    return pki.cms.verify(signed, { certs: helpers.hugeSparseList() });
+  }, "cms/bad-input");
+  var detached = await pki.cms.sign(CONTENT, { cert: s.cert, key: s.key }, { certificates: false, detached: true });
+  check("LC2. a single opts.certs certificate supplies the signer certificate a message omits",
+    (await pki.cms.verify(detached, { content: CONTENT, certs: s.cert })).valid === true);
+  check("LC2. the same certificate in a list supplies it too",
+    (await pki.cms.verify(detached, { content: CONTENT, certs: [s.cert] })).valid === true);
+  // A certificate given as PEM text supplies the signer certificate, alone and in a list.
+  var certPem = "-----BEGIN CERTIFICATE-----\n" + Buffer.from(s.cert).toString("base64") + "\n-----END CERTIFICATE-----\n";
+  var pemAlone = await pki.cms.verify(detached, { content: CONTENT, certs: certPem }).then(function (r) { return r.valid; }, function (e) { return e.code; });
+  var pemList = await pki.cms.verify(detached, { content: CONTENT, certs: [certPem] }).then(function (r) { return r.valid; }, function (e) { return e.code; });
+  check("LC2b. a PEM opts.certs certificate supplies the signer certificate, alone and in a list (" + pemAlone + ", " + pemList + ")",
+    pemAlone === true && pemList === true);
+  var badPem = await pki.cms.verify(detached, { content: CONTENT, certs: ["-----BEGIN CERTIFICATE-----\nnot base64!\n-----END CERTIFICATE-----\n", certPem] })
+    .then(function (r) { return r.valid; }, function (e) { return e.code; });
+  check("LC2b. PEM text that does not decode is skipped, as unparseable bytes are, and a later certificate still supplies the signer (" +
+    badPem + ")", badPem === true);
+  // An opts.certs value that is neither a certificate's bytes nor PEM text, alone or in the list, is
+  // refused rather than skipped.
+  var bad = [true, {}, 42, [true], [{}]];
+  var badCodes = [];
+  for (var bi = 0; bi < bad.length; bi++) {
+    badCodes.push(await pki.cms.verify(signed, { certs: bad[bi] }).then(function () { return "NO-THROW"; }, function (e) { return e.code; }));
+  }
+  check("LC3. opts.certs of true, {}, 42, [true] or [{}] is cms/bad-input (" + badCodes.join(", ") + ")",
+    badCodes.every(function (c) { return c === "cms/bad-input"; }));
+}
+
 async function run() {
+  await testCallerListsCappedBeforeWalk();
   await testTrustSeam();
   await testParseVerifyReadSameBytes();
   await testAcceptKats();

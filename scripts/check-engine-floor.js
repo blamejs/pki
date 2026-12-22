@@ -30,7 +30,7 @@ function read(rel) {
   return fs.readFileSync(p, "utf8");
 }
 
-// The floor, as the package declares it. ">=26.13.1" -> {major:26, minor:13, patch:1}
+// The floor, as the package declares it. ">=26.15.0" -> {major:26, minor:15, patch:0}
 function parseFloor() {
   var pkg = JSON.parse(read("package.json"));
   var spec = pkg && pkg.engines && pkg.engines.node;

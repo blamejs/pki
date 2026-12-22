@@ -513,17 +513,26 @@ async function testDeepSnapshotContract() {
   check("while real indices stay elements rather than named properties",
     Array.isArray(guardBytes.snapshotDeep(realIdx, TestError, "t/bad", "spec")) &&
     guardBytes.snapshotDeep(realIdx, TestError, "t/bad", "spec")[1] === 8);
-  // A sparse array costs what it holds. `[].length = 4e9` is one statement, and a copy that
-  // counted from zero to `length` would do four billion iterations for an array holding one
-  // element, inside a guard whose job includes bounding a caller's argument.
+  // A sparse array costs what it holds: one within the caller-list cap is copied by the indices it
+  // holds, not by its length. One whose length passes C.LIMITS.CALLER_LIST_MAX_ENTRIES is refused on
+  // that count before any index is enumerated or element read, as every caller list is.
+  var cap = pki.C.LIMITS.CALLER_LIST_MAX_ENTRIES;
   var sparse = [];
   sparse[5] = "x";
-  sparse.length = 4000000000;
-  var startedAt = Date.now();
+  sparse.length = cap;
+  var startedAt = helpers.monotonicNow();
   var sparseCopy = guardBytes.snapshotDeep(sparse, TestError, "t/bad", "spec");
-  check("a sparse array is copied by the indices it holds, not by its length",
-    sparseCopy[5] === "x" && sparseCopy.length === 4000000000 &&
-    Object.keys(sparseCopy).length === 1 && (Date.now() - startedAt) < 2000);
+  check("a sparse array at the caller-list cap is copied by the indices it holds, not by its length",
+    sparseCopy[5] === "x" && sparseCopy.length === cap &&
+    Object.keys(sparseCopy).length === 1 && (helpers.monotonicNow() - startedAt) < 2000);
+  var huge = [], hugeReads = 0;
+  Object.defineProperty(huge, 5, { enumerable: true, configurable: true, get: function () { hugeReads++; return "x"; } });
+  huge.length = 4000000000;
+  var hugeStart = helpers.monotonicNow(), hugeCode;
+  try { guardBytes.snapshotDeep(huge, TestError, "t/bad", "spec"); hugeCode = "NO-THROW"; } catch (e) { hugeCode = e.code + " " + e.message; }
+  check("a sparse array of length 4e9 is refused on its count, before any element is read (" + hugeCode.slice(0, 80) + ", " + hugeReads + " reads)",
+    hugeCode.indexOf("t/bad") === 0 && hugeCode.indexOf("a list may carry") !== -1 && hugeReads === 0 &&
+    (helpers.monotonicNow() - hugeStart) < 1000);
   // A hole is not an element, and the copy has to measure the same either way.
   var holed = [1, 2, 3];
   delete holed[1];   // a hole, written without the sparse-literal syntax eslint refuses
@@ -1404,6 +1413,58 @@ async function run() {
   await testDeepCopyWorkBudget();
   await testLargeByteArgumentSnapshot();
   testSnapshotDoesNotShareTheAllocationPool();
+  await testFixedCallByteBudget();
+}
+
+// A fixed call measures every byte value in a spec, key or options argument from its source view
+// before copying it: one value over C.LIMITS.FIXED_CALL_MAX_FIELD_BYTES, or the values of one call
+// together over C.LIMITS.FIXED_CALL_MAX_TOTAL_BYTES, is the verb's own typed refusal and no copy is
+// allocated. A content argument is the verb's input and is not held to either figure.
+async function testFixedCallByteBudget() {
+  var LIM = require("../../lib/constants").LIMITS;
+  check("the per-field figure is the largest DER this toolkit decodes, and the total is twice it",
+    LIM.FIXED_CALL_MAX_FIELD_BYTES === LIM.DER_MAX_BYTES && LIM.FIXED_CALL_MAX_TOTAL_BYTES === 2 * LIM.DER_MAX_BYTES);
+  var s = signing.makeSigner("ec-p256");
+  var big = Buffer.alloc(64 * 1024 * 1024);
+  async function growth(fn) {
+    if (global.gc) global.gc();
+    var before = process.memoryUsage().arrayBuffers, peak = before;
+    var timer = setInterval(function () { var m = process.memoryUsage().arrayBuffers; if (m > peak) peak = m; }, 0);
+    var code = "NO-THROW";
+    try { await fn(); } catch (e) { code = e.code || e.constructor.name; }
+    clearInterval(timer);
+    var after = process.memoryUsage().arrayBuffers;
+    return { code: code, mib: (Math.max(peak, after) - before) / 1048576 };
+  }
+  var ownSpec = await growth(function () {
+    return pki.csr.sign({ subject: "x", subjectPublicKey: s.spki, junk: big }, { key: s.key });
+  });
+  check("pki.csr.sign refuses an own 64 MiB spec field before copying it (" + ownSpec.code + ", " + ownSpec.mib.toFixed(1) + " MiB)",
+    ownSpec.code === "csr/bad-input" && ownSpec.mib < 8);
+  var inherited = Object.create({ junk: big });
+  inherited.subject = "x"; inherited.subjectPublicKey = s.spki;
+  var inhSpec = await growth(function () { return pki.csr.sign(inherited, { key: s.key }); });
+  check("pki.csr.sign refuses an inherited 64 MiB spec field before copying it (" + inhSpec.code + ", " + inhSpec.mib.toFixed(1) + " MiB)",
+    inhSpec.code === "csr/bad-input" && inhSpec.mib < 8);
+  var x509Opts = await growth(function () {
+    return pki.x509.sign({ subject: "x", subjectPublicKey: s.spki, notBefore: new Date(0), notAfter: new Date(1e12) },
+      { key: s.key }, { junk: big });
+  });
+  check("pki.x509.sign refuses an own 64 MiB option before copying it (" + x509Opts.code + ", " + x509Opts.mib.toFixed(1) + " MiB)",
+    x509Opts.code === "x509/bad-input" && x509Opts.mib < 8);
+  // The total: three values each under the per-field figure that together exceed the total.
+  var third = Buffer.alloc(LIM.FIXED_CALL_MAX_TOTAL_BYTES / 2);
+  var total = await growth(function () {
+    return pki.x509.sign({ subject: "x", subjectPublicKey: s.spki, notBefore: new Date(0), notAfter: new Date(1e12), a: third, b: third, c: third },
+      { key: s.key });
+  });
+  check("pki.x509.sign refuses byte values whose sum exceeds the total before copying the one that crosses it (" +
+    total.code + ", " + total.mib.toFixed(1) + " MiB)",
+    total.code === "x509/bad-input" && total.mib < (LIM.FIXED_CALL_MAX_TOTAL_BYTES / 1048576) + 8);
+  // PASSING CONTROL: detached content larger than either figure is still signed.
+  var cert = pki.schema.x509.parse(s.cert) && s.cert;
+  var signed = await growth(function () { return pki.cms.sign(big, { cert: cert, key: s.key }, { detached: true }); });
+  check("CONTROL pki.cms.sign still signs 64 MiB of detached content (" + signed.code + ")", signed.code === "NO-THROW");
 }
 
 // A copy is only a copy if the caller cannot reach it. `Buffer.from(view)` takes a small result out of
@@ -1440,6 +1501,24 @@ function testSnapshotDoesNotShareTheAllocationPool() {
   check("snapshotSource copies into its own store too", s2.buffer !== src.buffer);
   src[0] = 0x00;
   check("and the copy keeps the bytes it was given", s2[0] === 9);
+
+  // snapshotParserInput: the size is refused above the largest DER or PEM input a parser accepts,
+  // read from the source view before the copy is allocated; at the cap the copy is taken.
+  var parserCap = helpers.pki.C.LIMITS.DER_MAX_BYTES;
+  var atCap = new Uint8Array(parserCap);
+  atCap[0] = 0x30;
+  var atCapCopy = guardBytes.snapshotParserInput(atCap, TestError, "t/bad", "arg");
+  check("snapshotParserInput copies an input at the cap into its own store",
+    atCapCopy.length === parserCap && atCapCopy.buffer !== atCap.buffer && atCapCopy[0] === 0x30);
+  var overErr = errorOf(function () { guardBytes.snapshotParserInput(new Uint8Array(parserCap + 1), TestError, "t/bad", "arg"); });
+  check("snapshotParserInput refuses one byte over the cap with the caller's code",
+    overErr instanceof TestError && overErr.code === "t/bad" && String(overErr.message).indexOf("byte cap") !== -1);
+  var bigAb = new ArrayBuffer(parserCap + 1);
+  check("snapshotParserInput refuses an oversized ArrayBuffer the same way",
+    errorOf(function () { guardBytes.snapshotParserInput(bigAb, TestError, "t/bad", "arg"); }).code === "t/bad");
+  check("snapshotParserInput refuses a detached view", codeOf(function () {
+    guardBytes.snapshotParserInput(detachedUint8(4), TestError, "t/bad", "input");
+  }) === "t/bad");
 }
 
 // A byte argument's identity is its BYTES. The deep snapshot copied them and then walked the

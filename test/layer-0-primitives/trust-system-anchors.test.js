@@ -94,6 +94,8 @@ async function run() {
     withAux.anchors.length === 1 && withAux.skipped.length === 1 &&
     withAux.skipped[0].label === "TRUSTED CERTIFICATE" &&
     String(withAux.skipped[0].reason).indexOf("aux-not-read") !== -1);
+  check("and the reason does not name a conversion that drops the purposes",
+    String(withAux.skipped[0].reason).indexOf("openssl x509") === -1);
 
   // A host CA bundle is distribution-managed, and real ones carry certificates this toolkit
   // refuses (see S11b). Refusing the whole file would leave the operator with no anchors over one

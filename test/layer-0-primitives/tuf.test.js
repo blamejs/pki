@@ -2154,6 +2154,83 @@ async function runAlgorithmBinding() {
     })).verified === false);
 }
 
+/* A key's PEM is read by the toolkit's own PEM reader, and only the DER it yields reaches node:crypto.
+   OpenSSL's PEM reader treats RFC 1421 Proc-Type / DEK-Info headers as an encrypted body and asks for a
+   passphrase on the terminal, which blocks the process (CVE-2026-143948, fixed in Node 26.15.0); it also
+   derives a public key from a PRIVATE KEY or CERTIFICATE block. A TUF key is stated as a public key, so
+   only the two public-key labels are read. */
+async function runPemKeyMaterial() {
+  async function errOf(p) { try { await p; return null; } catch (e) { return e; } }
+  function rootWith(key) {
+    var keyid = pki.tuf.keyId(key);
+    var signedObj = {
+      _type: "root", spec_version: "1.0.31", version: 1, expires: EXPIRES,
+      consistent_snapshot: true,
+      keys: (function () { var k = {}; k[keyid] = key; return k; })(),
+      roles: { root: { keyids: [keyid], threshold: 1 } },
+    };
+    return { signedObj: signedObj, keyid: keyid };
+  }
+  async function verifyWith(key, kp, dsaEncoding) {
+    var r = rootWith(key);
+    var sigOpts = dsaEncoding ? { key: kp.privateKey, dsaEncoding: dsaEncoding } : kp.privateKey;
+    var sig = crypto.sign("sha256", pki.tuf.canonicalJson(r.signedObj), sigOpts).toString("hex");
+    var meta = pki.tuf.parseMetadata(Buffer.from(JSON.stringify({
+      signatures: [{ keyid: r.keyid, sig: sig }], signed: r.signedObj,
+    })));
+    return pki.tuf.verifySignatures({ metadata: meta, keys: r.signedObj.keys, role: r.signedObj.roles.root });
+  }
+
+  var ecKp = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  var spkiPem = ecKp.publicKey.export({ format: "pem", type: "spki" });
+  var lines = spkiPem.split("\n");
+  var withHeaders = [lines[0], "Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF", ""]
+    .concat(lines.slice(1)).join("\n");
+  var headed = { keytype: "ecdsa", scheme: "ecdsa-sha2-nistp256", keyval: { public: withHeaders } };
+  var e1 = await errOf(verifyWith(headed, ecKp, "der"));
+  check("P1: a key PEM carrying Proc-Type and DEK-Info headers is refused as a malformed key",
+    e1 !== null && e1.code === "tuf/bad-key");
+  check("P2: and the refusal comes from the toolkit's PEM reader, before OpenSSL parses the block",
+    e1 !== null && e1.cause !== undefined && e1.cause !== null && e1.cause.code === "pem/legacy-headers");
+
+  var privPem = ecKp.privateKey.export({ format: "pem", type: "pkcs8" });
+  var asPrivate = { keytype: "ecdsa", scheme: "ecdsa-sha2-nistp256", keyval: { public: privPem } };
+  var e2 = await errOf(verifyWith(asPrivate, ecKp, "der"));
+  check("P3: a PRIVATE KEY block stated as a public key is refused rather than reduced to its public half",
+    e2 !== null && e2.code === "tuf/bad-key");
+
+  var twoBlocks = { keytype: "ecdsa", scheme: "ecdsa-sha2-nistp256", keyval: { public: spkiPem + spkiPem } };
+  check("P4: a key stated as two PEM blocks is refused",
+    (await codeAsync(verifyWith(twoBlocks, ecKp, "der"))) === "tuf/bad-key");
+
+  /* An RSAPrivateKey wrapped in an RSA PUBLIC KEY label: node would import it under type pkcs1 and
+     hand back the derived public half, so the label alone does not make the material public. */
+  var rsaPriv = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  var privBody = rsaPriv.privateKey.export({ format: "der", type: "pkcs1" }).toString("base64").replace(/(.{64})/g, "$1\n");
+  var disguised = { keytype: "rsa", scheme: "rsassa-pss-sha256",
+    keyval: { public: "-----BEGIN RSA PUBLIC KEY-----\n" + privBody + "\n-----END RSA PUBLIC KEY-----\n" } };
+  check("P4b: an RSAPrivateKey under an RSA PUBLIC KEY label is refused as a malformed key",
+    (await codeAsync(verifyWith(disguised, rsaPriv, null))) === "tuf/bad-key");
+
+  /* CONTROLS: both public-key labels still import and verify. */
+  var plain = { keytype: "ecdsa", scheme: "ecdsa-sha2-nistp256", keyval: { public: spkiPem } };
+  check("P5: CONTROL an SPKI PUBLIC KEY block verifies", (await verifyWith(plain, ecKp, "der")).verified === true);
+  var rsaKp = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  var pkcs1Pem = rsaKp.publicKey.export({ format: "pem", type: "pkcs1" });
+  var rsaKey = { keytype: "rsa", scheme: "rsassa-pss-sha256", keyval: { public: pkcs1Pem } };
+  var rsaRoot = rootWith(rsaKey);
+  var rsaSig = crypto.sign("sha256", pki.tuf.canonicalJson(rsaRoot.signedObj), {
+    key: rsaKp.privateKey, padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
+    saltLength: crypto.constants.RSA_PSS_SALTLEN_DIGEST,
+  }).toString("hex");
+  var rsaMeta = pki.tuf.parseMetadata(Buffer.from(JSON.stringify({
+    signatures: [{ keyid: rsaRoot.keyid, sig: rsaSig }], signed: rsaRoot.signedObj,
+  })));
+  var rsaV = await pki.tuf.verifySignatures({ metadata: rsaMeta, keys: rsaRoot.signedObj.keys,
+    role: rsaRoot.signedObj.roles.root });
+  check("P6: CONTROL a PKCS#1 RSA PUBLIC KEY block verifies", rsaV.verified === true);
+}
+
 function testSurface() {
   ["canonicalJson", "keyId", "parseMetadata", "verifySignatures", "checkExpiry", "updateRoot"].forEach(function (n) {
     check("pki.tuf." + n + " is exposed", typeof pki.tuf[n] === "function");
@@ -2169,6 +2246,7 @@ async function run() {
   await runGuards();
   await runAlgorithmBinding();
   await runKeyMaterialAcrossAwaits();
+  await runPemKeyMaterial();
   console.log("CHECKS " + helpers.getChecks());
 }
 

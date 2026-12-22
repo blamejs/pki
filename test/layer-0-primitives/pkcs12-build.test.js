@@ -21,6 +21,7 @@ var check = helpers.check;
 var makeSigner = signing.makeSigner;
 var asn1 = pki.asn1;
 var b = asn1.build;
+var pbes2 = require("../../lib/pbes2");
 function byName(n) { return pki.oid.byName(n); }
 
 async function boolOf(promise) { try { return await promise; } catch (e) { return "THREW:" + (e && e.code); } }
@@ -387,6 +388,101 @@ async function testAttributes() {
   } catch (e) { refused = (e && e.code) || e.name; }
   check("#15 a friendlyName that is not text is refused rather than stored as its string form (" + refused + ")",
     refused === "asn1/bad-string" || refused === "pkcs12/bad-input");
+}
+
+// ---- a BER bag attribute value ----------------------------------------------
+// RFC 7292 sec. 4 encodes the PFX in BER, so a bag attribute value of a private type follows that
+// encoding: a BOOLEAN TRUE written 01 01 01 (X.690 sec. 8.2.2) is kept as its octets, not refused for
+// breaking the DER rule of sec. 11.1.
+function _tlv(first, content) { return Buffer.concat([Buffer.from([first]), asn1.encodeLength(content.length), content]); }
+function _withBagAttribute(p12, attrTlv) {
+  var pfx = asn1.decode(p12, { ber: true });
+  var authSafe = asn1.decode(pfx.children[1].children[1].children[0].content);
+  var ci = authSafe.children[0];
+  var safe = asn1.decode(ci.children[1].children[0].content);
+  var bag = safe.children[0];
+  var bagKids = bag.children.map(function (k) { return k.bytes; });
+  bagKids[2] = _tlv(0x31, Buffer.concat(bag.children[2].children.map(function (k) { return k.bytes; }).concat([attrTlv]).sort(Buffer.compare)));
+  var newSafe = _tlv(0x30, _tlv(0x30, Buffer.concat(bagKids)));
+  var newCi = _tlv(0x30, Buffer.concat([ci.children[0].bytes, _tlv(0xA0, _tlv(0x04, newSafe))]));
+  var newAuth = _tlv(0x30, newCi);
+  return _tlv(0x30, Buffer.concat([pfx.children[0].bytes, _tlv(0x30, Buffer.concat([pfx.children[1].children[0].bytes, _tlv(0xA0, _tlv(0x04, newAuth))]))]));
+}
+async function testBerBagAttributeValue() {
+  var s = signer();
+  var p12 = await pki.pkcs12.build({ safeContents: [{ bags: [{ type: "cert", cert: s.cert, friendlyName: "c" }] }] }, { mac: false });
+  var BER_TRUE = Buffer.from([0x01, 0x01, 0x01]);
+  var withBer = _withBagAttribute(p12, b.sequence([b.oid("1.3.6.1.4.1.55555.9.3"), b.set([BER_TRUE])]));
+  var got = null, m = null;
+  try { m = pki.schema.pkcs12.parse(withBer); } catch (e) { got = e.code + (e.cause ? "<-" + e.cause.code : ""); }
+  check("a BER BOOLEAN in a private bag attribute parses (got " + got + ")", got === null);
+  var attrs = m ? m.safeBags[0].attributes : null;
+  var priv = attrs ? attrs.filter(function (a) { return a.type === "1.3.6.1.4.1.55555.9.3"; })[0] : null;
+  check("and its value comes back as the encoded octets", !!priv && Buffer.from(priv.values[0]).equals(BER_TRUE));
+  var opened;
+  try { opened = (await pki.pkcs12.open(withBer, "1234", { allowUnauthenticated: true })).certs.length; } catch (e) { opened = e.code; }
+  check("and the store opens (got " + opened + ")", opened === 1);
+  // RFC 7292 App. D states PKCS12Attribute attrValues as SET OF with no SIZE, and OpenSSL's
+  // `pkcs12 -export -LMK` writes the Microsoft Local Key set attribute (1.3.6.1.4.1.311.17.2) with
+  // an empty SET.
+  var lmk = _withBagAttribute(p12, b.sequence([b.oid("1.3.6.1.4.1.311.17.2"), _tlv(0x31, Buffer.alloc(0))]));
+  var lmkGot = null, lmkM = null;
+  try { lmkM = pki.schema.pkcs12.parse(lmk); } catch (e) { lmkGot = e.code + (e.cause ? "<-" + e.cause.code : ""); }
+  check("a bag attribute with an empty value SET parses (got " + lmkGot + ")", lmkGot === null);
+  var lmkAttr = lmkM ? lmkM.safeBags[0].attributes.filter(function (a) { return a.type === "1.3.6.1.4.1.311.17.2"; })[0] : null;
+  check("and comes back with no values", !!lmkAttr && lmkAttr.values.length === 0);
+  var lmkOpened;
+  try { lmkOpened = (await pki.pkcs12.open(lmk, "1234", { allowUnauthenticated: true })).certs.length; } catch (e) { lmkOpened = e.code; }
+  check("and the store opens (got " + lmkOpened + ")", lmkOpened === 1);
+  var emptyFn = _withBagAttribute(p12, b.sequence([b.oid(byName("friendlyName")), _tlv(0x31, Buffer.alloc(0))]));
+  var fnGot = null;
+  try { pki.schema.pkcs12.parse(emptyFn); } catch (e) { fnGot = e.code; }
+  check("CONTROL a friendlyName with an empty value SET is still refused (got " + fnGot + ")", fnGot === "pkcs12/bad-friendly-name");
+}
+
+// ---- a BER value inside a key bag and inside a privacy safe -----------------
+// The BER rule holds for every structure the PFX carries: the PrivateKeyInfo of a keyBag, and the bags
+// of a SafeContents decrypted out of a privacy safe (RFC 7292 sec. 4; RFC 5208 sec. 6). pkcs12.open
+// returns a key bag's PrivateKeyInfo as PKCS#8, so it still requires that one to be DER.
+function _pfxOf(authSafeElements) {
+  var authSafe = _tlv(0x30, Buffer.concat(authSafeElements));
+  return _tlv(0x30, Buffer.concat([b.integer(3n), _tlv(0x30, Buffer.concat([b.oid(pki.oid.byName("data")), _tlv(0xA0, _tlv(0x04, authSafe))]))]));
+}
+function _dataSafe(safeContents) { return _tlv(0x30, Buffer.concat([b.oid(pki.oid.byName("data")), _tlv(0xA0, _tlv(0x04, safeContents))])); }
+async function testBerValuesInCarriedStructures() {
+  var s = signer();
+  var BER_TRUE = Buffer.from([0x01, 0x01, 0x01]);
+  var privAttr = b.sequence([b.oid("1.3.6.1.4.1.55555.9.3"), b.set([BER_TRUE])]);
+  // A keyBag whose PrivateKeyInfo carries the BER value as a [0] attribute.
+  var pkiDer = Buffer.from(s.key);
+  var pkiNode = asn1.decode(pkiDer);
+  var pkiWithAttr = _tlv(0x30, Buffer.concat(pkiNode.children.map(function (k) { return k.bytes; }).concat([_tlv(0xA0, privAttr)])));
+  var keyBag = _tlv(0x30, Buffer.concat([b.oid(pki.oid.byName("keyBag")), _tlv(0xA0, pkiWithAttr)]));
+  var keyPfx = _pfxOf([_dataSafe(_tlv(0x30, keyBag))]);
+  var got = null, m = null;
+  try { m = pki.schema.pkcs12.parse(keyPfx); } catch (e) { got = e.code + (e.cause ? "<-" + e.cause.code : ""); }
+  check("CB1. a BER value in a keyBag PrivateKeyInfo attribute parses (got " + got + ")", got === null);
+  var kAttr = m ? m.safeBags[0].key.attributes : null;
+  check("CB2. and comes back as its octets", !!kAttr && kAttr.length === 1 && Buffer.from(kAttr[0].values[0]).equals(BER_TRUE));
+  var opened;
+  try { opened = (await pki.pkcs12.open(keyPfx, "1234", { allowUnauthenticated: true })).keys.length; } catch (e) { opened = e.code; }
+  check("CB3. pkcs12.open refuses to return that PrivateKeyInfo as PKCS#8 (got " + opened + ")", opened === "pkcs12/bad-der");
+  // A privacy safe whose decrypted SafeContents carries a bag attribute with the BER value.
+  var certBagValue = _tlv(0x30, Buffer.concat([b.oid(pki.oid.byName("x509Certificate")), _tlv(0xA0, b.octetString(s.cert))]));
+  function certSafe(attrs) {
+    return _tlv(0x30, _tlv(0x30, Buffer.concat([b.oid(pki.oid.byName("certBag")), _tlv(0xA0, certBagValue)].concat(attrs ? [_tlv(0x31, attrs)] : []))));
+  }
+  function encryptedSafe(safeContents) {
+    var r = pbes2.pbes2Encrypt(Buffer.from("1234", "utf8"), safeContents, { iterations: 1000 }, function (c, msg) { return new Error(c + ": " + msg); }, "pkcs12");
+    var eci = b.sequence([b.oid(pki.oid.byName("data")), r.algId, b.contextPrimitive(0, r.ct)]);
+    return b.sequence([b.oid(pki.oid.byName("encryptedData")), b.explicit(0, b.sequence([b.integer(0n), eci]))]);
+  }
+  var controlOpened;
+  try { controlOpened = (await pki.pkcs12.open(_pfxOf([encryptedSafe(certSafe(null))]), "1234", { allowUnauthenticated: true })).certs.length; } catch (e) { controlOpened = e.code; }
+  check("CB4. CONTROL a privacy safe built this way opens (got " + controlOpened + ")", controlOpened === 1);
+  var berOpened;
+  try { berOpened = (await pki.pkcs12.open(_pfxOf([encryptedSafe(certSafe(privAttr))]), "1234", { allowUnauthenticated: true })).certs.length; } catch (e) { berOpened = e.code + (e.cause ? "<-" + e.cause.code : ""); }
+  check("CB5. a BER value in a bag attribute inside a privacy safe opens (got " + berOpened + ")", berOpened === 1);
 }
 
 // ---- #11 public-key integrity config-time rejects + fail-closed inputs ------
@@ -762,7 +858,39 @@ async function testVerifyHardening() {
   check("verifyMac refuses a below-floor PBMAC1 keyLength -> pkcs12/bad-input", (await codeOf(pki.pkcs12.verifyMac(shortKl, "1234"))) === "pkcs12/bad-input");
 }
 
+// Every caller list the builder walks is counted first: a walk over a sparse array of length 2^32-1
+// visits four billion indices.
+async function testCallerListsCappedBeforeWalk() {
+  var s = signer();
+  var H = helpers.hugeSparseList;
+  var BAD = "pkcs12/bad-input";
+  await helpers.checkRefusedOnCount("LC1. pki.pkcs12.build a safe's recipients", function () {
+    return pki.pkcs12.build({ safeContents: [{ bags: [{ type: "cert", cert: s.cert }], recipients: H() }] }, { password: "1234" });
+  }, BAD);
+  await helpers.checkRefusedOnCount("LC2. pki.pkcs12.build opts.recipientCerts", function () {
+    return pki.pkcs12.build({ key: s.key, cert: s.cert }, { password: "1234", recipientCerts: H() });
+  }, BAD);
+  await helpers.checkRefusedOnCount("LC3. pki.pkcs12.build spec.ca", function () {
+    return pki.pkcs12.build({ key: s.key, cert: s.cert, ca: H() }, { password: "1234" });
+  }, BAD);
+  await helpers.checkRefusedOnCount("LC4. pki.pkcs12.build opts.integrity.signers", function () {
+    return pki.pkcs12.build({ safeContents: [{ bags: [{ type: "cert", cert: s.cert }] }] },
+      { integrity: { mode: "public-key", signers: H() } });
+  }, BAD);
+  // A hole in a shorthand certificate list is an absent certificate. It is refused with an error
+  // that names the list and the index, not stored as an empty certificate bag.
+  function holed() { var l = [s.cert, s.cert]; delete l[1]; return l; }
+  async function refusal(p) { try { await p; return "built"; } catch (e) { return e.code + " " + e.message; } }
+  var caHole = await refusal(pki.pkcs12.build({ key: s.key, cert: s.cert, ca: holed() }, { password: "1234" }));
+  check("H1. pki.pkcs12.build refuses a hole in spec.ca, naming spec.ca[1] (" + caHole + ")",
+    caHole.indexOf(BAD + " ") === 0 && caHole.indexOf("spec.ca[1]") !== -1);
+  var rcHole = await refusal(pki.pkcs12.build({ key: s.key, cert: s.cert }, { password: "1234", recipientCerts: holed() }));
+  check("H2. pki.pkcs12.build refuses a hole in opts.recipientCerts, naming opts.recipientCerts[1] (" + rcHole + ")",
+    rcHole.indexOf(BAD + " ") === 0 && rcHole.indexOf("opts.recipientCerts[1]") !== -1);
+}
+
 async function main() {
+  await testCallerListsCappedBeforeWalk();
   await testVerifyHardening();
   await testEdges();
   await testClassicRoundTrip();
@@ -773,6 +901,8 @@ async function main() {
   await testNoMac();
   await testMacFailClosed();
   await testAttributes();
+  await testBerBagAttributeValue();
+  await testBerValuesInCarriedStructures();
   await testFailClosedInputs();
   await testBagTypes();
   await testUnknownBuildKeys();

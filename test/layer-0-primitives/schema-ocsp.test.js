@@ -420,6 +420,15 @@ function testDispatch() {
   var qr = pki.schema.parse(req);
   check("40. request routes to ocsp-request", qr && qr.requestList && qr.tbsRequestBytes);
   check("40. all() lists ocsp-request", pki.schema.all().indexOf("ocsp-request") !== -1);
+  // 40b. a SEQUENCE of one SEQUENCE that holds an element no TBSRequest has is not a request, and a
+  // request with any of its optional fields still is.
+  var ext = b.sequence([b.sequence([b.oid("2.5.29.19"), b.octetString(b.sequence([]))])]);
+  var bitEnded = b.sequence([b.sequence([b.sequence([]), b.sequence([]), b.bitString(Buffer.from([1]), 0)])]);
+  var tbsKids = pki.asn1.decode(req).children[0].children.map(function (n) { return b.raw(n.bytes); });
+  var versioned = b.sequence([b.sequence([b.explicit(0, b.integer(0n)), b.explicit(1, b.explicit(4, name("R")))].concat(tbsKids))]);
+  check("40b. Extensions and a certificate-shaped entry are not detected as an OCSP request; one with a version and a requestor is",
+    pki.schema.detectFormat(ext) === null && pki.schema.detectFormat(bitEnded) === null &&
+    pki.schema.detectFormat(req) === "ocsp-request" && pki.schema.detectFormat(versioned) === "ocsp-request");
   // 41. a CMS message (OID-first) still routes to cms, never misclassified as ocsp.
   var cms = b.sequence([b.oid("1.2.840.113549.1.7.2"), b.explicit(0, b.sequence([b.integer(1n), b.set([]), b.sequence([b.oid("1.2.840.113549.1.7.1")]), b.set([])]))]);
   check("41. cms routes to cms, not ocsp", pki.schema.parse(cms).signerInfos !== undefined);

@@ -64,6 +64,20 @@ async function testHappyFlow() {
   var dl = await acme.downloadCertificate(valid.certificate, { expectedSpki: CSR_SPKI, identifiers: valid.identifiers, requireBinding: true });
   check("#8g downloadCertificate refuses an unrecognized option",
     (await codeOf(acme.downloadCertificate(valid.certificate, { expectedSpki: CSR_SPKI, requireBindings: true }))) === "acme/bad-input");
+  // The identifiers a download is bound to are counted once and each counted index is validated:
+  // a hole is refused, and a count of 1 then 0 is not an empty binding set.
+  var sparseIds = [{ type: "dns", value: "example.org" }];
+  sparseIds.length = 2;
+  check("#8h downloadCertificate refuses a sparse identifiers array",
+    (await codeOf(acme.downloadCertificate(valid.certificate, { expectedSpki: CSR_SPKI, identifiers: sparseIds }))) === "acme/bad-input");
+  var lenReads = 0;
+  var flipIds = new Proxy([{ type: "dns", value: "example.org" }], { get: function (t, k, r) {
+    if (k === "length") { lenReads++; return lenReads === 1 ? 1 : 0; }
+    return Reflect.get(t, k, r);
+  } });
+  var flipDl = await acme.downloadCertificate(valid.certificate, { expectedSpki: CSR_SPKI, identifiers: flipIds }).catch(function (e) { return e; });
+  check("#8h downloadCertificate binds to the identifier it counted, reading the count once",
+    flipDl && flipDl.boundToIdentifiers === true && lenReads === 1);
   check("#1 downloadCertificate returns the leaf + chain", Buffer.isBuffer(dl.certificate) && Array.isArray(dl.chain));
   check("#1 downloadCertificate reports both bindings as checked", dl.boundToKey === true && dl.boundToIdentifiers === true);
   // every post-account POST is kid-signed with the captured account URL; each carries its own nonce.
@@ -304,6 +318,19 @@ async function testRemainingVerbs() {
   var reuseCsr = await pki.csr.sign({ subject: "example.org", subjectPublicKey: acct2.spki, extensionRequest: { subjectAltName: [{ dNSName: "example.org" }] } }, { key: acct2.key });
   var reuseOrder = { finalize: A.URLS.finalize, identifiers: [{ type: "dns", value: "example.org" }] };
   check("#8 account-key reuse in the finalize CSR is rejected", (await codeOf(acme3.finalize(reuseOrder, { csr: reuseCsr }))) === "acme/key-reuse");
+  // An RSA account that signs with PS256 publishes a JWK whose alg is PS256. client.finalize compares
+  // the CSR key with that account key: a CSR under a different key finalizes, and one under the
+  // account key is acme/key-reuse.
+  var rsaAcct = await A.makeRsaAccount();
+  var psAcct = { key: rsaAcct.ps256Key, jwk: Object.assign({}, rsaAcct.jwk, { alg: "PS256" }) };
+  var s4 = A.acmeServer({});
+  var acme4 = pki.acme.client(A.URLS.directory, A.clientOpts(psAcct, s4, { alg: "PS256" }));
+  await acme4.newAccount({});
+  var psOtherCsr = await pki.csr.sign({ subject: "example.org", subjectPublicKey: acct2.spki, extensionRequest: { subjectAltName: [{ dNSName: "example.org" }] } }, { key: acct2.key });
+  var psOk = await codeOf(acme4.finalize(reuseOrder, { csr: psOtherCsr }));
+  check("#8 a PS256 RSA account finalizes a CSR under a different key (" + psOk + ")", psOk === "NO-THROW");
+  var psReuseCsr = await pki.csr.sign({ subject: "example.org", subjectPublicKey: rsaAcct.spki, extensionRequest: { subjectAltName: [{ dNSName: "example.org" }] } }, { key: rsaAcct.key });
+  check("#8 a PS256 RSA account refuses its own key in the finalize CSR", (await codeOf(acme4.finalize(reuseOrder, { csr: psReuseCsr }))) === "acme/key-reuse");
 }
 
 // ---- 9 ARI renewalInfo (unauthenticated GET) + inverted window --------------
@@ -1336,6 +1363,14 @@ async function testIssuedCertificateBinding() {
   var r2 = await acme2.downloadCertificate(A.URLS.certificate, { expectedSpki: mine.spki, identifiers: ORDER_IDS });
   check("#17 BD-2 the asked-for certificate downloads", r2.certificate.equals(myLeaf));
   check("#17 BD-2 the verdict reports both bindings as checked", r2.boundToKey === true && r2.boundToIdentifiers === true);
+  // BD-2b A CSR may carry its EC point compressed (RFC 5480 sec. 2.2) while the CA writes it uncompressed
+  // into the certificate. expectedSpki in the compressed form still names the certified key.
+  var minePoint = mine.spki.subarray(mine.spki.length - 65);
+  var mineCompressed = require("crypto").ECDH.convertKey(minePoint, "prime256v1", undefined, undefined, "compressed");
+  var mineCompressedSpki = b.sequence([b.sequence([b.oid(pki.oid.byName("ecPublicKey")), b.oid(pki.oid.byName("prime256v1"))]), b.bitString(mineCompressed, 0)]);
+  var acme2b = await withAccount(serve(myLeaf));
+  var r2b = await codeOf(acme2b.downloadCertificate(A.URLS.certificate, { expectedSpki: mineCompressedSpki, identifiers: ORDER_IDS }));
+  check("#17 BD-2b a compressed-point expectedSpki matches the certificate's uncompressed key (" + r2b + ")", r2b === "NO-THROW");
 
   // BD-3 a certificate for a DIFFERENT key is refused -- the caller cannot use it, and installing it
   // would take a working service down while the CA's answer looked successful.
@@ -1374,6 +1409,94 @@ async function testIssuedCertificateBinding() {
   var r7 = await acme7.downloadCertificate(A.URLS.certificate,
     { expectedSpki: mine.spki, identifiers: ORDER_IDS, selectChain: function (c) { return c.certificates.length === 2; } });
   check("#17 BD-7 a selected chain is bound too", r7.certificate.equals(myLeaf) && r7.boundToKey === true);
+
+  // BD-7b an id-RSASSA-PSS key's parameters restrict what it can be used for (RFC 4055 sec. 3.1), and
+  // RFC 4055 sec. 3.3 requires a signature's hash and mask generator to match the key's. A certificate
+  // that carries the requested modulus and exponent under a DIFFERENT hash restriction certifies a key
+  // the holder cannot sign with as it asked to, so it is not bound. Equivalent encodings still bind:
+  // the same restriction with a larger salt floor, the same key with no parameters, and rsaEncryption
+  // naming the same RSA key (RFC 4055 sec. 1.2), which is the rule pki.key.correspondsTo applies.
+  var pssRsa = require("crypto").generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ format: "der", type: "spki" });
+  var pss256 = signing.pssRestrictedSpki(pssRsa, { name: "sha256", salt: 32 });
+  function pssLeaf(spki) { return signing.minimalCert(spki, { cn: "example.org", exts: [sanExt("example.org")] }); }
+  var pssCases = [
+    ["a SHA-512 restriction", signing.pssRestrictedSpki(pssRsa, { name: "sha512", salt: 64 }), "acme/certificate-key-mismatch"],
+    ["a SHA-256 hash with an MGF1-SHA-512 mask restriction", signing.pssRestrictedSpki(pssRsa, { name: "sha256", mgf1: "sha512", salt: 32 }), "acme/certificate-key-mismatch"],
+    ["the same restriction with a larger salt floor", signing.pssRestrictedSpki(pssRsa, { name: "sha256", salt: 64 }), "NO-THROW"],
+    ["id-RSASSA-PSS with no parameters", signing.pssRestrictedSpki(pssRsa, null), "NO-THROW"],
+    ["rsaEncryption", pssRsa, "NO-THROW"],
+  ];
+  for (var pc = 0; pc < pssCases.length; pc++) {
+    var acmePss = await withAccount(serve(pssLeaf(pssCases[pc][1])));
+    var gotPss = await codeOf(acmePss.downloadCertificate(A.URLS.certificate, { expectedSpki: pss256, identifiers: ORDER_IDS }));
+    check("#17 BD-7b a SHA-256-restricted PSS request against a certificate carrying " + pssCases[pc][0] + " -> " + pssCases[pc][2] + " (" + gotPss + ")", gotPss === pssCases[pc][2]);
+  }
+  // BD-7c a restriction whose MGF1 hash differs from its own hash names no signature the engine can make
+  // or check, which is the case pki.key.correspondsTo reports as key/unsupported-algorithm. The binding
+  // answers the same way: it is not bound, whichever side carries that restriction, and whether the
+  // other side is rsaEncryption or id-RSASSA-PSS with no parameters.
+  var pssMgf = signing.pssRestrictedSpki(pssRsa, { name: "sha256", mgf1: "sha512", salt: 32 });
+  var pssMgfLarger = signing.pssRestrictedSpki(pssRsa, { name: "sha256", mgf1: "sha512", salt: 64 });
+  var mgfCases = [
+    ["an rsaEncryption request", pssRsa, pssMgf],
+    ["an id-RSASSA-PSS request with no parameters", signing.pssRestrictedSpki(pssRsa, null), pssMgf],
+    ["an MGF1-SHA-512 request", pssMgf, pssRsa],
+  ];
+  // Both halves pinning the same MGF1 hash admit one signature the engine makes and checks, so the
+  // certificate is bound, at the same encoding and under a larger salt floor of the same restriction.
+  var mgfBound = [["the same encoding", pssMgf, pssMgf], ["a larger salt floor of the same restriction", pssMgf, pssMgfLarger]];
+  for (var mb = 0; mb < mgfBound.length; mb++) {
+    var acmeMb = await withAccount(serve(pssLeaf(mgfBound[mb][2])));
+    var gotMb = await acmeMb.downloadCertificate(A.URLS.certificate, { expectedSpki: mgfBound[mb][1], identifiers: ORDER_IDS })
+      .then(function (r) { return r && r.boundToKey === true ? "bound" : "not bound"; }, function (e) { return e.code; });
+    check("#17 BD-7c2 an MGF1-SHA-512 request against " + mgfBound[mb][0] + " is bound (" + gotMb + ")", gotMb === "bound");
+  }
+  for (var mc = 0; mc < mgfCases.length; mc++) {
+    var acmeMgf = await withAccount(serve(pssLeaf(mgfCases[mc][2])));
+    var gotMgf = await codeOf(acmeMgf.downloadCertificate(A.URLS.certificate, { expectedSpki: mgfCases[mc][1], identifiers: ORDER_IDS }));
+    check("#17 BD-7c " + mgfCases[mc][0] + " against a certificate whose PSS restriction pins MGF1-SHA-512 under SHA-256 -> acme/certificate-key-mismatch (" + gotMgf + ")",
+      gotMgf === "acme/certificate-key-mismatch");
+  }
+  // BD-7d a salt floor the modulus cannot hold names no signature at all. RFC 8017 sec. 9.1.1 step 3
+  // refuses an encoding where emLen < hLen + sLen + 2, with emLen = ceil((modBits - 1) / 8), so a
+  // 2048-bit key holds at most 222 salt octets under SHA-256 and 190 under SHA-512. A certificate whose
+  // restriction requires more certifies a key that cannot sign, so it is not bound, in either direction.
+  var emLen2048 = Math.ceil((2048 - 1) / 8);
+  var saltCases = [
+    ["SHA-256 with the largest salt floor the modulus holds", pssRsa, signing.pssRestrictedSpki(pssRsa, { name: "sha256", salt: emLen2048 - 32 - 2 }), "NO-THROW"],
+    ["SHA-256 with a salt floor one octet past the modulus", pssRsa, signing.pssRestrictedSpki(pssRsa, { name: "sha256", salt: emLen2048 - 32 - 1 }), "acme/certificate-key-mismatch"],
+    ["SHA-256 with a salt floor of 300", pssRsa, signing.pssRestrictedSpki(pssRsa, { name: "sha256", salt: 300 }), "acme/certificate-key-mismatch"],
+    ["SHA-512 with the largest salt floor the modulus holds", pssRsa, signing.pssRestrictedSpki(pssRsa, { name: "sha512", salt: emLen2048 - 64 - 2 }), "NO-THROW"],
+    ["SHA-512 with a salt floor one octet past the modulus", pssRsa, signing.pssRestrictedSpki(pssRsa, { name: "sha512", salt: emLen2048 - 64 - 1 }), "acme/certificate-key-mismatch"],
+    ["a SHA-256 salt floor of 32 in the certificate against a request pinning 300", signing.pssRestrictedSpki(pssRsa, { name: "sha256", salt: 300 }), pss256, "acme/certificate-key-mismatch"],
+  ];
+  for (var sc = 0; sc < saltCases.length; sc++) {
+    var acmeSalt = await withAccount(serve(pssLeaf(saltCases[sc][2])));
+    var gotSalt = await codeOf(acmeSalt.downloadCertificate(A.URLS.certificate, { expectedSpki: saltCases[sc][1], identifiers: ORDER_IDS }));
+    check("#17 BD-7d a 2048-bit PSS restriction carrying " + saltCases[sc][0] + " -> " + saltCases[sc][3] + " (" + gotSalt + ")", gotSalt === saltCases[sc][3]);
+  }
+  // BD-7e the engine reads an id-RSASSA-PSS restriction pinning a SHA-3 hash as pinning SHA-1, and a
+  // trailerField of 2 as absent. Neither key can make any signature, so a certificate carrying one is
+  // not bound to the requested RSA key, under rsaEncryption or under id-RSASSA-PSS with no parameters.
+  // A request naming a key that cannot sign is not bound either, even to a certificate carrying the
+  // identical bytes, which is the verdict pki.key.correspondsTo gives for that key.
+  var pssSha3 = signing.pssRestrictedSpki(pssRsa, { name: "sha3-256", salt: 32 });
+  var pss300 = signing.pssRestrictedSpki(pssRsa, { name: "sha256", salt: 300 });
+  var engineCases = [
+    ["an rsaEncryption request against a SHA-3-256 restriction", pssRsa, pssSha3],
+    ["an rsaEncryption request against a SHA-3-512 restriction with a salt floor of 20", pssRsa, signing.pssRestrictedSpki(pssRsa, { name: "sha3-512", salt: 20 })],
+    ["an rsaEncryption request against a SHA-3-256 restriction with a salt floor of 223", pssRsa, signing.pssRestrictedSpki(pssRsa, { name: "sha3-256", salt: 223 })],
+    ["an id-RSASSA-PSS request with no parameters against a SHA-3-256 restriction", signing.pssRestrictedSpki(pssRsa, null), pssSha3],
+    ["a SHA-3-256 request against an rsaEncryption certificate", pssSha3, pssRsa],
+    ["an rsaEncryption request against a trailerField of 2", pssRsa, signing.pssRestrictedSpki(pssRsa, { name: "sha256", salt: 32, trailer: 2 })],
+    ["a SHA-3-256 request against the identical certificate key", pssSha3, pssSha3],
+    ["a SHA-256 salt floor of 300 against the identical certificate key", pss300, pss300],
+  ];
+  for (var ec = 0; ec < engineCases.length; ec++) {
+    var acmeEng = await withAccount(serve(pssLeaf(engineCases[ec][2])));
+    var gotEng = await codeOf(acmeEng.downloadCertificate(A.URLS.certificate, { expectedSpki: engineCases[ec][1], identifiers: ORDER_IDS }));
+    check("#17 BD-7e " + engineCases[ec][0] + " -> acme/certificate-key-mismatch (" + gotEng + ")", gotEng === "acme/certificate-key-mismatch");
+  }
 
   // BD-8a the key the certificate is checked against is the one supplied at the call, not whatever the
   // caller's Buffer holds when the response lands. The comparison happens after a network round trip,

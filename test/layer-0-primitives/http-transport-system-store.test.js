@@ -17,6 +17,11 @@
  *   SS1-SS2  useSystemStore hands TLS the platform store and nothing else
  *   SS3-SS4  an empty platform store is refused, on the origin and on an https proxy
  *   SS5-SS6  a request that states no port sends a Host header with no port
+ *   SS7      the platform store reaches TLS once per certificate, without expired certificates,
+ *            checked at every request rather than when the store is first read
+ *   SS7d     tls.distrustedKeys reads the store branches from the same list TLS is handed
+ *   SS7e     a certificate under another label OpenSSL reads is held to the same rules
+ *   SS7f     an entry whose notAfter node cannot read as an instant is left out
  */
 
 var fs = require("fs");
@@ -39,6 +44,11 @@ if (process.argv[2] === "--child") {
   }
 }
 
+function relabel(pem, label) {
+  return pem.split("-----BEGIN CERTIFICATE-----").join("-----BEGIN " + label + "-----")
+    .split("-----END CERTIFICATE-----").join("-----END " + label + "-----");
+}
+
 async function childMain(mode, fx) {
   var tls = require("tls");
   var net = require("net");
@@ -49,6 +59,62 @@ async function childMain(mode, fx) {
   if (mode === "throw-system") {
     tls.getCACertificates = function (type) {
       if (type === "system") throw new Error("the platform store could not be read");
+      return realGetCa.call(tls, type);
+    };
+  }
+  if (mode === "nan-not-after") {
+    // The expired root answers its notAfter as an Invalid Date, read through the getter the transport
+    // binds at load. The store holds the test root and that entry.
+    var X509 = require("crypto").X509Certificate;
+    var toDesc = Object.getOwnPropertyDescriptor(X509.prototype, "validToDate");
+    var subjectGet = Object.getOwnPropertyDescriptor(X509.prototype, "subject").get;
+    Object.defineProperty(X509.prototype, "validToDate", { configurable: true, enumerable: toDesc.enumerable,
+      get: function () {
+        if (String(subjectGet.call(this)).indexOf("Expired Root") !== -1) return new Date(NaN);
+        return toDesc.get.call(this);
+      } });
+    tls.getCACertificates = function (type) {
+      if (type === "system") return [fs.readFileSync(fx.rootPem, "latin1"), fs.readFileSync(fx.expiredPem, "latin1")];
+      return realGetCa.call(tls, type);
+    };
+  }
+  if (mode === "dup-expired" || mode === "unreadable-entry" || mode === "other-labels") {
+    tls.getCACertificates = function (type) {
+      if (type === "system" && mode === "unreadable-entry") return [fs.readFileSync(fx.rootPem, "latin1"), "not a certificate"];
+      // OpenSSL reads a certificate under the TRUSTED CERTIFICATE and X509 CERTIFICATE labels as well:
+      // the root again, and the expired root, each spelled with one of them.
+      if (type === "system" && mode === "other-labels") {
+        return [fs.readFileSync(fx.rootPem, "latin1"), relabel(fs.readFileSync(fx.rootPem, "latin1"), "TRUSTED CERTIFICATE"),
+          relabel(fs.readFileSync(fx.expiredPem, "latin1"), "X509 CERTIFICATE"), relabel(fs.readFileSync(fx.expiredPem, "latin1"), "TRUSTED CERTIFICATE")];
+      }
+      if (type === "system") return [fs.readFileSync(fx.rootPem, "latin1"), fs.readFileSync(fx.rootPem, "latin1"), fs.readFileSync(fx.expiredPem, "latin1")];
+      return realGetCa.call(tls, type);
+    };
+  }
+  // The clock the toolkit reads is moved forward between two requests. The toolkit captures `Date`
+  // when it loads, so the replacement is installed before the require below; OpenSSL keeps the
+  // real clock, and every certificate the handshake checks is valid under both.
+  var clock = { offset: 0 };
+  if (mode === "expires-later" || mode === "distrust-expires") {
+    var RealDate = Date;
+    global.Date = class extends RealDate {
+      constructor() {
+        if (arguments.length === 0) super(RealDate.now() + clock.offset);
+        else super(...arguments);
+      }
+      static now() { return RealDate.now() + clock.offset; }
+    };
+    tls.getCACertificates = function (type) {
+      // The store holds the test root, a short-lived cross-certificate for the test root issued by
+      // a second root, and that second root.
+      if (type === "system" && mode === "distrust-expires") {
+        return [fs.readFileSync(fx.rootPem, "latin1"), fs.readFileSync(fx.crossPem, "latin1"), fs.readFileSync(fx.otherRootPem, "latin1")];
+      }
+      // The third entry holds two certificates, and the second of them expires first.
+      if (type === "system") {
+        return [fs.readFileSync(fx.rootPem, "latin1"), fs.readFileSync(fx.shortPem, "latin1"),
+          fs.readFileSync(fx.rootPem, "latin1") + fs.readFileSync(fx.shortPem, "latin1")];
+      }
       return realGetCa.call(tls, type);
     };
   }
@@ -88,7 +154,34 @@ async function childMain(mode, fx) {
     var t = pki.transport.https({});
     if (mode === "real") {
       out.code = await codeOf(t({ method: "GET", url: "https://localhost:" + port + "/", tls: { useSystemStore: true }, timeout: 5000 }));
-      out.systemLen = realGetCa.call(tls, "system").length;
+      // What the store holds once each certificate is counted once and the expired ones are left
+      // out. An entry node cannot read is not counted, since the transport leaves it out.
+      var seenFp = {}, usable = 0, nowMs = Date.now(), unreadable = [];
+      realGetCa.call(tls, "system").forEach(function (p) {
+        var x = null;
+        try { x = new (require("crypto").X509Certificate)(p); } catch (e) { unreadable.push(String(e && e.message)); }
+        if (x === null) return;
+        if (seenFp[x.fingerprint256] || x.validToDate.getTime() < nowMs) return;
+        seenFp[x.fingerprint256] = true;
+        usable++;
+      });
+      out.systemLen = usable;
+      out.unreadable = unreadable;
+      out.recorded = recordedCa;
+    } else if (mode === "dup-expired" || mode === "unreadable-entry" || mode === "other-labels" || mode === "nan-not-after") {
+      out.code = await codeOf(t({ method: "GET", url: "https://localhost:" + port + "/", tls: { useSystemStore: true }, timeout: 5000 }));
+      out.recorded = recordedCa;
+    } else if (mode === "expires-later") {
+      out.first = await codeOf(t({ method: "GET", url: "https://localhost:" + port + "/", tls: { useSystemStore: true }, timeout: 5000 }));
+      clock.offset = 2 * 3600 * 1000;
+      out.second = await codeOf(pki.transport.https({})({ method: "GET", url: "https://localhost:" + port + "/",
+        tls: { useSystemStore: true }, timeout: 5000 }));
+      out.recorded = recordedCa;
+    } else if (mode === "distrust-expires") {
+      var dk = { useSystemStore: true, distrustedKeys: [fx.otherRootDigest] };
+      out.first = await codeOf(t({ method: "GET", url: "https://localhost:" + port + "/", tls: dk, timeout: 5000 }));
+      clock.offset = 2 * 3600 * 1000;
+      out.second = await codeOf(t({ method: "GET", url: "https://localhost:" + port + "/", tls: dk, timeout: 5000 }));
       out.recorded = recordedCa;
     } else if (mode === "throw-system") {
       out.code = await codeOf(t({ method: "GET", url: "https://localhost:" + port + "/", tls: { useSystemStore: true }, timeout: 5000 }));
@@ -139,9 +232,34 @@ async function run() {
   fs.writeFileSync(rootPem, pki.schema.x509.pemEncode(rootDer, "CERTIFICATE"));
   fs.writeFileSync(chainPem, pki.schema.x509.pemEncode(leafDer, "CERTIFICATE") + pki.schema.x509.pemEncode(rootDer, "CERTIFICATE"));
   fs.writeFileSync(keyPem, pki.schema.pkcs8.pemEncode(leaf.key, "PRIVATE KEY"));
+  var old = signing.makeSigner("ec-p256");
+  var expiredDer = await pki.x509.sign({ subject: "System Store Expired Root", subjectPublicKey: old.spki,
+    notBefore: new Date("2010-01-01T00:00:00Z"), notAfter: new Date("2021-01-01T00:00:00Z"),
+    extensions: { basicConstraints: { cA: true }, keyUsage: ["keyCertSign"] } }, { key: old.key });
+  var expiredPem = path.join(dir, "expired.pem");
+  fs.writeFileSync(expiredPem, pki.schema.x509.pemEncode(expiredDer, "CERTIFICATE"));
+  var brief = signing.makeSigner("ec-p256");
+  var shortDer = await pki.x509.sign({ subject: "System Store Short-Lived Root", subjectPublicKey: brief.spki,
+    notBefore: NB, notAfter: new Date(Math.floor(Date.now() / 1000) * 1000 + 3600 * 1000),
+    extensions: { basicConstraints: { cA: true }, keyUsage: ["keyCertSign"] } }, { key: brief.key });
+  var shortPem = path.join(dir, "short.pem");
+  fs.writeFileSync(shortPem, pki.schema.x509.pemEncode(shortDer, "CERTIFICATE"));
+  var other = signing.makeSigner("ec-p256");
+  var otherRootDer = await pki.x509.sign({ subject: "System Store Other Root", subjectPublicKey: other.spki, notBefore: NB, notAfter: NA,
+    extensions: { basicConstraints: { cA: true }, keyUsage: ["keyCertSign"], subjectKeyIdentifier: true } }, { key: other.key });
+  var crossDer = await pki.x509.sign({ subject: "System Store Test Root", subjectPublicKey: root.spki,
+    notBefore: NB, notAfter: new Date(Math.floor(Date.now() / 1000) * 1000 + 3600 * 1000),
+    extensions: { basicConstraints: { cA: true }, keyUsage: ["keyCertSign"], subjectKeyIdentifier: true } },
+    { cert: otherRootDer, key: other.key });
+  var otherRootPem = path.join(dir, "other-root.pem");
+  var crossPem = path.join(dir, "cross.pem");
+  fs.writeFileSync(otherRootPem, pki.schema.x509.pemEncode(otherRootDer, "CERTIFICATE"));
+  fs.writeFileSync(crossPem, pki.schema.x509.pemEncode(crossDer, "CERTIFICATE"));
 
   function child(mode, extra) {
-    var fx = Object.assign({ repo: path.resolve(__dirname, "../.."), rootPem: rootPem, leafChainPem: chainPem, leafKeyPem: keyPem }, extra || {});
+    var fx = Object.assign({ repo: path.resolve(__dirname, "../.."), rootPem: rootPem, leafChainPem: chainPem, leafKeyPem: keyPem,
+      expiredPem: expiredPem, shortPem: shortPem, otherRootPem: otherRootPem, crossPem: crossPem,
+      otherRootDigest: pki.trust.spkiDigest(otherRootDer) }, extra || {});
     var env = Object.assign({}, process.env, { NODE_EXTRA_CA_CERTS: rootPem, PKI_TEST_FIXTURE: JSON.stringify(fx) });
     var r = childProcess.spawnSync(process.execPath, [__filename, "--child", mode], { env: env, encoding: "utf8", timeout: 60000 });
     var line = String(r.stdout || "").split("\n").filter(function (l) { return l.indexOf("RESULT ") === 0; })[0];
@@ -156,8 +274,40 @@ async function run() {
   check("SS1. useSystemStore does not trust a root that only Node's default store carries (" + real.code + ")",
     real.code === "transport/server-auth-failed");
   check("SS2. the CA list handed to TLS is the platform store alone, not the platform store plus Node's bundled set (" +
-    JSON.stringify(real.recorded) + " vs system " + real.systemLen + ")",
+    JSON.stringify(real.recorded) + " vs system " + real.systemLen + ", unreadable " + JSON.stringify(real.unreadable) + ")",
     real.recorded.length === 1 && real.recorded[0] === real.systemLen);
+
+  // ---- SS7: the platform store is handed to TLS once per certificate, without expired ones ----
+  // Node returns a certificate once for each store location that holds it, and on Windows returns
+  // expired certificates as well.
+  if (typeof tlsMod.getCACertificates === "function") {
+    var dupExpired = child("dup-expired");
+    check("SS7. a store listing a root twice and an expired root hands TLS one copy of the root (" +
+      JSON.stringify(dupExpired.recorded) + ", " + dupExpired.code + ")",
+      dupExpired.code === "OK 200" && dupExpired.recorded.length === 1 && dupExpired.recorded[0] === 1);
+    var unreadable = child("unreadable-entry");
+    check("SS7b. an entry the transport cannot read a certificate from is left out, and the root is still handed to TLS (" +
+      JSON.stringify(unreadable.recorded) + ", " + unreadable.code + ")",
+      unreadable.code === "OK 200" && unreadable.recorded.length === 1 && unreadable.recorded[0] === 1);
+    var labels = child("other-labels");
+    check("SS7e. a store certificate under the TRUSTED CERTIFICATE or X509 CERTIFICATE label is deduplicated and its expiry " +
+      "applied like one under CERTIFICATE (" + JSON.stringify(labels.recorded) + ", " + labels.code + ")",
+      labels.code === "OK 200" && labels.recorded.length === 1 && labels.recorded[0] === 1);
+    var nanNotAfter = child("nan-not-after");
+    check("SS7f. a store entry whose notAfter node reads as an Invalid Date is left out, and the root is still handed to TLS (" +
+      JSON.stringify(nanNotAfter.recorded) + ", " + nanNotAfter.code + ")",
+      nanNotAfter.code === "OK 200" && nanNotAfter.recorded.length === 1 && nanNotAfter.recorded[0] === 1);
+    var later = child("expires-later");
+    check("SS7c. a store certificate whose notAfter passes after the first request is not handed to TLS on a later one (" +
+      JSON.stringify(later.recorded) + ", " + later.first + ", " + later.second + ")",
+      later.first === "OK 200" && later.second === "OK 200" && later.recorded.length === 2 &&
+      later.recorded[0] === 3 && later.recorded[1] === 1);
+    var dExp = child("distrust-expires");
+    check("SS7d. with tls.distrustedKeys, a store branch through a certificate that has since expired is not followed on a later request (" +
+      JSON.stringify(dExp.recorded) + ", " + dExp.first + ", " + dExp.second + ")",
+      dExp.first === "transport/server-key-distrusted" && dExp.second === "OK 200" &&
+      dExp.recorded.length === 2 && dExp.recorded[0] === 3 && dExp.recorded[1] === 2);
+  }
 
   // ---- SS3-SS4: an empty platform store is a refusal, not Node's default store ----------------
   if (typeof tlsMod.getCACertificates === "function") {

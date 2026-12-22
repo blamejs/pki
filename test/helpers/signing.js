@@ -64,7 +64,7 @@ function smallScalarKey(curve, d) {
 // serial (default 1), ca (adds a critical basicConstraints cA and keyUsage keyCertSign + cRLSign),
 // keyUsageByte (the keyUsage bits ca sets, as one byte, default 0x06), san (a list of { dNSName } /
 // { iPAddress: "a.b.c.d" } entries for a subjectAltName), exts (further Extension DER), notBefore,
-// notAfter }.
+// notAfter, generalizedNotAfter (writes notAfter as a GeneralizedTime whatever its year) }.
 function rawSignedCert(o) {
   function nameOf(v) { return Buffer.isBuffer(v) ? v : b.sequence([b.set([b.sequence([b.oid(O("commonName")), b.utf8(v)])])]); }
   var subject = nameOf(o.subject);
@@ -75,7 +75,9 @@ function rawSignedCert(o) {
     hash = { prime256v1: "sha256", secp256k1: "sha256", secp384r1: "sha384", secp521r1: "sha512" }[o.issuerKey.asymmetricKeyDetails.namedCurve];
     alg = b.sequence([b.oid(O({ sha256: "ecdsaWithSHA256", sha384: "ecdsaWithSHA384", sha512: "ecdsaWithSHA512" }[hash]))]);
   } else throw new Error("rawSignedCert: unsupported issuer key type " + o.issuerKey.asymmetricKeyType);
-  var validity = b.sequence([b.utcTime(o.notBefore || new Date("2026-01-01T00:00:00Z")), b.utcTime(o.notAfter || new Date("2030-01-01T00:00:00Z"))]);
+  var notAfter = o.notAfter || new Date("2030-01-01T00:00:00Z");
+  var validity = b.sequence([b.utcTime(o.notBefore || new Date("2026-01-01T00:00:00Z")),
+    o.generalizedNotAfter ? b.generalizedTime(notAfter) : b.utcTime(notAfter)]);
   var fields = [b.explicit(0, b.integer(2n)), b.integer(BigInt(o.serial || 1)), alg, issuer, validity, subject, b.raw(o.spki)];
   var exts = [];
   if (o.ca) {
@@ -225,4 +227,32 @@ function makeTsa(alg, opts) {
   return { cert: s.cert, key: s.key };
 }
 
-module.exports = { makeSigner: makeSigner, makeTsa: makeTsa, minimalCert: minimalCert, smallScalarKey: smallScalarKey, rawSignedCert: rawSignedCert, makeCompositeSigner: makeCompositeSigner, makeRecipient: makeRecipient, keyUsageExt: keyUsageExt, signerOf: signerOf };
+// pssRestrictedSpki(spki, pinHash) -- re-encode an RSA SPKI under id-RSASSA-PSS (RFC 4055 sec. 1.2):
+// the same key bits, an algorithm identifier that RESTRICTS the key to RSASSA-PSS, and optionally the
+// parameters that pin it to one hash. pinHash is { name, salt } (optionally mgf1 naming a different
+// mask hash), the string "empty-params", or absent for no parameters at all. Node exports every RSA
+// key, PSS included, under the generic rsaEncryption OID, so the restricted form a real certificate
+// can carry has to be built rather than generated.
+function pssRestrictedSpki(spki, pinHash) {
+  var keyBits = pki.asn1.decode(spki).children[1];
+  var algId = [b.oid(O("rsassaPss"))];
+  // An RSASSA-PSS-params SEQUENCE that omits hashAlgorithm is NOT an absent restriction: RFC 4055
+  // sec. 3.1 gives that field `DEFAULT sha1Identifier`, so the empty SEQUENCE names SHA-1.
+  if (pinHash === "empty-params") algId.push(b.sequence([]));
+  else if (pinHash) {
+    var hashAlg = b.sequence([b.oid(O(pinHash.name)), b.nullValue()]);
+    var mgfHash = pinHash.mgf1 ? b.sequence([b.oid(O(pinHash.mgf1)), b.nullValue()]) : hashAlg;
+    var fields = [
+      b.explicit(0, hashAlg),
+      b.explicit(1, b.sequence([b.oid(O("mgf1")), mgfHash])),
+      b.explicit(2, b.integer(BigInt(pinHash.salt))),
+    ];
+    // trailerField [3] DEFAULT trailerFieldBC (1); a test states another value to build a key the
+    // engine reads but cannot sign under.
+    if (pinHash.trailer != null) fields.push(b.explicit(3, b.integer(BigInt(pinHash.trailer))));
+    algId.push(b.sequence(fields));
+  }
+  return b.sequence([b.sequence(algId), Buffer.from(keyBits.bytes)]);
+}
+
+module.exports = { makeSigner: makeSigner, makeTsa: makeTsa, minimalCert: minimalCert, smallScalarKey: smallScalarKey, rawSignedCert: rawSignedCert, makeCompositeSigner: makeCompositeSigner, makeRecipient: makeRecipient, keyUsageExt: keyUsageExt, signerOf: signerOf, pssRestrictedSpki: pssRestrictedSpki };

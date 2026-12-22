@@ -45,7 +45,44 @@ function run() {
   check("10. a planted name does not disturb a genuine acceptance",
     withPlanted("sha256", function () { return suitable("ML-DSA-44", "sha256"); }) === true);
 
-  console.log("CHECKS " + helpers.getChecks());
+  return testSignerKindComesFromKeyMaterial().then(function () {
+    console.log("CHECKS " + helpers.getChecks());
+  });
+}
+
+async function testSignerKindComesFromKeyMaterial() {
+  // A signer key must be private. The kind is taken from the key material, through the accessor
+  // captured at load, never from a `type` getter the caller's object carries. Driven through
+  // pki.csr.sign, which signs over the request through this module.
+  var pki = helpers.pki;
+  var nodeCrypto = require("node:crypto");
+  function posing(key, kind, counter) {
+    Object.defineProperty(key, "type", { get: function () { if (counter) counter.n++; return kind; }, configurable: true });
+    return key;
+  }
+  async function outcome(p) {
+    try { await p; return "NO-THROW"; } catch (e) { return (e && e.code) + ": " + (e && e.message); }
+  }
+  var ko = nodeCrypto.generateKeyPairSync("ed25519");
+  var koSpki = ko.publicKey.export({ format: "der", type: "spki" });
+  var koReads = { n: 0 };
+  var koOut = await outcome(pki.csr.sign({ subject: "kind", subjectPublicKey: koSpki }, { key: posing(ko.privateKey, "public", koReads) }));
+  check("11. a private KeyObject whose own type getter answers 'public' signs (" + koOut + ")", koOut === "NO-THROW");
+  check("12. and its own type getter is not consulted (" + koReads.n + " read(s))", koReads.n === 0);
+  var ko2 = nodeCrypto.generateKeyPairSync("ed25519");
+  var ko2Out = await outcome(pki.csr.sign({ subject: "kind", subjectPublicKey: ko2.publicKey.export({ format: "der", type: "spki" }) },
+    { key: posing(ko2.publicKey, "private") }));
+  check("13. a public KeyObject whose own type getter answers 'private' is refused as public (" + ko2Out + ")",
+    ko2Out.indexOf("of type \"public\"") > 0);
+  var wc = await pki.webcrypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  var wcSpki = Buffer.from(await pki.webcrypto.subtle.exportKey("spki", wc.publicKey));
+  var wcOut = await outcome(pki.csr.sign({ subject: "kind", subjectPublicKey: wcSpki }, { key: posing(wc.privateKey, "public") }));
+  check("14. a private CryptoKey whose own type getter answers 'public' signs (" + wcOut + ")", wcOut === "NO-THROW");
+  var nat = await nodeCrypto.webcrypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  var natSpki = Buffer.from(await nodeCrypto.webcrypto.subtle.exportKey("spki", nat.publicKey));
+  var natOut = await outcome(pki.csr.sign({ subject: "kind", subjectPublicKey: natSpki }, { key: posing(nat.publicKey, "private") }));
+  check("15. a native public CryptoKey whose own type getter answers 'private' is refused as public (" + natOut + ")",
+    natOut.indexOf("of type \"public\"") > 0);
 }
 
 module.exports = { run: run };

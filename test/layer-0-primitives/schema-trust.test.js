@@ -1737,9 +1737,24 @@ async function testDedupAnchorAgreement() {
     agreeOut.anchors[0].distrustAfter.serverAuth.getTime() === Date.UTC(2027, 5, 1, 23, 59, 59));
 }
 
+// A subtree list is counted before its first entry is read: a walk over a sparse array of length
+// 2^32-1 visits four billion indices.
+async function testCallerListsCappedBeforeWalk() {
+  var kp = require("crypto").generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  var key = kp.privateKey.export({ format: "der", type: "pkcs8" });
+  var der = await pki.x509.sign({ subject: [{ commonName: "list cap root" }],
+    subjectPublicKey: kp.publicKey.export({ format: "der", type: "spki" }), serialNumber: 1,
+    notBefore: new Date("2026-01-01T00:00:00Z"), notAfter: new Date("2036-01-01T00:00:00Z") }, { key: key });
+  var entry = pki.path.anchorFromCert(der);
+  await helpers.checkRefusedOnCount("LC1. pki.trust.anchor opts.nameConstraints.permitted", function () {
+    return pki.trust.anchor(entry, { nameConstraints: { permitted: helpers.hugeSparseList() } });
+  }, "trust/bad-input");
+}
+
 // ---------------------------------------------------------------------------
 
 async function run() {
+  await testCallerListsCappedBeforeWalk();
   await testCertdataPairing();
   await testOctalDecode();
   await testDistrustAfter();

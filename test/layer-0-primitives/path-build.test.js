@@ -253,11 +253,11 @@ async function run() {
   var cycA = await mkCert({ signer: cycBKp, subjectKp: cycAKp, issuerName: "B", subjectName: "A", extensions: caExts() });
   var cycB = await mkCert({ signer: cycAKp, subjectKp: cycBKp, issuerName: "A", subjectName: "B", extensions: caExts() });
   var leaf3 = await mkCert({ signer: cycAKp, subjectKp: leaf3Kp, issuerName: "A", subjectName: "Leaf3" });
-  var t3 = Date.now();
+  var t3 = helpers.monotonicNow();
   var code3 = await codeOf(pki.path.build(leaf3, { candidates: [cycA, cycB], trustAnchors: [anchorCert], time: T }));
   check("V-BUILD-3 a cross-cert cycle terminates with a typed path/* verdict (no hang)",
     code3 === "path/no-path" || code3 === "path/build-limit");
-  check("V-BUILD-3 the cycle search completed bounded (well under a wall-clock ceiling)", (Date.now() - t3) < 5000);
+  check("V-BUILD-3 the cycle search completed bounded (well under a wall-clock ceiling)", (helpers.monotonicNow() - t3) < 5000);
 
   // ---- V-BUILD-4: no chain to any anchor -> path/no-path ----
   var otherAnchorKp = await freshKeys();
@@ -378,6 +378,14 @@ async function run() {
   // ---- V-BUILD-10: build-only mode round-trip (the explicit GREEN oracle) ----
   var r10 = await pki.path.build(leaf, { candidates: [interA], trustAnchors: [anchorCert], time: T, validate: false });
   check("V-BUILD-10 build-only returns a path + trustAnchor without a validate result", r10.path.length === 2 && !!r10.trustAnchor && r10.result === undefined);
+  // Build-only mode validates nothing, so it does not read the verifier it would hand validation: a
+  // shared options object whose verifier's `verify` is a getter that throws still builds.
+  var lazyVerifier = {};
+  Object.defineProperty(lazyVerifier, "verify", { get: function () { throw new Error("verify was read"); } });
+  var r10v = await pki.path.build(leaf, { candidates: [interA], trustAnchors: [anchorCert], time: T, validate: false, verifier: lazyVerifier })
+    .then(function (r) { return r; }, function (e) { return e; });
+  check("V-BUILD-10c build-only mode does not read opts.verifier.verify (" + (r10v instanceof Error ? r10v.message : "built") + ")",
+    !(r10v instanceof Error) && r10v.path.length === 2);
   // A build-only result is a result a caller reads too, so it ends the prototype lookup for `then`
   // on itself. Otherwise resolving it hands an accessor the object as a receiver, which can rewrite
   // the path the caller is about to hand to validate, or answer with a different object entirely.
@@ -606,6 +614,19 @@ async function run() {
     addReads > 0 && addRes.valid === true && addRes.path.length === 2);
   check("AIA B1: CONTROL the same build with the switch actually passed fails closed on revocation",
     (await pki.path.build(aLeaf, { candidates: [aInter], trustAnchors: [{ name: addAnchor.name, publicKey: parsedARoot.subjectPublicKeyInfo.bytes, algorithm: addAnchor.algorithm }], time: T, requireRevocation: true })).valid === false);
+  // Every option is read once, at the door, before any caller code runs. A `tls` setting read through
+  // an accessor is caller code: one that rewrites the caller's opts.aiaTimeout after it was checked
+  // does not reach the transport, which is handed the value that passed the check.
+  var swapTimeouts = [];
+  var swapT = mkTransport(function (_url, req) { swapTimeouts.push(req.timeout); return cert200(aInter); });
+  var swapBuildOpts = Object.assign({}, aBase, { transport: swapT, aiaTimeout: 5000 });
+  var swapTls = {};
+  Object.defineProperty(swapTls, "minVersion", { enumerable: true, configurable: true,
+    get: function () { swapBuildOpts.aiaTimeout = -5; return undefined; } });
+  swapBuildOpts.tls = swapTls;
+  var swapBuild = await pki.path.build(aLeaf, swapBuildOpts);
+  check("AIA B1: a tls accessor that rewrites opts.aiaTimeout after the door does not reach the transport (timeouts " +
+    JSON.stringify(swapTimeouts) + ")", swapBuild.valid === true && swapTimeouts.length === 1 && swapTimeouts[0] === 5000);
   // AIA is a best-effort issuer source, so every fetch failure is skipped and the next URL tried.
   // A transport that THROWS is the same failure as one that REJECTS, reported differently, so both
   // leave the build reporting that it found no path rather than one of them ending it early. The
@@ -969,6 +990,82 @@ async function testPolicySelection() {
   // is never reached), rather than surfacing as path/no-path.
   check("PS-11 malformed userInitialPolicySet with an unbuildable pool -> path/bad-input, not path/no-path",
     (await codeOf(pki.path.build(pLeaf, { candidates: [], trustAnchors: [a1], time: T, userInitialPolicySet: ["not a canonical oid"] }))) === "path/bad-input");
+
+  // PS-12: build copies userInitialPolicySet before it reads any trust anchor. Reading an anchor runs
+  // the caller's accessors, and one that rewrites the caller's policy array afterwards must not change
+  // the set the paths are ranked by and validated against. RRoot->RInter(P1)->RLeaf with
+  // initialExplicitPolicy fails for [P9] and passes for [P1].
+  var parsedRRoot = pki.schema.x509.parse(rRoot);
+  var rRootAlg = pki.asn1.read.oid(pki.asn1.decode(parsedRRoot.subjectPublicKeyInfo.bytes).children[0].children[0]);
+  function rewritingAnchor(onRead) {
+    var ta = { publicKey: parsedRRoot.subjectPublicKeyInfo.bytes, algorithm: rRootAlg };
+    Object.defineProperty(ta, "name", { enumerable: true, configurable: true,
+      get: function () { onRead(); return parsedRRoot.subject; } });
+    return ta;
+  }
+  var ps12Base = { candidates: [rInter], time: T, initialExplicitPolicy: true };
+  check("PS-12 CONTROL the accessor anchor with userInitialPolicySet=[P1] validates",
+    (await pki.path.build(rLeaf, Object.assign({}, ps12Base, { trustAnchors: [rewritingAnchor(function () {})], userInitialPolicySet: [P1] }))).valid === true);
+  check("PS-12 CONTROL the accessor anchor with userInitialPolicySet=[P9] does not validate",
+    (await pki.path.build(rLeaf, Object.assign({}, ps12Base, { trustAnchors: [rewritingAnchor(function () {})], userInitialPolicySet: [P9] }))).valid === false);
+  var ps12Set = [P9];
+  var ps12Reads = 0;
+  var ps12 = await pki.path.build(rLeaf, Object.assign({}, ps12Base, {
+    trustAnchors: [rewritingAnchor(function () { ps12Reads += 1; ps12Set[0] = P1; })], userInitialPolicySet: ps12Set }));
+  check("PS-12 an anchor accessor that rewrites userInitialPolicySet [P9]->[P1] does not flip the build verdict",
+    ps12Reads > 0 && ps12.valid === false);
+  var ps12bSet = [P1];
+  var ps12b = await codeOf(pki.path.build(rLeaf, Object.assign({}, ps12Base, {
+    trustAnchors: [rewritingAnchor(function () { ps12bSet.length = 0; })], userInitialPolicySet: ps12bSet })));
+  check("PS-12 an anchor accessor that empties userInitialPolicySet after the copy is not seen by the check",
+    ps12b !== "path/bad-input");
+
+  // PS-13: build reads every option once, at the door, before a verifier's `verify` is read. A `verify`
+  // accessor that replaces the caller's opts.verifier with a throwing accessor runs after that read,
+  // and the build validates with the verifier it was handed.
+  var ps13Opts = Object.assign({}, ps12Base, { trustAnchors: [rewritingAnchor(function () {})], userInitialPolicySet: [P1] });
+  var ps13Verifier = {}, ps13Calls = 0;
+  Object.defineProperty(ps13Verifier, "verify", {
+    enumerable: true,
+    get: function () {
+      Object.defineProperty(ps13Opts, "verifier", { enumerable: true, configurable: true,
+        get: function () { throw new Error("opts.verifier read a second time"); } });
+      return function () { ps13Calls += 1; return Promise.resolve(true); };
+    },
+  });
+  ps13Opts.verifier = ps13Verifier;
+  var ps13 = null, ps13Err = null;
+  try { ps13 = await pki.path.build(rLeaf, ps13Opts); }
+  catch (e) { ps13Err = e && e.message; }
+  check("PS-13 a verify accessor that replaces opts.verifier with a throwing accessor does not reach the build (" +
+    (ps13Err || (ps13 && ps13.valid)) + ", " + ps13Calls + " verify calls)",
+    ps13Err === null && ps13 !== null && ps13.valid === true && ps13Calls > 0);
+
+  // PS-14: build reads the verifier's `verify` once per call, so every anchor attempt asks the same
+  // function. A `verify` accessor that refuses on its first read and accepts on every later read must
+  // leave a build over two matching anchors invalid, forward and reverse.
+  var ps14Dirs = ["forward", "reverse"];
+  for (var ps14i = 0; ps14i < ps14Dirs.length; ps14i++) {
+    var ps14Reads = 0;
+    var ps14Verifier = {};
+    Object.defineProperty(ps14Verifier, "verify", {
+      enumerable: true,
+      get: function () {
+        ps14Reads += 1;
+        var answer = ps14Reads !== 1;
+        return function () { return Promise.resolve(answer); };
+      },
+    });
+    var ps14 = await pki.path.build(rLeaf, { candidates: [rInter], time: T, direction: ps14Dirs[ps14i],
+      trustAnchors: [rRoot, rRoot], verifier: ps14Verifier });
+    check("PS-14 " + ps14Dirs[ps14i] + ": a verify accessor that refuses on its first read and accepts later leaves " +
+      "a build over two matching anchors invalid (valid=" + ps14.valid + ", " + ps14Reads + " verify reads)",
+      ps14.valid === false && ps14Reads === 1);
+  }
+  var ps14Bad = await codeOf(pki.path.build(rLeaf, { candidates: [rInter], time: T, trustAnchors: [rRoot],
+    verifier: { verify: "not a function" } }));
+  check("PS-14 build refuses a verifier without a verify function at its door (" + ps14Bad + ")",
+    ps14Bad === "path/bad-input");
 }
 
 // ---- reverse building (RFC 4158 sec. 3.1): search from the trust anchor DOWN to the leaf ----
@@ -1011,10 +1108,10 @@ async function testReverseBuild() {
   var aIssuesB = await mkCert({ signer: mA, subjectKp: mB, issuerName: "MA", subjectName: "MB", extensions: caExts() });
   var bIssuesA = await mkCert({ signer: mB, subjectKp: mA, issuerName: "MB", subjectName: "MA", extensions: caExts() });
   var bIssuesLeaf = await mkCert({ signer: mB, subjectKp: mLeafKp, issuerName: "MB", subjectName: "MLeaf" });
-  var t5 = Date.now();
+  var t5 = helpers.monotonicNow();
   var rb5 = await pki.path.build(bIssuesLeaf, { direction: "reverse", candidates: [rootIssuesA, aIssuesB, bIssuesA], trustAnchors: [root], time: T });
   check("RB-5 reverse through a cross-cert cycle finds the valid path + terminates (no hang)",
-    rb5.valid === true && (Date.now() - t5) < 5000);
+    rb5.valid === true && (helpers.monotonicNow() - t5) < 5000);
 
   // RB-6: a reverse-assembled path that validate rejects -> {valid:false} with the failing result (discovery/gate split).
   var expInterKp = await freshKeys(), expLeafKp = await freshKeys();

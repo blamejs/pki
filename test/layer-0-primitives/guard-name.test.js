@@ -41,14 +41,36 @@ function testCaseExactAttributes() {
     if (a.bytes.equals(b.bytes)) return "FIXTURE: the two forms encode identically";
     return name.dnEqual(a.rdns, b.rdns, E, "x/n", "dn");
   }
+  // The PKCS#9 attributes are not distinguished-name attribute types, so `parseDn` refuses them as
+  // DN text. A peer's certificate can still carry one in its subject, so these names are built as
+  // DER and read back through the certificate parser, which is where the comparison meets them.
+  var bld = pki.asn1.build;
+  var spki = require("node:crypto").generateKeyPairSync("ec", { namedCurve: "P-256" })
+    .publicKey.export({ type: "spki", format: "der" });
+  function wireSubject(attrName, text) {
+    var subj = bld.sequence([bld.set([bld.sequence([bld.oid(pki.oid.byName(attrName)), bld.utf8(text)])])]);
+    var alg = bld.sequence([bld.oid(pki.oid.byName("ecdsaWithSHA256"))]);
+    var issuer = bld.sequence([bld.set([bld.sequence([bld.oid(pki.oid.byName("commonName")), bld.printable("I")])])]);
+    var validity = bld.sequence([bld.utcTime(new Date("2020-01-01T00:00:00Z")), bld.utcTime(new Date("2040-01-01T00:00:00Z"))]);
+    var tbs = bld.sequence([bld.explicit(0, bld.integer(2n)), bld.integer(5n), alg, issuer, validity, subj, bld.raw(spki)]);
+    return pki.schema.x509.parse(bld.sequence([tbs, alg, bld.bitString(Buffer.from([0, 0, 0, 0]), 0)])).subject;
+  }
+  function wireDiffersOnlyInCase(attrName, text) {
+    var a = wireSubject(attrName, text), b = wireSubject(attrName, text.toLowerCase());
+    if (a.bytes.equals(b.bytes)) return "FIXTURE: the two forms encode identically";
+    if (a.rdns[0][0].type !== pki.oid.byName(attrName)) return "FIXTURE: the attribute type did not survive the parse";
+    return name.dnEqual(a.rdns, b.rdns, E, "x/n", "dn");
+  }
   var EXACT = [
-    ["challengePassword=Secret", "RFC 2985 sec. 5.4.1 caseExactMatch"],
-    ["localKeyId=AB", "RFC 2985 sec. 5.5.2 octetStringMatch"],
+    ["challengePassword", "Secret", "RFC 2985 sec. 5.4.1 caseExactMatch"],
+    ["localKeyId", "AB", "RFC 2985 sec. 5.5.2 octetStringMatch"],
   ];
   var foldedEvery = false, stillFolds = null;
   for (var i = 0; i < EXACT.length; i++) {
-    if (differsOnlyInCase(EXACT[i][0]) !== false) { foldedEvery = true; stillFolds = EXACT[i][0]; }
+    if (wireDiffersOnlyInCase(EXACT[i][0], EXACT[i][1]) !== false) { foldedEvery = true; stillFolds = EXACT[i][0]; }
   }
+  check("CONTROL the same wire text under commonName still folds",
+    wireDiffersOnlyInCase("commonName", "Secret") === true);
   check("a case-exact attribute is no longer folded" +
     (stillFolds === null ? "" : " [still folds " + stillFolds + "]"), foldedEvery === false);
 
@@ -73,6 +95,30 @@ function testCaseExactAttributes() {
 }
 
 function testDnEqual() {
+  // RFC 5280 sec. 4.1.2.4: an attribute type outside DirectoryString with no matching rule the toolkit
+  // applies compares as its encoding. A NumericString under an unfamiliar type is binary-compared; the
+  // types X.520 gives numericStringMatch (x121Address 2.5.4.24) drop spaces before comparing.
+  var PRIV = "1.3.6.1.4.1.99999.9";
+  check("NumericString under an unfamiliar type compares as its encoding (#1203312032 vs #12023132)",
+    name.dnEqual([rdn(PRIV, "#1203312032")], [rdn(PRIV, "#12023132")], E, "x/n", "dn") === false);
+  check("NumericString under an unfamiliar type keeps its spaces: \"1  2\" differs from \"1 2\" (#120431202032 vs #1203312032)",
+    name.dnEqual([rdn(PRIV, "#120431202032")], [rdn(PRIV, "#1203312032")], E, "x/n", "dn") === false);
+  check("NumericString under an unfamiliar type keeps a leading space: \" 12\" differs from \"12\"",
+    name.dnEqual([rdn(PRIV, "#1203203132")], [rdn(PRIV, "#12023132")], E, "x/n", "dn") === false);
+  check("NumericString under an unfamiliar type equals its identical encoding",
+    name.dnEqual([rdn(PRIV, "#12023132")], [rdn(PRIV, "#12023132")], E, "x/n", "dn") === true);
+  // A character string compared on its encoding is still read for control characters, as text is: two
+  // names carrying the same IA5String or NumericString with NUL under an unfamiliar type are refused.
+  var nulIa5 = "#1603610062";      // IA5String "a" NUL "b"
+  var nulNum = "#1203310032";      // NumericString "1" NUL "2"
+  function codeOfEq(x, y) {
+    try { name.dnEqual([rdn(PRIV, x)], [rdn(PRIV, y)], E, "x/n", "dn"); return "NO-THROW"; } catch (e) { return e.code; }
+  }
+  check("an IA5String holding NUL under an unfamiliar type is refused, not compared as bytes (" + codeOfEq(nulIa5, nulIa5) + ")",
+    codeOfEq(nulIa5, nulIa5) === "x/n");
+  check("and a NumericString holding NUL (" + codeOfEq(nulNum, nulNum) + ")", codeOfEq(nulNum, nulNum) === "x/n");
+  check("x121Address applies numericStringMatch, which removes spaces (#1203312032 vs #12023132)",
+    name.dnEqual([rdn("2.5.4.24", "#1203312032")], [rdn("2.5.4.24", "#12023132")], E, "x/n", "dn") === true);
   check("identical DNs equal", name.dnEqual([rdn(CN, "Root")], [rdn(CN, "Root")], E, "x/n", "dn") === true);
   check("case-folded equal (Root == root)", name.dnEqual([rdn(CN, "Root")], [rdn(CN, "root")], E, "x/n", "dn") === true);
   check("internal whitespace collapsed", name.dnEqual([rdn(CN, "Root  CA")], [rdn(CN, "Root CA")], E, "x/n", "dn") === true);
@@ -105,9 +151,9 @@ function testDnEqual() {
   try {
     name.dnEqual(shrinkingLength(differsLate, [{ valueOf: function () { return 2; } }]), otherLate,
       E, "x/n", "dn");
-  } catch (e) { objLenOutcome = e.constructor.name; }
-  check("and a length that is an object is refused rather than coerced (" + objLenOutcome + ")",
-    objLenOutcome === "TypeError");
+  } catch (e) { objLenOutcome = e.code || e.constructor.name; }
+  check("and a length that is an object is refused with the caller's code rather than coerced (" + objLenOutcome + ")",
+    objLenOutcome === "x/n");
   /* The same question one level down: an RDN is a SET, compared as a multiset, and its own two counts
      are narrowed the same way. */
   var setA = [{ type: CN, value: "Root" }, { type: O, value: "Org" }];
@@ -207,6 +253,173 @@ function testControlByteReject() {
   check("embedded NUL throws the typed code", codeOf(function () { name.dnEqual([rdn(CN, "Root" + NUL + ".evil")], [rdn(CN, "Root")], E, "x/name", "dn"); }) === "x/name");
   check("C0 control byte throws the typed code", codeOf(function () { name.dnEqual([rdn(CN, "Ro" + SOH + "ot")], [rdn(CN, "Root")], E, "x/name", "dn"); }) === "x/name");
   check("TAB is exempt and collapsed to a space", name.dnEqual([rdn(CN, "Root\tCA")], [rdn(CN, "Root CA")], E, "x/name", "dn") === true);
+  // DELETE and the C1 range are control characters too. The comparison and the writers share one
+  // predicate, so a name the writers refuse is also refused where two names are compared.
+  check("DELETE throws the typed code", codeOf(function () { name.dnEqual([rdn(CN, "Ro" + String.fromCharCode(0x7f) + "ot")], [rdn(CN, "Root")], E, "x/name", "dn"); }) === "x/name");
+  check("a C1 control (U+009B) throws the typed code", codeOf(function () { name.dnEqual([rdn(CN, "Ro" + String.fromCharCode(0x9b) + "ot")], [rdn(CN, "Root")], E, "x/name", "dn"); }) === "x/name");
+  check("CONTROL U+00A0 and U+00E9 are not control characters",
+    name.dnEqual([rdn(CN, "R" + String.fromCharCode(0xe9) + String.fromCharCode(0xa0) + "t")], [rdn(CN, "R" + String.fromCharCode(0xe9) + String.fromCharCode(0xa0) + "t")], E, "x/name", "dn") === true);
+}
+
+// The control-character predicate the name scans share: every C0 code but TAB, DELETE, and the C1
+// range U+0080 to U+009F.
+function testIsControlCode() {
+  var bad = [], good = [];
+  for (var c = 0; c <= 0xa0; c++) {
+    var want = (c < 0x20 && c !== 0x09) || (c >= 0x7f && c <= 0x9f);
+    if (name.isControlCode(c) !== want) (want ? bad : good).push(c);
+  }
+  check("isControlCode answers every code 0x00 to 0xA0 as C0-but-TAB, DELETE and C1 (wrong: " + bad.concat(good).join(",") + ")",
+    bad.length === 0 && good.length === 0);
+}
+
+// The write-side guard: every character string anywhere inside an attribute value of a Name is read
+// as text and refused when it carries a control character.
+function testAssertIssuableName() {
+  var asn1 = require("../../lib/asn1-der");
+  var oidReg = require("../../lib/oid");
+  var b = asn1.build;
+  function nameOf(valueTlv, type) { return b.sequence([b.set([b.sequence([b.oid(type || CN), valueTlv])])]); }
+  function tlv(tag, hex) { return Buffer.concat([Buffer.from([tag, hex.length / 2]), Buffer.from(hex, "hex")]); }
+  function code(der) { return codeOf(function () { name.assertIssuableName(der, E, "x/bad-name", "the subject"); }); }
+  var PRIV = "1.3.6.1.4.1.99999.4519";
+  var refused = [
+    ["UTF8String NUL", tlv(0x0c, "610062")], ["UTF8String LF", tlv(0x0c, "610a62")],
+    ["UTF8String DELETE", tlv(0x0c, "617f62")], ["UTF8String U+009B", tlv(0x0c, "61c29b62")],
+    ["TeletexString 0x9B", tlv(0x14, "619b62")], ["TeletexString NUL", tlv(0x14, "610062")],
+    ["IA5String DELETE", tlv(0x16, "617f62")], ["IA5String CR", tlv(0x16, "610d62")],
+    ["BMPString NUL", tlv(0x1e, "00610000")], ["BMPString U+0085", tlv(0x1e, "00610085")],
+    ["UniversalString NUL", tlv(0x1c, "0000006100000000")],
+  ];
+  for (var i = 0; i < refused.length; i++) {
+    var got = code(nameOf(refused[i][1]));
+    check("assertIssuableName refuses a commonName " + refused[i][0] + " x/bad-name (got " + got + ")", got === "x/bad-name");
+  }
+  // A GeneralString carries the C0 set and DELETE in its repertoire (X.690 sec. 8.23.5.2 Table 3), and a
+  // name holding one with a control character is refused, under a private type as under commonName.
+  [["NUL", "610062"], ["LF", "610a62"], ["DELETE", "617f62"]].forEach(function (g) {
+    var priv = code(nameOf(tlv(0x1b, g[1]), PRIV));
+    check("assertIssuableName refuses a private attribute in a GeneralString holding " + g[0] + " (got " + priv + ")",
+      priv === "x/bad-name");
+  });
+  var nested = code(nameOf(b.sequence([tlv(0x0c, "610062")]), PRIV));
+  check("assertIssuableName refuses a control character in a string nested inside a constructed value (got " + nested + ")",
+    nested === "x/bad-name");
+  var second = code(b.sequence([b.set([b.sequence([b.oid(CN), b.utf8("ok")])]),
+    b.set([b.sequence([b.oid(O), b.utf8("ok")]), b.sequence([b.oid(CN), tlv(0x0c, "610062")])])]));
+  check("assertIssuableName reaches the second attribute of a later RDN (got " + second + ")", second === "x/bad-name");
+  var clean = [["UTF8String TAB", tlv(0x0c, "610962")], ["UTF8String U+00E9", tlv(0x0c, "61c3a962")],
+    ["TeletexString 0xE9", tlv(0x14, "61e962")], ["BMPString U+00A0", tlv(0x1e, "006100a0")]];
+  for (var j = 0; j < clean.length; j++) {
+    var der = nameOf(clean[j][1], CN);
+    check("CONTROL assertIssuableName passes a commonName " + clean[j][0] + " and returns the bytes",
+      name.assertIssuableName(der, E, "x/bad-name", "the subject") === der);
+  }
+  // A value of an attribute type whose standard syntax is text, encoded as something other than a
+  // character string, is still copied as text by a relying party that reads an attribute by type, so
+  // its octets are scanned too, unless the leaf is a number, a bit string, an identifier, a time or
+  // NULL. An octet of an undeclared encoding is refused only below 0x80. A private attribute type has
+  // no syntax the toolkit knows, and only its character strings are scanned.
+  var opaque = [["a commonName OCTET STRING holding NUL", nameOf(tlv(0x04, "610062"))],
+    ["a commonName [0] IMPLICIT value holding NUL", nameOf(tlv(0x80, "610062"))],
+    ["a commonName OCTET STRING nested in a SEQUENCE holding LF", nameOf(b.sequence([tlv(0x04, "610a62")]))],
+    ["a domainComponent OCTET STRING holding DELETE", nameOf(tlv(0x04, "617f62"), oidReg.byName("domainComponent"))],
+    ["an organizationIdentifier [1] IMPLICIT value holding ESC", nameOf(tlv(0x81, "611b62"), oidReg.byName("organizationIdentifier"))],
+    ["a private-type UTF8String holding NUL", nameOf(tlv(0x0c, "610062"), PRIV)],
+    ["a private-type TeletexString nested in a SEQUENCE holding LF", nameOf(b.sequence([tlv(0x14, "610a62")]), PRIV)]];
+  for (var k = 0; k < opaque.length; k++) {
+    var og = code(opaque[k][1]);
+    check("assertIssuableName refuses " + opaque[k][0] + " x/bad-name (got " + og + ")", og === "x/bad-name");
+  }
+  // An attribute type under a standard attribute arc (X.520 2.5.4, PKCS #9, COSINE 0.9.2342.19200300.100.1)
+  // is scanned at every leaf whether or not the toolkit registers it: description, telephoneNumber,
+  // postalAddress, physicalDeliveryOfficeName, houseIdentifier, unstructuredName, unstructuredAddress and
+  // mail are text that a relying party reads by type.
+  var arcTypes = [["description", "2.5.4.13"], ["telephoneNumber", "2.5.4.20"], ["postalAddress", "2.5.4.16"],
+    ["physicalDeliveryOfficeName", "2.5.4.19"], ["houseIdentifier", "2.5.4.51"],
+    ["unstructuredName", "1.2.840.113549.1.9.2"], ["unstructuredAddress", "1.2.840.113549.1.9.8"],
+    ["mail", "0.9.2342.19200300.100.1.3"]];
+  for (var at = 0; at < arcTypes.length; at++) {
+    var atOct = code(nameOf(tlv(0x04, "610062"), arcTypes[at][1]));
+    var atCtx = code(nameOf(tlv(0x80, "610a62"), arcTypes[at][1]));
+    check("assertIssuableName refuses a " + arcTypes[at][0] + " OCTET STRING holding NUL and a [0] IMPLICIT value " +
+      "holding LF x/bad-name (got " + atOct + ", " + atCtx + ")", atOct === "x/bad-name" && atCtx === "x/bad-name");
+    check("CONTROL assertIssuableName passes a " + arcTypes[at][0] + " OCTET STRING holding 0xE9 (got " +
+      code(nameOf(tlv(0x04, "61e962"), arcTypes[at][1])) + ")", code(nameOf(tlv(0x04, "61e962"), arcTypes[at][1])) === "NO-THROW");
+  }
+  var opaqueClean = [["INTEGER 0x0080", tlv(0x02, "0080")], ["BIT STRING of zero octets", tlv(0x03, "000000")],
+    ["OBJECT IDENTIFIER", b.oid("1.2.840.0.1")], ["NULL", tlv(0x05, "")], ["BOOLEAN false", tlv(0x01, "00")],
+    ["ENUMERATED 0", tlv(0x0a, "00")], ["OCTET STRING holding 0x9B and 0xE9", tlv(0x04, "619be9")],
+    ["OCTET STRING holding NUL", tlv(0x04, "610062")], ["OCTET STRING holding DELETE", tlv(0x04, "617f62")],
+    ["OCTET STRING nested in a SEQUENCE holding LF", b.sequence([tlv(0x04, "610a62")])],
+    ["[0] IMPLICIT value holding NUL", tlv(0x80, "610062")]];
+  for (var m = 0; m < opaqueClean.length; m++) {
+    var od = nameOf(opaqueClean[m][1], PRIV);
+    check("CONTROL assertIssuableName passes a private-type " + opaqueClean[m][0] + " (got " + code(od) + ")", code(od) === "NO-THROW");
+  }
+  check("CONTROL assertIssuableName passes the empty Name", code(b.sequence([])) === "NO-THROW");
+  check("assertIssuableName refuses bytes that are not a Name", code(b.utf8("x")) === "x/bad-name");
+  // One GeneralName, each form held to its own rule: an IA5String form refuses a control character,
+  // TAB and an octet above 0x7F; a directoryName is scanned as a Name; an otherName value, an
+  // ediPartyName and an x400Address have their character strings scanned, the IMPLICIT-tagged strings
+  // of an x400Address included; an iPAddress and a registeredID carry no text.
+  function ia5(tag, hex) { return tlv(0x80 | tag, hex); }
+  var gnRows = [["a dNSName holding NUL", ia5(2, "610062")], ["an rfc822Name holding DELETE", ia5(1, "617f62")],
+    ["a URI holding TAB", ia5(6, "610962")], ["a dNSName holding 0xE9", ia5(2, "61e962")],
+    ["a directoryName holding NUL", b.explicit(4, nameOf(tlv(0x0c, "610062")))],
+    ["an otherName whose UTF8String holds NUL", b.contextConstructed(0, Buffer.concat([b.oid("1.3.6.1.4.1.311.20.2.3"), b.explicit(0, tlv(0x0c, "610062"))]))],
+    ["an ediPartyName partyName holding U+0085", b.contextConstructed(5, b.explicit(1, tlv(0x1e, "00610085")))],
+    ["an x400Address whose TeletexString holds LF", b.contextConstructed(3, b.sequence([tlv(0x14, "610a62")]))],
+    ["an x400Address whose [5] personal-name [0] IMPLICIT surname holds NUL", b.contextConstructed(3, b.sequence([b.contextConstructed(5, tlv(0x80, "610062"))]))],
+    ["an x400Address whose [0] IMPLICIT network-address holds ESC", b.contextConstructed(3, b.sequence([tlv(0x80, "311b32")]))],
+    ["an x400Address whose extension attribute value holds NUL", b.contextConstructed(3, Buffer.concat([b.sequence([]),
+      b.set([b.sequence([tlv(0x80, "01"), b.explicit(1, tlv(0x13, "610062"))])])]))],
+    ["an x400Address whose extension attribute is not { type [0], value [1] }", b.contextConstructed(3, Buffer.concat([b.sequence([]),
+      b.set([b.sequence([tlv(0x80, "01")])])]))],
+    ["an x400Address that does not begin with its built-in standard attributes", b.contextConstructed(3, tlv(0x13, "61"))]];
+  for (var g = 0; g < gnRows.length; g++) {
+    var gg = codeOf(function () { name.assertIssuableGeneralName(gnRows[g][1], E, "x/bad-input", "subjectAltName GeneralName 0"); });
+    check("assertIssuableGeneralName refuses " + gnRows[g][0] + " x/bad-input (got " + gg + ")", gg === "x/bad-input");
+  }
+  var gnClean = [["a dNSName", ia5(2, "612e6578616d706c65")], ["a directoryName", b.explicit(4, nameOf(b.utf8("ok")))],
+    ["an otherName whose OCTET STRING holds binary octets", b.contextConstructed(0, Buffer.concat([b.oid("1.3.6.1.5.5.7.8.4"), b.explicit(0, b.sequence([b.oid("1.2.840.0.1"), tlv(0x04, "00ff00")]))]))],
+    ["an iPAddress", b.contextPrimitive(7, Buffer.from([0, 0, 0, 1]))], ["a registeredID", b.contextPrimitive(8, Buffer.from("2a03", "hex"))],
+    ["an empty dNSName (a subtree base)", ia5(2, "")],
+    ["an x400Address whose extension attribute types are the INTEGERs 1 and 23", b.contextConstructed(3, Buffer.concat([
+      b.sequence([tlv(0x80, "313233"), b.contextConstructed(5, tlv(0x80, "536d697468"))]),
+      b.set([b.sequence([tlv(0x80, "01"), b.explicit(1, b.printable("Jo"))]), b.sequence([tlv(0x80, "17"), b.explicit(1, b.integer(3n))])])]))],
+    ["an otherName of unregistered syntax whose [1] IMPLICIT primitive holds 0x01", b.contextConstructed(0, Buffer.concat([b.oid("1.3.6.1.4.1.99999.5.5"),
+      b.explicit(0, b.sequence([tlv(0x81, "01")]))]))]];
+  for (var gc = 0; gc < gnClean.length; gc++) {
+    check("CONTROL assertIssuableGeneralName passes " + gnClean[gc][0], name.assertIssuableGeneralName(gnClean[gc][1], E, "x/bad-input", "gn") === gnClean[gc][1]);
+  }
+  check("assertIssuableGeneralName refuses a universal SEQUENCE, which is not a GeneralName",
+    codeOf(function () { name.assertIssuableGeneralName(b.sequence([]), E, "x/bad-input", "gn"); }) === "x/bad-input");
+  check("assertIssuableGeneralName refuses a directoryName [4] that does not wrap one Name",
+    codeOf(function () { name.assertIssuableGeneralName(b.explicit(4, b.utf8("x")), E, "x/bad-input", "gn"); }) === "x/bad-input");
+  // nameRelativeToCRLIssuer is [1] IMPLICIT RelativeDistinguishedName (RFC 5280 sec. 4.2.1.13): the
+  // RDN appended to the CRL issuer's name, scanned as an RDN of a Name is.
+  function rdn(valueTlv) { return b.contextConstructed(1, b.sequence([b.oid(CN), valueTlv])); }
+  var rdnRows = [["UTF8String NUL", tlv(0x0c, "610062")], ["TeletexString 0x9B", tlv(0x14, "619b62")],
+    ["OCTET STRING DELETE", tlv(0x04, "617f62")]];
+  for (var r = 0; r < rdnRows.length; r++) {
+    var rg = codeOf(function () { name.assertIssuableRdn(rdn(rdnRows[r][1]), E, "x/bad-input", "nameRelativeToCRLIssuer"); });
+    check("assertIssuableRdn refuses a nameRelativeToCRLIssuer " + rdnRows[r][0] + " x/bad-input (got " + rg + ")", rg === "x/bad-input");
+  }
+  var cleanRdn = rdn(b.utf8("ok"));
+  check("CONTROL assertIssuableRdn passes a clean nameRelativeToCRLIssuer",
+    name.assertIssuableRdn(cleanRdn, E, "x/bad-input", "nameRelativeToCRLIssuer") === cleanRdn);
+  check("assertIssuableRdn refuses an empty relative name",
+    codeOf(function () { name.assertIssuableRdn(b.contextConstructed(1, Buffer.alloc(0)), E, "x/bad-input", "rdn"); }) === "x/bad-input");
+  // The character strings of any encoded value: an otherName value, whose other leaves are opaque.
+  var upn = b.explicit(0, tlv(0x0c, "610062"));
+  var upnGot = codeOf(function () { name.assertControlFreeStrings(upn, E, "x/bad-input", "otherName value"); });
+  check("assertControlFreeStrings refuses a UTF8String holding NUL inside an EXPLICIT wrapper (got " + upnGot + ")", upnGot === "x/bad-input");
+  var c1Got = codeOf(function () { name.assertControlFreeStrings(b.sequence([tlv(0x1e, "00610085")]), E, "x/bad-input", "v"); });
+  check("assertControlFreeStrings refuses a BMPString holding U+0085 (got " + c1Got + ")", c1Got === "x/bad-input");
+  var binary = b.sequence([b.oid("1.2.840.0.1"), tlv(0x04, "00ff00")]);
+  check("CONTROL assertControlFreeStrings passes an OCTET STRING of binary octets",
+    name.assertControlFreeStrings(binary, E, "x/bad-input", "v") === binary);
 }
 
 function testRenderEscaping() {
@@ -227,6 +440,18 @@ function testRenderEscaping() {
   check("DN NUL -> \\00 (RFC 4514 hex)", name.escapeDnValue("a" + NUL + "b") === "a\\00b");
   check("DN LF -> \\0A (RFC 4514 hex, no forged line)", name.escapeDnValue("a" + String.fromCharCode(10) + "b") === "a\\0Ab");
   check("clean DN value untouched", name.escapeDnValue("pkijs.com") === "pkijs.com");
+  // C1 controls are escaped too. The display form is \xHH of the code; the RFC 4514 form is the
+  // hex of the UTF-8 octets, so U+009B is \C2\9B and reads back as the same character.
+  var NEL = String.fromCharCode(0x85), CSI = String.fromCharCode(0x9b);
+  check("U+0085 -> \\x85", name.escapeControlBytes("a" + NEL + "b") === "a\\x85b");
+  check("U+009B -> \\x9B", name.escapeControlBytes(CSI) === "\\x9B");
+  check("TAB is still escaped for display", name.escapeControlBytes("\t") === "\\x09");
+  check("U+00A0 and U+00E9 pass through the display escape", name.escapeControlBytes(String.fromCharCode(0xa0, 0xe9)) === String.fromCharCode(0xa0, 0xe9));
+  check("DN U+009B -> \\C2\\9B (the UTF-8 octets)", name.escapeDnValue("a" + CSI + "b") === "a\\C2\\9Bb");
+  check("DN U+0085 -> \\C2\\85", name.escapeDnValue(NEL) === "\\C2\\85");
+  var back = name.parseDnString("CN=" + name.escapeDnValue("a" + CSI + "b"), E, "x/dn", "dn");
+  check("DN escape of U+009B reads back as U+009B", back[0][0].value === "a" + CSI + "b");
+  check("DN U+00E9 untouched", name.escapeDnValue(String.fromCharCode(0xe9)) === String.fromCharCode(0xe9));
 }
 
 // Every operation this guard is built out of is taken from the prototypes at module load, so a
@@ -307,11 +532,76 @@ function testNotCallerReplaceable() {
   check("a replaced Array.isArray cannot turn a valid comparison into a refusal", sameDn === true);
 }
 
+// A parsed Name gives a value of an attribute type with no known syntax as #hex when it is not a
+// UTF8String. RFC 4518 sec. 2.1 transcodes a character string to Unicode before comparing, so the
+// comparison reads the text a #hex character string encodes, and compares any other #hex value on
+// its encoding. Text and an encoding never compare equal, whatever characters the text holds.
+function testHexValuesCompareOnDecodedText() {
+  var P = "1.3.6.1.4.1.99999.7102";
+  function eq(x, y) { return name.rdnEqual(rdn(P, x), rdn(P, y), E, "t/x", "dn"); }
+  var printableAcme = "#13044163" + "6d65";          // PrintableString "Acme"
+  var ia5Acme = "#16044163" + "6d65";                // IA5String "Acme"
+  var bmpAb = "#1e0400610062";                       // BMPString "ab"
+  var numeric = "#1203313233";                       // NumericString "123"
+  var octetAcme = "#04044163" + "6d65";              // OCTET STRING of the same octets
+  check("a #hex PrintableString equals the same text", eq(printableAcme, "Acme") === true);
+  check("and under the case fold and space preparation", eq(printableAcme, "  acme ") === true);
+  check("a #hex IA5String, outside DirectoryString, does not equal a #hex PrintableString under a private type",
+    eq(printableAcme, ia5Acme) === false);
+  check("a #hex BMPString equals its text", eq(bmpAb, "AB") === true);
+  check("a #hex NumericString, outside DirectoryString, does not equal its text under a private type", eq(numeric, "123") === false);
+  check("a #hex NumericString equals its own identical encoding", eq(numeric, numeric) === true);
+  check("uppercase hex digits read the same value", eq("#13044143" + "4D45", "acme") === true);
+  check("a #hex character string whose text opens with # equals the escaped text form",
+    eq("#0c03236162", "\\#ab") === true);
+  check("CONTROL: a #hex PrintableString does not equal different text", eq(printableAcme, "Acmf") === false);
+  check("CONTROL: an OCTET STRING does not equal text of the same octets", eq(octetAcme, "Acme") === false);
+  check("CONTROL: an OCTET STRING does not equal the text spelling of its own #hex",
+    eq(octetAcme, "\\" + octetAcme) === false);
+  check("CONTROL: an OCTET STRING equals itself, whatever the case of its hex digits",
+    eq(octetAcme, _upperHex(octetAcme)) === true);
+  check("CONTROL: an OCTET STRING with different octets is unequal", eq(octetAcme, "#0404416364ff") === false);
+  check("CONTROL: a #hex run that is not one DER value compares on its spelling",
+    eq("#130441636d6500", "Acme") === false && eq("#130441636d6500", "#130441636d6500") === true);
+  check("CONTROL: an odd #hex run does not decode", eq("#130", "#130") === true && eq("#130", "0") === false);
+  check("a #hex string holding a control byte is refused, as its text is",
+    codeOf(function () { eq("#0c024101", "A"); }) === "t/x");
+  check("challengePassword keeps its case-exact rule through #hex",
+    name.rdnEqual(rdn("1.2.840.113549.1.9.7", "#0c03416263"), rdn("1.2.840.113549.1.9.7", "abc"), E, "t/x", "dn") === false &&
+    name.rdnEqual(rdn("1.2.840.113549.1.9.7", "#0c03616263"), rdn("1.2.840.113549.1.9.7", "abc"), E, "t/x", "dn") === true);
+  check("x121Address applies numericStringMatch to a #hex PrintableString",
+    name.rdnEqual(rdn("2.5.4.24", "#130431203233"), rdn("2.5.4.24", "123"), E, "t/x", "dn") === true);
+}
+function _upperHex(v) { return "#" + v.slice(1).toUpperCase(); }
+
+// A multi-valued RDN is compared with each right-hand element read once and each right-hand value
+// prepared (hex-decoded and DER-parsed) once, however many left-hand values try it.
+function testRdnRightSideReadOnce() {
+  var P = "1.3.6.1.4.1.99999.7103";
+  var vals = ["#13024141", "#13024242", "#13024343", "#13024444", "#13024545"];
+  var left = vals.map(function (v) { return { type: P, value: v }; }).reverse();
+  var reads = 0, valueReads = 0;
+  var rightArr = vals.map(function (v) {
+    return { type: P, get value() { valueReads++; return v; } };
+  });
+  var right = new Proxy(rightArr, { get: function (t, k, r) {
+    if (typeof k === "string" && k !== "" && k.charCodeAt(0) >= 48 && k.charCodeAt(0) <= 57) reads++;
+    return Reflect.get(t, k, r);
+  } });
+  var same = name.rdnEqual(left, right, E, "t/x", "dn");
+  check("rdnEqual reads each right-hand element once (" + reads + " reads for " + vals.length + ")", same === true && reads === vals.length);
+  check("and reads each right-hand value once (" + valueReads + ")", valueReads <= vals.length);
+}
+
 function run() {
+  testHexValuesCompareOnDecodedText();
+  testRdnRightSideReadOnce();
   testDnEqual();
   testCaseExactAttributes();
   testRdnMultiset();
   testControlByteReject();
+  testIsControlCode();
+  testAssertIssuableName();
   testRenderEscaping();
   testEmailEqual();
   testDpnCorresponds();
@@ -324,6 +614,21 @@ function run() {
   testDnsNameEqual();
   testGeneralNameEqual();
   testScannerAndCopyDoors();
+  testRdnListCap();
+}
+
+// An RDN list longer than C.LIMITS.CALLER_LIST_MAX_ENTRIES is refused on its count, before a walk over
+// its reported length: a sparse array of length 2^32-1 would otherwise be walked four billion times.
+function testRdnListCap() {
+  var cap = require("../../lib/constants").LIMITS.CALLER_LIST_MAX_ENTRIES;
+  function sparse() { var a = []; a.length = cap + 1; return a; }
+  function msgOf(fn) { try { fn(); return "NO-THROW"; } catch (e) { return (e.code || "") + " " + e.message; } }
+  var cmp = msgOf(function () { name.dnEqual(sparse(), sparse(), E, "x/bad-name", "dn"); });
+  check("dnEqual refuses an RDN list over the caller-list cap on its count (" + cmp.slice(0, 90) + ")",
+    cmp.indexOf("x/bad-name") === 0 && cmp.indexOf("a list may carry") !== -1);
+  var plain = msgOf(function () { name.copyDnRdns(sparse(), E, "x/bad-name", "rdns"); });
+  check("copyDnRdns refuses an RDN list over the caller-list cap on its count (" + plain.slice(0, 90) + ")",
+    plain.indexOf("x/bad-name") === 0 && plain.indexOf("a list may carry") !== -1);
 }
 
 // A dNSName is compared case-insensitively (RFC 4343), and only within ASCII: a value carrying a byte
@@ -618,9 +923,9 @@ function testUriEqual() {
   var manyDots = "https://tsa.example/";
   for (var d = 0; d < 120000; d++) manyDots += "a/../";
   manyDots += "z";
-  var startedAt = Date.now();
+  var startedAt = helpers.monotonicNow();
   var bigVerdict = eq(manyDots, "https://tsa.example/z");
-  var tookMs = Date.now() - startedAt;
+  var tookMs = helpers.monotonicNow() - startedAt;
   check("600 KB of dot segments is read once, not once per segment (" + tookMs + "ms)",
     bigVerdict === "match" && tookMs < 2000);
   // "Conforming implementations MUST recognize and perform scheme-based normalization for the

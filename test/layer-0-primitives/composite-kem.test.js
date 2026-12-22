@@ -438,9 +438,10 @@ async function run() {
   var rtSs = await pki.kem.decapsulate(b64(rt.dk_pkcs8), rtEnc.ciphertext);
   check("a composite SPKI derived from the private key round-trips through encapsulate/decapsulate",
     Buffer.from(rtSs).equals(Buffer.from(rtEnc.sharedSecret)));
-  // Deriving allocates copies of private material beyond the caller's snapshot: the key octets, and
-  // the ML-KEM seed re-encoded for the key engine to read. Every one is cleared before the call
-  // returns, counted from outside the toolkit because the wipe goes through a captured fill.
+  // Deriving allocates copies of private material: the caller's snapshot and the key octets. The
+  // ML-KEM seed is imported as `raw-seed` from the key octets, so it adds no copy of its own. Every
+  // copy is cleared before the call returns, counted from outside the toolkit because the wipe goes
+  // through a captured fill.
   var derivWipe = require("node:child_process").spawnSync(process.execPath,
     [path.join(__dirname, "..", "helpers", "observe-secret-wipe.js")],
     { encoding: "utf8", input: JSON.stringify({
@@ -452,11 +453,11 @@ async function run() {
     try { derivReport = JSON.parse(String(derivWipe.stdout).trim().split("\n").pop()); } catch (_e) { derivReport = null; }
   }
   check("deriving a composite public key clears every private copy it allocated",
-    derivReport !== null && derivReport.wiped.length === 3 &&
+    derivReport !== null && derivReport.wiped.length === 2 &&
     derivReport.wiped.every(function (w) { return w.allZeroAfter === true && w.hadContent === true; }));
-  // An X25519 or X448 component is imported through an encoding its own helper allocates, which the
-  // list above never sees. That helper clears it, so the OKP families clear one copy more than the
-  // three an RSA component does. Counted, since a copy that is never wiped leaves no trace to inspect.
+  // An X25519 or X448 component is imported as `raw-private` straight from the key octets, so the OKP
+  // families allocate no encoding of their own and clear the same two copies. Counted, since a copy
+  // that is never wiped leaves no trace to inspect.
   var okpRow = composites.filter(function (t) { return t.tcId.indexOf("X25519") !== -1; })[0];
   if (okpRow) {
     var okpWipe = require("node:child_process").spawnSync(process.execPath,
@@ -469,8 +470,8 @@ async function run() {
     if (!okpWipe.error && okpWipe.status === 0) {
       try { okpReport = JSON.parse(String(okpWipe.stdout).trim().split("\n").pop()); } catch (_e) { okpReport = null; }
     }
-    check("and an OKP component's own key encoding is cleared with them",
-      okpReport !== null && okpReport.wiped.length === 4 &&
+    check("and an OKP component's derivation clears the same copies",
+      okpReport !== null && okpReport.wiped.length === 2 &&
       okpReport.wiped.every(function (w) { return w.allZeroAfter === true && w.hadContent === true; }));
   }
 
@@ -510,6 +511,26 @@ async function run() {
   var unclaimedInArc = pk8With(pki.asn1.build.sequence([pki.asn1.build.oid("1.3.6.1.5.5.7.6.250")]), rawSk);
   check("and neither is an unclaimed OID inside the arc the composite families use",
     (await codeOf(pki.key.publicFromPrivate(unclaimedInArc))) === "key/bad-input");
+
+  // RFC 5958 sec. 2: a v2 OneAsymmetricKey states its public key in `[1] publicKey`. The composite
+  // derivation holds that statement to the key it derives.
+  var rtAlg = pki.asn1.build.sequence([pki.asn1.build.oid(pki.oid.byName(rt.tcId))]);
+  var rtComposite = pki.asn1.read.bitString(pki.asn1.decode(rtSpki).children[1]).bytes;
+  function v2With(statedPub) {
+    return pki.asn1.build.sequence([
+      pki.asn1.build.integer(1n), rtAlg, pki.asn1.build.octetString(rawSk),
+      pki.asn1.build.contextPrimitive(1, Buffer.concat([Buffer.from([0]), statedPub])),
+    ]);
+  }
+  var foreignStated = Buffer.from(rtComposite); foreignStated[foreignStated.length - 1] ^= 1;
+  check("a composite OneAsymmetricKey whose publicKey is not the derived key is refused",
+    (await codeOf(pki.key.publicFromPrivate(v2With(foreignStated)))) === "kem/bad-key");
+  check("and one whose publicKey is a single octet is refused",
+    (await codeOf(pki.key.publicFromPrivate(v2With(Buffer.from([0x41]))))) === "kem/bad-key");
+  check("and correspondsTo reports it as a key it cannot read",
+    (await codeOf(require("../../lib/key").correspondsTo(v2With(foreignStated), rtSpki))) === "key/bad-input");
+  check("CONTROL a composite OneAsymmetricKey whose publicKey is the derived key derives it",
+    (await pki.key.publicFromPrivate(v2With(rtComposite))).equals(rtSpki));
 
   // A SEC1 ECPrivateKey names its own curve and the composite OID names the curve the component must
   // be on. A key whose component is on another curve would otherwise export that point under this OID,
@@ -605,12 +626,13 @@ async function run() {
     }
     // Counted, not merely inspected. A secret that is never wiped simply does not appear in the list,
     // so "every buffer cleared was left zero" holds just as well when one was skipped; only the number
-    // of distinct copies cleared tells the two apart. Six here: the caller's snapshot, the key octets,
-    // the scalar read out of the ECPrivateKey, the copy the width check rejected, the agreement's own
-    // secret, and the ML-KEM component's. Each held something, and each is zero afterwards.
+    // of distinct copies cleared tells the two apart. Seven here: the caller's snapshot, the key octets,
+    // the copy of the ML-KEM seed the `raw-seed` import reads, the scalar read out of the
+    // ECPrivateKey, the copy the width check rejected, the agreement's own secret, and the ML-KEM
+    // component's. Each held something, and each is zero afterwards.
     check("and every secret that path allocated is cleared before it reports the refusal",
       wipeReport !== null && wipeReport.code === "kem/bad-key" &&
-      wipeReport.wiped.length === 6 &&
+      wipeReport.wiped.length === 7 &&
       wipeReport.wiped.every(function (w) { return w.allZeroAfter === true && w.hadContent === true; }));
   }
 }

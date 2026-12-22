@@ -576,6 +576,33 @@ function testOptionsReadOnce() {
   var o = pki.hpke.seal(IDS, kp.privateKey, {}, Buffer.alloc(0), Buffer.from("pub-half"));
   check("an X25519 private KeyObject as the recipient public key encrypts to its public half",
     pki.hpke.open(IDS, o.enc, kp.privateKey, {}, Buffer.alloc(0), o.ct).toString() === "pub-half");
+  // The recipient KeyObject's kind is taken from the captured accessor, never from a `type` property
+  // the caller's object answers. A private KeyObject carrying an own `type` of "public" is handled as
+  // the private key it is, exactly as the unmodified one above.
+  var forged = crypto.generateKeyPairSync("x25519");
+  Object.defineProperty(forged.privateKey, "type", { value: "public" });
+  var fo = null;
+  var forgedCode = codeOf(function () { fo = pki.hpke.seal(IDS, forged.privateKey, {}, Buffer.alloc(0), Buffer.from("kind")); });
+  check("a private KeyObject answering type 'public' encrypts to its public half (" + forgedCode + ")",
+    forgedCode === "NO-THROW" && pki.hpke.open(IDS, fo.enc, forged.privateKey, {}, Buffer.alloc(0), fo.ct).toString() === "kind");
+  // And a public KeyObject's own `type` getter is never run.
+  var typeReads = 0;
+  var counted = crypto.generateKeyPairSync("x25519");
+  Object.defineProperty(counted.publicKey, "type", { get: function () { typeReads++; return "public"; } });
+  var co = pki.hpke.seal(IDS, counted.publicKey, {}, Buffer.alloc(0), Buffer.from("unread"));
+  check("a recipient public KeyObject's own type getter is not read (reads=" + typeReads + ")",
+    typeReads === 0 && pki.hpke.open(IDS, co.enc, counted.privateKey, {}, Buffer.alloc(0), co.ct).toString() === "unread");
+  // The recipient side asks the same accessor: a public KeyObject answering type "private" is
+  // refused as the public key it is.
+  var posing = crypto.generateKeyPairSync("x25519");
+  Object.defineProperty(posing.publicKey, "type", { value: "private" });
+  function msgOf(fn) { try { fn(); return ""; } catch (e) { return e.code + ": " + e.message; } }
+  var posingMsg = msgOf(function () { pki.hpke.open(IDS, fo.enc, posing.publicKey, {}, Buffer.alloc(0), fo.ct); });
+  check("a public KeyObject answering type 'private' is refused as a public key (" + posingMsg + ")",
+    codeOf(function () { pki.hpke.open(IDS, fo.enc, posing.publicKey, {}, Buffer.alloc(0), fo.ct); }) === "hpke/bad-key" &&
+    posingMsg.indexOf("\"public\" KeyObject") > 0);
+  check("a value that is not a KeyObject as the recipient private key -> hpke/bad-key",
+    codeOf(function () { pki.hpke.open(IDS, fo.enc, { type: "private" }, {}, Buffer.alloc(0), fo.ct); }) === "hpke/bad-key");
 }
 
 function testExpandFailurePathWipes() {

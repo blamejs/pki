@@ -177,7 +177,112 @@ async function run() {
     fs.writeFileSync(pemPath, toPem.stdout);
     var back = cliBuf(["convert", pemPath, "--to", "der"]);
     check("pki convert round-trips DER->PEM->DER byte-identically", Buffer.compare(back.stdout, toDer.stdout) === 0);
-    check("pki convert honors an explicit --label", /-----BEGIN X509 CRL-----/.test(cli(["convert", derPath, "--to", "pem", "--label", "X509 CRL"]).stdout));
+    check("pki convert honors an explicit --label that names no checked structure",
+      /-----BEGIN TRUSTED CERTIFICATE-----/.test(cli(["convert", derPath, "--to", "pem", "--label", "TRUSTED CERTIFICATE"]).stdout));
+    // An OpenSSL certificate with trust settings after it is two DER values, which convert does not write.
+    var tb = pki.asn1.build;
+    var trustedPath = path.join(tmp, "trusted.pem");
+    fs.writeFileSync(trustedPath, pki.schema.pem.encodeBundle([{ label: "TRUSTED CERTIFICATE",
+      der: Buffer.concat([toDer.stdout, tb.sequence([tb.sequence([tb.oid("1.3.6.1.5.5.7.3.1")])])]) }]));
+    [["--to", "der"], ["--to", "pem"], ["--to", "pem", "--label", "CERTIFICATE"]].forEach(function (a) {
+      var r = cli(["convert", trustedPath].concat(a));
+      check("pki convert refuses a certificate carrying trust settings with " + a.join(" ") + " (" + r.status + ", " + r.stderr.trim().slice(0, 80) + ")",
+        r.status !== 0 && r.stdout.length === 0 && /trailing-bytes/.test(r.stderr));
+    });
+    // A certificate written under a label that names another structure is refused.
+    var mislabel = cli(["convert", derPath, "--to", "pem", "--label", "X509 CRL"]);
+    check("pki convert refuses a certificate under --label X509 CRL (" + mislabel.status + ", " + mislabel.stderr.trim().slice(0, 120) + ")",
+      mislabel.status !== 0 && /pem\/label-structure-mismatch/.test(mislabel.stderr));
+    ["OCSP REQUEST", "OCSP RESPONSE", "PKCS7", "TIMESTAMP RESPONSE", "PUBLIC KEY", "PRIVATE KEY", "RSA PRIVATE KEY", "PKCS12"].forEach(function (lbl) {
+      var r = cli(["convert", derPath, "--to", "pem", "--label", lbl]);
+      check("pki convert refuses a certificate under --label " + lbl + " (" + r.status + ", " + r.stderr.trim().slice(0, 100) + ")",
+        r.status !== 0 && /pem\/label-structure-mismatch/.test(r.stderr) && r.stdout.length === 0);
+    });
+    // A detector reads a structure's outer shape: a standalone Extensions SEQUENCE is shaped like an
+    // OCSP request and is not one. Under a label the caller names, the bytes convert as generic DER.
+    var eb = pki.asn1.build;
+    var extPath = path.join(tmp, "extensions.der");
+    fs.writeFileSync(extPath, eb.sequence([eb.sequence([eb.oid("2.5.29.19"), eb.octetString(eb.sequence([]))])]));
+    var extPem = cli(["convert", extPath, "--to", "pem", "--label", "EXTENSIONS"]);
+    var extDer = cli(["convert", extPath, "--to", "der", "--label", "EXTENSIONS"]);
+    check("pki convert converts DER a detector guesses wrong under a label the caller names (" + extPem.status + ", " +
+      extPem.stderr.trim().slice(0, 100) + ")",
+      extPem.status === 0 && extPem.stdout.indexOf("-----BEGIN EXTENSIONS-----") === 0 && extDer.status === 0);
+    // A label that names a structure the toolkit reads is a claim, not a custom label: a certificate
+    // its parser refuses stays refused under any certificate, CMS or key label.
+    var vec = require("../helpers/vectors.js");
+    var badVer = Buffer.from(pki.schema.x509.pemDecode(vec.CERT_EC_PEM));
+    badVer[badVer.indexOf(Buffer.from([0xa0, 0x03, 0x02, 0x01, 0x02])) + 4] = 0x05;
+    var badVerPath = path.join(tmp, "bad-version.der");
+    fs.writeFileSync(badVerPath, badVer);
+    ["X509 CERTIFICATE", "PKCS7", "PRIVATE KEY"].forEach(function (lbl) {
+      var r = cli(["convert", badVerPath, "--to", "pem", "--label", lbl]);
+      check("pki convert refuses a certificate its parser refuses under the known label " + lbl + " (" + r.status + ")",
+        r.status !== 0 && r.stdout.length === 0);
+    });
+    var extNoLabel = cli(["convert", extPath, "--to", "pem"]);
+    check("pki convert still refuses that DER with no label, where the guess would choose one (" + extNoLabel.status + ")",
+      extNoLabel.status !== 0);
+    var mislabelDer = cli(["convert", derPath, "--to", "der", "--label", "X509 CRL"]);
+    check("pki convert --to der refuses a certificate under --label X509 CRL too (" + mislabelDer.status + ", " +
+      mislabelDer.stderr.trim().slice(0, 120) + ")",
+      mislabelDer.status !== 0 && /pem\/label-structure-mismatch/.test(mislabelDer.stderr) && mislabelDer.stdout.length === 0);
+    // A structure its own parser refuses is not converted: here the notBefore is retagged as an
+    // IA5String, which the certificate shape still detects and the X.509 parser refuses.
+    var certDer = toDer.stdout;
+    var nbNode = asn1.decode(certDer).children[0].children[4].children[0];
+    var nbBytes = Buffer.from(nbNode.bytes);
+    var retagged = Buffer.from(nbBytes); retagged[0] = 0x16;
+    var badTime = Buffer.concat([certDer.subarray(0, certDer.indexOf(nbBytes)), retagged, certDer.subarray(certDer.indexOf(nbBytes) + nbBytes.length)]);
+    var badPath = path.join(tmp, "bad-time.der");
+    fs.writeFileSync(badPath, badTime);
+    var badCertPem = path.join(tmp, "bad-time.pem");
+    fs.writeFileSync(badCertPem, "-----BEGIN CERTIFICATE-----\n" + badTime.toString("base64") + "\n-----END CERTIFICATE-----\n");
+    var badFromPem = cliBuf(["convert", badCertPem, "--to", "der"]);
+    var badLabeled = cli(["convert", badPath, "--to", "pem", "--label", "CERTIFICATE"]);
+    var badBare = cli(["convert", badPath, "--to", "pem"]);
+    check("pki convert refuses a certificate its parser refuses, from a CERTIFICATE PEM and under --label CERTIFICATE (" +
+      badFromPem.status + ", " + badLabeled.status + ")",
+      badFromPem.status !== 0 && badLabeled.status !== 0 && /x509\//.test(badLabeled.stderr));
+    check("pki convert asks for --label to write PEM of a structure it does not recognize (" + badBare.status + ")",
+      badBare.status !== 0 && /--label/.test(badBare.stderr));
+    // A recognized structure with a standard label is written under it: an OCSP request and response.
+    var ocspDir = path.join(__dirname, "..", "..", "fuzz", "ocsp-parse_seed_corpus");
+    var ocspReq = cli(["convert", path.join(ocspDir, "ocsp-request.der"), "--to", "pem"]);
+    var ocspResp = cli(["convert", path.join(ocspDir, "ocsp-response.der"), "--to", "pem"]);
+    check("pki convert writes an OCSP request under OCSP REQUEST and a response under OCSP RESPONSE (" +
+      ocspReq.status + ", " + ocspResp.status + ")",
+      ocspReq.status === 0 && /-----BEGIN OCSP REQUEST-----/.test(ocspReq.stdout) &&
+      ocspResp.status === 0 && /-----BEGIN OCSP RESPONSE-----/.test(ocspResp.stdout));
+    var chainLabel = cli(["convert", derPath, "--to", "pem", "--label", "CERTIFICATE CHAIN"]);
+    check("pki convert refuses to write the CERTIFICATE CHAIN label (" + chainLabel.status + ", " + chainLabel.stderr.trim().slice(0, 100) + ")",
+      chainLabel.status !== 0 && chainLabel.stdout.length === 0 && /pem\/bad-label/.test(chainLabel.stderr));
+    var tspResp = cli(["convert", path.join(__dirname, "..", "..", "fuzz", "tsp-parse_seed_corpus", "resp.der"), "--to", "pem"]);
+    check("pki convert writes a timestamp response under TIMESTAMP RESPONSE (" + tspResp.status + ", " + tspResp.stderr.trim().slice(0, 80) + ")",
+      tspResp.status === 0 && /-----BEGIN TIMESTAMP RESPONSE-----/.test(tspResp.stdout));
+    var seeds = path.join(__dirname, "..", "..", "fuzz");
+    var cmpPem = cli(["convert", path.join(seeds, "cmp-parse_seed_corpus", "ir.der"), "--to", "pem"]);
+    var crmfPem = cli(["convert", path.join(seeds, "crmf-parse_seed_corpus", "minimal.der"), "--to", "pem"]);
+    check("pki convert writes a CRMF message under CERT REQUEST MESSAGES (" + crmfPem.status + ", " + crmfPem.stderr.trim().slice(0, 80) + ")",
+      crmfPem.status === 0 && /^-----BEGIN CERT REQUEST MESSAGES-----/.test(crmfPem.stdout));
+    var taPem = cli(["convert", path.join(seeds, "trustanchor-parse_seed_corpus", "full.der"), "--to", "pem"]);
+    check("pki convert writes a CMP message under CMP and a trust anchor list under TRUST ANCHOR LIST (" + cmpPem.status + ", " + taPem.status + ")",
+      cmpPem.status === 0 && /^-----BEGIN CMP-----/.test(cmpPem.stdout) &&
+      taPem.status === 0 && /^-----BEGIN TRUST ANCHOR LIST-----/.test(taPem.stdout));
+    // No detector names a trust anchor list of one untagged certificate: the label decides.
+    var oneCertList = asn1.build.sequence([asn1.build.raw(pki.schema.x509.pemDecode(fs.readFileSync(FIXTURE, "utf8"), "CERTIFICATE"))]);
+    var listPath = path.join(tmp, "one-cert-list.der"), listPemPath = path.join(tmp, "one-cert-list.pem");
+    fs.writeFileSync(listPath, oneCertList);
+    var listPem = cli(["convert", listPath, "--to", "pem", "--label", "TRUST ANCHOR LIST"]);
+    fs.writeFileSync(listPemPath, pki.schema.trustanchor.pemEncode(oneCertList));
+    var listDer = cliBuf(["convert", listPemPath, "--to", "der"]);
+    // With no label the list is a structure pki does not name, and its DER is written as it is.
+    var bareList = cliBuf(["convert", listPath, "--to", "der"]);
+    check("pki convert writes an unlabeled trust anchor list of one certificate byte for byte (" + bareList.status + ")",
+      pki.schema.detectFormat(oneCertList) === null && bareList.status === 0 && bareList.stdout.equals(oneCertList));
+    check("pki convert takes a labeled trust anchor list of one certificate both ways (" + listPem.status + ", " + listDer.status + ")",
+      listPem.status === 0 && pki.schema.pem.decodeBundle(listPem.stdout)[0].der.equals(oneCertList) &&
+      listDer.status === 0 && listDer.stdout.equals(oneCertList));
     check("pki convert rejects an unknown --to target (non-zero exit)", cli(["convert", FIXTURE, "--to", "xml"]).status !== 0);
     // A raw DER value whose CONTENT contains the ASCII PEM marker must be treated as DER,
     // not misdetected as PEM (armor detection is anchored at the file boundary).
@@ -187,6 +292,27 @@ async function run() {
     var markerOut = cliBuf(["convert", markerPath, "--to", "der"]);
     check("pki convert treats DER containing the PEM marker as DER (boundary-anchored detection)",
       markerOut.status === 0 && Buffer.compare(markerOut.stdout, markerDer) === 0);
+    // A DER value that also holds a whole PEM block converts as the DER value, in both directions:
+    // the other verbs name this command as the way to settle such a file.
+    var bothDer = asn1.build.utf8("\n-----BEGIN A-----\nQUFB\n-----END A-----\n");
+    var bothPath = path.join(tmp, "both.der");
+    fs.writeFileSync(bothPath, bothDer);
+    var bothOut = cliBuf(["convert", bothPath, "--to", "der"]);
+    var bothPem = cli(["convert", bothPath, "--to", "pem", "--label", "EXTENSIONS"]);
+    var bothBare = cli(["convert", bothPath, "--to", "pem"]);
+    var bothCert = cli(["convert", bothPath, "--to", "pem", "--label", "CERTIFICATE"]);
+    check("pki convert transcodes DER holding a PEM block byte for byte (" + [bothOut, bothPem, bothBare, bothCert].map(function (r) { return r.status; }).join(", ") + ")",
+      bothOut.status === 0 && Buffer.compare(bothOut.stdout, bothDer) === 0 && bothPem.status === 0 &&
+      pki.schema.pem.decodeBundle(bothPem.stdout)[0].der.equals(bothDer));
+    // The other verbs name a command that settles such a file, and it works as they write it.
+    var bothInspect = cli(["inspect", bothPath]);
+    var advised = /run `pki (convert .+? --to pem --label) LABEL`/.exec(bothInspect.stderr);
+    var advisedRun = advised ? cli(advised[1].replace(bothPath, "@").split(" ").map(function (a) { return a === "@" ? bothPath : a; }).concat("EXTENSIONS")) : null;
+    check("the command pki names for a file with both readings settles it (" + bothInspect.stderr.trim().slice(-160) + ")",
+      advisedRun !== null && advisedRun.status === 0 && pki.schema.pem.decodeBundle(advisedRun.stdout)[0].der.equals(bothDer));
+    check("pki convert reports its own refusals for DER holding a PEM block, and no stack (" + bothBare.stderr.trim().slice(0, 90) + ")",
+      bothBare.status !== 0 && /not a structure pki recognizes/.test(bothBare.stderr) &&
+      bothCert.status !== 0 && /the label CERTIFICATE does not name/.test(bothCert.stderr) && !/\n {4}at /.test(bothCert.stderr));
     // A DER value whose LEADING bytes are whitespace in latin1 (a UTF8String, tag 0x0c =
     // form-feed; length byte 0x20 = space) and whose content starts with the marker is still
     // DER -- DER-first detection decodes it rather than misreading it as malformed PEM.
@@ -273,10 +399,11 @@ async function run() {
     var banner = cli([]).stdout;
     var verbs = (/usage: pki <([a-z|-]+)>/.exec(banner) || [])[1];
     check("the usage banner names the verb set this vector derives from", typeof verbs === "string");
-    // Every verb answers help; `version` alone requires no argument, so it is out of the vector
-    // below that asks what a missing one does.
+    // Every verb answers help; `version` and `mcp` require no argument, so they are out of the vector
+    // below that asks what a missing one does. `mcp` with no argument serves on stdin, which this
+    // spawn closes, so it exits 0; mcp.test.js holds that exit to its own vector.
     var verbList = String(verbs).split("|");
-    var argTakingVerbs = verbList.filter(function (v) { return v !== "version"; });
+    var argTakingVerbs = verbList.filter(function (v) { return v !== "version" && v !== "mcp"; });
     var helpGaps = [];
     verbList.forEach(function (verb) {
       var h = cli([verb, "--help"]);

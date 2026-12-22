@@ -390,6 +390,23 @@ async function run() {
   check("nor what the next acceptance of the same record reads",
     bytesDoor(parsedRec, function (src) { return { seen: src.length, lead: src[0] }; }).lead === 0x04);
 
+  // ---- a record whose prototype chain never ends ------------------------------
+  // The trap gives up after 1000 steps, so an unbounded walk throws here instead of hanging the run.
+  ["cycle", "fresh"].forEach(function (kind) {
+    var steps = 0;
+    function endless() {
+      var p = new Proxy({}, { getPrototypeOf: function () {
+        if (++steps > 1000) throw new Error("the prototype walk did not stop");
+        return kind === "cycle" ? p : endless();
+      } });
+      return p;
+    }
+    var swapped = Object.setPrototypeOf(toyParse(Buffer.from([0x04, 0x01])), endless());
+    var source;
+    try { source = guard.sourceOf(swapped); } catch (e) { source = e.message; }
+    check("a record given an endless prototype chain has no source to hand on, " + kind + " (" + source + ")", source === null);
+  });
+
   // ---- the kind is a programming error, not an input fault --------------------
   // A misspelled kind is a bug in the composing module and must not read as a
   // malformed input from the operator.

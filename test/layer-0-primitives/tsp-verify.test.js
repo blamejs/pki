@@ -195,6 +195,23 @@ async function testVerifyAccept() {
   var token = await signToken(tsa);
   var res = await pki.tsp.verify(token, DATA, { trustAnchors: tsa.anchor });
   check("valid with trust anchor", res.valid === true);
+  // The anchors are taken when verify is called. An anchor tuple built with another key and given the
+  // TSA's key while the signature check is pending does not anchor the TSA.
+  var otherKey = Buffer.from(makeTsa(ekuExt([TS_EKU], true)).anchor.publicKey);
+  var tsaKey = Buffer.from(tsa.anchor.publicKey);
+  var swapTuple = { name: tsa.anchor.name, publicKey: Buffer.from(otherKey), algorithm: tsa.anchor.algorithm };
+  var swapPending = pki.tsp.verify(token, DATA, { trustAnchors: swapTuple });
+  tsaKey.copy(swapTuple.publicKey);
+  var swapRes = await swapPending;
+  check("an anchor tuple given the TSA's key after verify was called does not anchor the TSA", swapRes.trusted === false);
+  var swapList = [{ name: tsa.anchor.name, publicKey: Buffer.from(otherKey), algorithm: tsa.anchor.algorithm }];
+  var swapListPending = pki.tsp.verify(token, DATA, { trustAnchors: swapList });
+  swapList[0] = tsa.anchor;
+  check("an anchor list entry replaced after verify was called does not anchor the TSA", (await swapListPending).trusted === false);
+  var anchorCertBytes = Buffer.from(tsa.cert);
+  var zeroPending = pki.tsp.verify(token, DATA, { trustAnchors: [anchorCertBytes] });
+  anchorCertBytes.fill(0);
+  check("anchor certificate bytes overwritten after verify was called still anchor the TSA", (await zeroPending).trusted === true);
   // The verdict ends the prototype lookup for `then` on itself, so resolving it does not hand an
   // inherited accessor the verdict as a receiver. verdict-shield.test.js drives that behavior.
   check("the tsp verdict owns then", Object.prototype.hasOwnProperty.call(res, "then") && res.then === undefined);
@@ -507,8 +524,51 @@ async function testTspCoverage() {
   var certlessTok = await pki.cms.sign(certlessTst, { cert: tsa.cert, key: tsa.key }, { eContentType: "tSTInfo", certificates: false, additionalSignedAttributes: [{ type: "signingCertificateV2", values: [scv2] }] });
   check("cert-less token without opts.certs -> tsp/bad-signature", (await pki.tsp.verify(certlessTok, DATA, {})).code === "tsp/bad-signature");
   check("cert-less token with out-of-band opts.certs verifies", (await pki.tsp.verify(certlessTok, DATA, { certs: [tsa.cert] })).valid === true);
+  // Each certificate's bytes are copied before the next slot is read: an accessor at certs[1] that
+  // zeroes the bytes of certs[0] leaves certs[0] supplying the TSA certificate as passed.
+  var certsSlotZero = Buffer.from(tsa.cert);
+  var certsAccessorList = [certsSlotZero];
+  var unrelatedCert = makeTsa(ekuExt([TS_EKU], true)).cert;
+  Object.defineProperty(certsAccessorList, 1, { enumerable: true, configurable: true,
+    get: function () { certsSlotZero.fill(0); return unrelatedCert; } });
+  var certsAccessorRes;
+  try { certsAccessorRes = await pki.tsp.verify(certlessTok, DATA, { certs: certsAccessorList }); }
+  catch (e) { certsAccessorRes = { valid: e.code || e.constructor.name }; }
+  check("an accessor at opts.certs[1] that zeroes the bytes of opts.certs[0] leaves the token verifying (" +
+    (certsAccessorRes.code || certsAccessorRes.valid) + ")", certsAccessorRes.valid === true);
   await rejects("opts.certs not an array -> tsp/bad-input", function () { return pki.tsp.verify(certlessTok, DATA, { certs: tsa.cert }); }, "tsp/bad-input");
   await rejects("opts.certs with a non-Buffer element -> tsp/bad-input (never silently dropped)", function () { return pki.tsp.verify(certlessTok, DATA, { certs: [42] }); }, "tsp/bad-input");
+  // Each opts.certs and opts.trustAnchors entry is size-checked, copied and parsed before the next
+  // slot is read, so a malformed or oversized first entry is refused before a later one is copied.
+  function tspCountingList(first) {
+    var reads = { n: 0 }, list = [first];
+    for (var si = 1; si <= 4; si++) {
+      Object.defineProperty(list, si, { enumerable: true, configurable: true,
+        get: function () { reads.n += 1; return Buffer.alloc(1024 * 1024); } });
+    }
+    return { list: list, reads: reads };
+  }
+  async function tspOutcome(p) {
+    try { var r = await p; return { code: r.valid === true ? "VALID" : r.code, message: String(r.reason) }; }
+    catch (e) { return { code: e.code || e.constructor.name, message: String(e.message) }; }
+  }
+  var malformedCert = Buffer.from([0x30, 0x03, 0x02, 0x01, 0x00]);
+  var tcMal = tspCountingList(malformedCert);
+  var tcMalRes = await tspOutcome(pki.tsp.verify(certlessTok, DATA, { certs: tcMal.list }));
+  check("a malformed opts.certs[0] is refused before opts.certs[1] is read (" + tcMalRes.code + ", " + tcMal.reads.n + " later reads)",
+    tcMalRes.code === "tsp/bad-input" && tcMal.reads.n === 0);
+  var tcBig = tspCountingList(new Uint8Array(pki.C.LIMITS.DER_MAX_BYTES + 1));
+  var tcBigRes = await tspOutcome(pki.tsp.verify(certlessTok, DATA, { certs: tcBig.list }));
+  check("an oversized opts.certs[0] is refused on its size before opts.certs[1] is read (" + tcBigRes.code + ", " + tcBig.reads.n + " later reads)",
+    tcBigRes.code === "tsp/bad-input" && tcBigRes.message.indexOf("byte cap") !== -1 && tcBig.reads.n === 0);
+  var taMal = tspCountingList(malformedCert);
+  var taMalRes = await tspOutcome(pki.tsp.verify(certlessTok, DATA, { certs: [tsa.cert], trustAnchors: taMal.list }));
+  check("a malformed opts.trustAnchors[0] is refused before opts.trustAnchors[1] is read (" + taMalRes.code + ", " + taMal.reads.n + " later reads)",
+    taMalRes.code === "tsp/untrusted-tsa" && taMal.reads.n === 0);
+  var taBig = tspCountingList(new Uint8Array(pki.C.LIMITS.DER_MAX_BYTES + 1));
+  var taBigRes = await tspOutcome(pki.tsp.verify(certlessTok, DATA, { certs: [tsa.cert], trustAnchors: taBig.list }));
+  check("an oversized opts.trustAnchors[0] is refused on its size before opts.trustAnchors[1] is read (" + taBigRes.code + ", " + taBig.reads.n + " later reads)",
+    taBigRes.code === "tsp/untrusted-tsa" && taBigRes.message.indexOf("byte cap") !== -1 && taBig.reads.n === 0);
   // a token carrying BOTH the legacy SigningCertificate (SHA-1) and the RFC 5816 SigningCertificateV2
   // (SHA-2) attributes must bind via the SHA-2 attribute -- the SHA-1 one sorts first but is refused.
   var v1scv = b.sequence([b.sequence([b.sequence([b.octetString(crypto.createHash("sha1").update(tsa.cert).digest())])])]);
@@ -545,8 +605,10 @@ async function testTspCoverage() {
   var frac5Tst = b.sequence([b.integer(1n), b.oid("1.2.3.4.1"), goodImprint, b.integer(55n), gt5]);
   var frac5Tok = await pki.cms.sign(frac5Tst, { cert: tsa.cert, key: tsa.key }, { eContentType: "tSTInfo", additionalSignedAttributes: [{ type: "signingCertificateV2", values: [scv2] }] });
   check("millisecond-representable genTime fraction (.5) -> no ceil, verifies", (await pki.tsp.verify(frac5Tok, DATA, { trustAnchors: tsa.anchor })).valid === true);
-  // response: failInfo on a non-rejection status, and an unknown PKIFailureInfo name, fail closed.
-  rejectsSync("response failInfo on status!=2 -> tsp/unexpected-failinfo", function () { return pki.tsp.response(null, { status: 3, failInfo: ["badAlg"] }); }, "tsp/unexpected-failinfo");
+  // response: failInfo goes with any status that carries no token, and an unknown PKIFailureInfo name fails closed.
+  check("response failInfo on a tokenless status round-trips",
+    [2, 3, 4, 5].every(function (st) { return pki.tsp.parseResponse(pki.tsp.response(null, { status: st, failInfo: ["badAlg"] })).failInfo.bits[0] === "badAlg"; }));
+  rejectsSync("response failInfo on a granted status -> tsp/unexpected-failinfo", function () { return pki.tsp.response(Buffer.from([0x30, 0x00]), { status: 0, failInfo: ["badAlg"] }); }, "tsp/unexpected-failinfo");
   rejectsSync("response unknown failInfo name -> tsp/bad-input", function () { return pki.tsp.response(null, { status: 2, failInfo: ["notARealBit"] }); }, "tsp/bad-input");
   // verify accepts raw data as a Uint8Array (hashed under the imprint algorithm).
   check("verify hashes Uint8Array data", (await pki.tsp.verify(token, new Uint8Array(DATA), {})).valid !== undefined);
@@ -834,7 +896,15 @@ async function testChainAndBindings() {
   check("subjectAltName wrapped in a SET (not SEQUENCE) -> tsp/tsa-mismatch", (await pki.tsp.verify(await setSanTok(), DATA, {})).code === "tsp/tsa-mismatch");
 }
 
+// opts.certs is counted before it is walked: the type test over a sparse array of length 2^32-1 would
+// otherwise read four billion indices.
+async function testCertsCappedBeforeWalk() {
+  await helpers.checkRefusedOnCount("LC1. pki.tsp.verify opts.certs",
+    function () { return pki.tsp.verify(Buffer.alloc(8), DATA, { certs: helpers.hugeSparseList() }); }, "tsp/bad-input");
+}
+
 async function run() {
+  await testCertsCappedBeforeWalk();
   testRequestRoundTrip();
   testRequestMinimal();
   await testResponseGranted();

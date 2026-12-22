@@ -110,8 +110,12 @@ async function run() {
   // A sparse signer list is refused before any slot is visited, as pki.cms.sign refuses it.
   var sparseErr = null;
   try { await pki.smime.sign(MSG, new Array(100000000)); } catch (e) { sparseErr = e; }
-  check("0n. a sparse signer list is refused at its first missing slot, before traversal",
-    sparseErr !== null && sparseErr.code === "smime/bad-input" && /the signer list\[0\] is missing/.test(sparseErr.message));
+  check("0n. a sparse signer list is refused on its count, before traversal",
+    sparseErr !== null && sparseErr.code === "smime/bad-input" && /the signer list has 100000000 entries/.test(sparseErr.message));
+  var sparseSmall = null;
+  try { await pki.smime.sign(MSG, new Array(1000)); } catch (e) { sparseSmall = e; }
+  check("0n2. a sparse signer list under the count ceiling is refused at its first missing slot",
+    sparseSmall !== null && sparseSmall.code === "smime/bad-input" && /the signer list\[0\] is missing/.test(sparseSmall.message));
   // An accessor that throws is a caller fault reported in this verb's own class, never the
   // accessor's raw exception.
   var throwing = Object.create(null);
@@ -147,7 +151,7 @@ async function run() {
     (await codeOf(function () { return pki.smime.sign(MSG, [callableFit]); })) === "NO-THROW");
   /* WHICH own names a function carries is the engine's choice, and the descriptor copier has to
      treat all of them as machinery or the unknown-field door refuses the copy. On Node 24.22.1
-     every non-strict function carried own `arguments` and `caller`; on Node 26.13.1, the version
+     every non-strict function carried own `arguments` and `caller`; on Node 26.15.0, the version
      `engines.node` floors at, no function does. So the shape is MINTED here rather than declared, and this
      vector holds on either engine: a function declared in this file is strict and would carry
      neither, which is exactly how the gap reached a release. */
@@ -593,6 +597,16 @@ async function run() {
   // surface the AUTHENTICATED inner set as res.protectedHeaders + res.headerProtection{present,mode,fromMismatch}.
   var rcpt = makeRecipient("rsa");
   var HB = Buffer.from("the message body\n");
+  // The protected-header list is counted before it is walked: a walk over a sparse array of length
+  // 2^32-1 visits four billion indices.
+  await helpers.checkRefusedOnCount("LC1. pki.smime.sign opts.headers", function () {
+    return pki.smime.sign(HB, signers, { protectHeaders: true, headers: helpers.hugeSparseList() });
+  }, "smime/bad-input");
+  // opts.certs reaches pki.cms.verify unchanged, which counts it before it walks it.
+  var lcSigned = await pki.smime.sign(HB, signers);
+  await helpers.checkRefusedOnCount("LC2. pki.smime.verify opts.certs", function () {
+    return pki.smime.verify(lcSigned, { certs: helpers.hugeSparseList() });
+  }, "cms/bad-input");
 
   // (a) signed HP (hp="clear") round-trip: verify surfaces the authenticated inner headers.
   var hpSigned = await pki.smime.sign(HB, signers, { protectHeaders: true, headers: { Subject: "Real subject", From: "a@ex.example", To: "b@ex.example" } });

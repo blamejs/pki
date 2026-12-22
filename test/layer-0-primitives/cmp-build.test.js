@@ -182,6 +182,18 @@ async function run() {
   // Proof-of-possession: a p10cr's embedded PKCS#10 is verified before the message is protected and sent.
   // A CSR whose self-signature does not verify under its own subject key is one the CA rejects, so refuse it.
   check("1p. a p10cr with a valid proof-of-possession builds", Buffer.isBuffer(await pki.cmp.build({ header: HDR, body: { p10cr: await csrDer() } }, SIG)));
+  // A CSR carrying a relatedCertRequest attribute, whose locationInfo the toolkit writes as the RFC 9763
+  // Appendix A SEQUENCE OF URI, is wrapped as a p10cr as pki.csr.sign produced it.
+  var heldRc = makeSigner("ec-p256", { cn: "Held Cert", serial: 42 });
+  var heldRcParsed = pki.schema.x509.parse(heldRc.cert);
+  var rcCertId = { issuer: heldRcParsed.issuer.bytes, serialNumber: heldRcParsed.serialNumber };
+  var rcTime = new Date("2026-01-01T00:00:00Z");
+  var rcProof = nodeCrypto.sign("sha256", pki.relatedCert.requestSignedData({ certID: rcCertId, requestTime: rcTime }),
+    { key: heldRc.keyObject, dsaEncoding: "der" });
+  var rcCsr = await pki.csr.sign({ subject: [{ commonName: "c" }], subjectPublicKey: s.spki,
+    relatedCertRequest: { certID: rcCertId, requestTime: rcTime, locationInfo: ["https://certs.example/a.cer", "https://certs.example/b.cer"], signature: rcProof } }, s.key);
+  var rcCode = await pki.cmp.build({ header: HDR, body: { p10cr: rcCsr } }, SIG).then(function () { return "NO-THROW"; }, function (e) { return e.code + ": " + e.message; });
+  check("1p2. a p10cr whose CSR carries a relatedCertRequest with two locationInfo URIs builds (" + rcCode + ")", rcCode === "NO-THROW");
   var badP10 = corruptCsrPop(await csrDer());
   check("1q. a p10cr whose proof-of-possession does not verify is refused (cmp/bad-popo)",
     (await pki.cmp.build({ header: HDR, body: { p10cr: badP10 } }, SIG).then(function () { return "NO-THROW"; }, function (e) { return e && e.code; })) === "cmp/bad-popo");
@@ -202,6 +214,13 @@ async function run() {
   // 3. PEM output.
   var pem = await pki.cmp.build(irMsg, Object.assign({ pem: true }, SIG));
   check("3. opts.pem -> a CMP PEM block that decodes + round-trips", typeof pem === "string" && /-----BEGIN CMP-----/.test(pem) && parse(pki.schema.cmp.pemDecode(pem)).body.arm === "ir");
+
+  // CVE-2009-2408: a control character in the header sender or recipient is refused.
+  var ncNul = String.fromCharCode(0), ncDel = String.fromCharCode(0x7f);
+  var ncSender = await codeOf(pki.cmp.build({ header: Object.assign({}, HDR, { sender: { directoryName: [{ commonName: "c" + ncNul }] } }), body: irMsg.body }, SIG));
+  check("NC1. a header sender directoryName holding NUL -> cmp/bad-name (got " + ncSender + ")", ncSender === "cmp/bad-name");
+  var ncRecipient = await codeOf(pki.cmp.build({ header: Object.assign({}, HDR, { recipient: { directoryName: [{ commonName: "CA" + ncDel }] } }), body: irMsg.body }, SIG));
+  check("NC2. a header recipient directoryName holding DELETE -> cmp/bad-name (got " + ncRecipient + ")", ncRecipient === "cmp/bad-name");
 
   // ---- pvno + protection<=>protectionAlg agreement ----
   check("4a. a protected build carries BOTH protectionAlg and protection", mi.header.protectionAlg && mi.header.protectionAlg.name === "ecdsaWithSHA256" && Buffer.isBuffer(mi.protection.bytes));
@@ -525,6 +544,75 @@ async function run() {
   check("21v. an rr without certDetails -> cmp/bad-rev-req", await codeOf(pki.cmp.build({ header: HDR, body: { rr: [{}] } }, SIG)) === "cmp/bad-rev-req");
   check("21w. an empty rr array -> cmp/bad-rev-req", await codeOf(pki.cmp.build({ header: HDR, body: { rr: [] } }, SIG)) === "cmp/bad-rev-req");
   check("21w2. an rr certDetails without issuer/serialNumber -> cmp/bad-rev-req", await codeOf(pki.cmp.build({ header: HDR, body: { rr: [{ certDetails: { subject: [{ commonName: "x" }] } }] } }, SIG)) === "cmp/bad-rev-req");
+  // CVE-2009-2408: a pre-encoded certDetails or crlEntryDetails is held to the rule the object form's
+  // CertTemplate writer applies to a Name and to the text in a registered extension.
+  var rrNameRows = (function () {
+    var F = require("../helpers/name-control-fixtures"), bb = pki.asn1.build;
+    var serial = bb.contextPrimitive(1, Buffer.from([42]));
+    function tpl(issuerValue, extra) { return bb.sequence([serial, bb.explicit(3, F.nameOf(issuerValue))].concat(extra || [])); }
+    var byRef = { issuer: "CA", serialNumber: 42n };
+    return [
+      ["a pre-encoded certDetails issuer holding NUL", { certDetails: tpl(bb.utf8("C" + F.NUL + "A")) }],
+      ["a pre-encoded certDetails subjectAltName otherName holding NUL", { certDetails: tpl(bb.utf8("CA"),
+        [bb.contextConstructed(9, F.ext("subjectAltName", bb.sequence([F.gn.otherNameNul])))]) }],
+      ["a pre-encoded crlEntryDetails certificateIssuer directoryName holding NUL", { certDetails: byRef,
+        crlEntryDetails: bb.sequence([F.ext("certificateIssuer", bb.sequence([F.gn.dirNul]), true)]) }],
+      ["a pre-encoded crlEntryDetails that is not Extensions", { certDetails: byRef, crlEntryDetails: bb.utf8("x") }],
+      ["CONTROL a pre-encoded certDetails and crlEntryDetails of plain text", { certDetails: tpl(bb.utf8("CA")),
+        crlEntryDetails: bb.sequence([F.ext("reasonCode", bb.enumerated(1n)), F.ext("certificateIssuer", bb.sequence([F.gn.dirOk]), true)]) }],
+    ];
+  })();
+  for (var rn = 0; rn < rrNameRows.length; rn++) {
+    var rrGot = await codeOf(pki.cmp.build({ header: HDR, body: { rr: [rrNameRows[rn][1]] } }, SIG));
+    var rrWant = rrNameRows[rn][0].indexOf("CONTROL") === 0 ? null : "cmp/bad-rev-req";
+    check("21w3. rr: " + rrNameRows[rn][0] + " -> " + rrWant + " (got " + rrGot + ")", rrGot === rrWant);
+  }
+  // CVE-2009-2408: a pre-encoded infoValue is read by the syntax its infoType registers, or has its
+  // universal strings scanned, and a pre-encoded publicationInfo is read as a PKIPublicationInfo.
+  var itavRows = (function () {
+    var F = require("../helpers/name-control-fixtures"), bb = pki.asn1.build;
+    var nulName = F.nameOf(bb.utf8("a" + F.NUL + "b"));
+    function tplWithSan(gn) { return bb.sequence([bb.sequence([bb.contextConstructed(9, F.ext("subjectAltName", bb.sequence([gn])))])]); }
+    function crlStatus(gn) { return bb.sequence([bb.sequence([bb.explicit(1, bb.sequence([gn]))])]); }
+    function pubInfo(gn) { return bb.sequence([bb.integer(1n), bb.sequence([bb.sequence([bb.integer(1n), gn])])]); }
+    function ip(pi) { return { ip: { response: [{ certReqId: 0, status: { status: 0 }, certifiedKeyPair: { certificate: s.cert, publicationInfo: pi } }] } }; }
+    return [
+      ["genm: an unregistered-syntax infoValue that is a Name holding NUL", { genm: [{ infoType: "caCerts", infoValue: nulName }] }, "cmp/bad-info-value"],
+      ["genm: a certReqTemplate whose subjectAltName dNSName holds NUL", { genm: [{ infoType: "certReqTemplate", infoValue: tplWithSan(F.gn.dnsNul) }] }, "cmp/bad-info-value"],
+      ["genm: a crlStatusList whose issuer dNSName holds NUL", { genm: [{ infoType: "crlStatusList", infoValue: crlStatus(F.gn.dnsNul) }] }, "cmp/bad-info-value"],
+      ["header.generalInfo: an infoValue that is a Name holding NUL", { pkiconf: null, generalInfo: [{ infoType: "caCerts", infoValue: nulName }] }, "cmp/bad-info-value"],
+      ["ip: a publicationInfo whose pubLocation dNSName holds NUL", ip(pubInfo(F.gn.dnsNul)), "cmp/bad-cert-response"],
+      ["CONTROL genm certReqTemplate and crlStatusList of plain text", { genm: [{ infoType: "certReqTemplate", infoValue: tplWithSan(F.gn.dnsOk) },
+        { infoType: "crlStatusList", infoValue: crlStatus(F.gn.dnsOk) }] }, null],
+      ["CONTROL ip publicationInfo of plain text", ip(pubInfo(F.gn.dnsOk)), null],
+    ];
+  })();
+  for (var it = 0; it < itavRows.length; it++) {
+    var itBody = Object.assign({}, itavRows[it][1]), itHdr = HDR;
+    if (itBody.generalInfo) { itHdr = Object.assign({}, HDR, { generalInfo: itBody.generalInfo }); delete itBody.generalInfo; }
+    var itGot = await codeOf(pki.cmp.build({ header: itHdr, body: itBody }, SIG));
+    check("21w4. " + itavRows[it][0] + " -> " + itavRows[it][2] + " (got " + itGot + ")", itGot === itavRows[it][2]);
+  }
+  // A p10cr carries a PKCS#10 the requester's key signed; its names are held to the CSR writer's rule.
+  var p10Rows = (function () {
+    var F = require("../helpers/name-control-fixtures"), bb = pki.asn1.build, nc = require("node:crypto");
+    var kp = nc.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    function rawCsr(nameDer, attrs) {
+      var cri = bb.sequence([bb.integer(0n), nameDer, bb.raw(kp.publicKey.export({ format: "der", type: "spki" })),
+        bb.contextConstructed(0, Buffer.concat(attrs || []))]);
+      return bb.sequence([cri, bb.sequence([bb.oid(pki.oid.byName("ecdsaWithSHA256"))]), bb.bitString(nc.sign("sha256", cri, kp.privateKey), 0)]);
+    }
+    function extReq(gn) { return bb.sequence([bb.oid(pki.oid.byName("extensionRequest")), bb.set([bb.sequence([F.ext("subjectAltName", bb.sequence([gn]))])])]); }
+    return [
+      ["a p10cr whose subject holds NUL", rawCsr(F.nameOf(bb.utf8("a" + F.NUL + "b"))), "cmp/bad-input"],
+      ["a p10cr whose extensionRequest dNSName holds NUL", rawCsr(F.nameOf(bb.utf8("ok")), [extReq(F.gn.dnsNul)]), "cmp/bad-input"],
+      ["CONTROL a p10cr of plain text", rawCsr(F.nameOf(bb.utf8("ok")), [extReq(F.gn.dnsOk)]), null],
+    ];
+  })();
+  for (var pr = 0; pr < p10Rows.length; pr++) {
+    var prGot = await codeOf(pki.cmp.build({ header: HDR, body: { p10cr: p10Rows[pr][1] } }, SIG));
+    check("21w5. " + p10Rows[pr][0] + " -> " + p10Rows[pr][2] + " (got " + prGot + ")", prGot === p10Rows[pr][2]);
+  }
   check("21x. a genm non-array -> cmp/bad-info-type-and-value", await codeOf(pki.cmp.build({ header: HDR, body: { genm: 5 } }, SIG)) === "cmp/bad-info-type-and-value");
   check("21y. a missing message.header -> cmp/bad-input", await codeOf(pki.cmp.build({ body: irMsg.body }, SIG)) === "cmp/bad-input");
   check("21z. a missing message.body -> cmp/bad-input", await codeOf(pki.cmp.build({ header: HDR }, SIG)) === "cmp/bad-input");
@@ -603,6 +691,31 @@ async function run() {
   // (a universal SEQUENCE) stays cmp2000(2) -- only the EnvelopedData [0] form bumps pvno to cmp2021(3).
   var encVal = asn1.build.sequence([asn1.build.integer(1n), asn1.build.octetString(Buffer.from([2, 3]))]);   // a minimal EncryptedValue-shaped SEQUENCE
   check("24g. certifiedKeyPair encryptedCert + EncryptedValue privateKey + publicationInfo stays pvno 2", parse(await pki.cmp.build({ header: HDR, body: { ip: { response: [{ certReqId: 0, status: { status: 0 }, certifiedKeyPair: { encryptedCert: encVal, privateKey: encVal, publicationInfo: asn1.build.sequence([asn1.build.integer(0n)]) } }] } } }, SIG)).header.pvno === 2);
+  // Every caller-supplied DER value the builder emits as given is held to the write rule: a GeneralString
+  // (tag 27) holding an escape sequence, whose content the toolkit cannot prove canonical, is refused at any
+  // depth, under the code of the structure that carries it. The CONTROL beside each shows the same route
+  // still accepts a checked type.
+  var genStr = Buffer.from([0x1b, 0x01, 0x1b]);
+  function ipWith(ckp) { return { header: HDR, body: { ip: { response: [{ certReqId: 0, status: { status: 0 }, certifiedKeyPair: ckp }] } } }; }
+  check("24g2. a genm infoValue carrying a GeneralString -> cmp/bad-info-value",
+    await codeOf(pki.cmp.build({ header: HDR, body: { genm: [{ infoType: "caCerts", infoValue: genStr }] } }, SIG)) === "cmp/bad-info-value" &&
+    await codeOf(pki.cmp.build({ header: HDR, body: { genm: [{ infoType: "caCerts", infoValue: asn1.build.sequence([genStr]) }] } }, SIG)) === "cmp/bad-info-value" &&
+    await codeOf(pki.cmp.build({ header: Object.assign({ generalInfo: [{ infoType: "caCerts", infoValue: genStr }] }, HDR), body: irMsg.body }, SIG)) === "cmp/bad-info-value");
+  check("24g3. CONTROL a genm infoValue of checked types still builds",
+    await codeOf(pki.cmp.build({ header: HDR, body: { genm: [{ infoType: "caCerts", infoValue: asn1.build.sequence([asn1.build.utf8("A")]) }] } }, SIG)) === null &&
+    await codeOf(pki.cmp.build({ header: HDR, body: { genm: [{ infoType: "caCerts", infoValue: asn1.build.sequence([Buffer.from([0x1b, 0x01, 0x41])]) }] } }, SIG)) === null);
+  check("24g4. publicationInfo / encryptedCert / privateKey carrying a GeneralString -> cmp/bad-cert-response",
+    await codeOf(pki.cmp.build(ipWith({ certificate: CERT, publicationInfo: asn1.build.sequence([asn1.build.integer(0n), genStr]) }), SIG)) === "cmp/bad-cert-response" &&
+    await codeOf(pki.cmp.build(ipWith({ encryptedCert: asn1.build.sequence([asn1.build.integer(1n), genStr]) }), SIG)) === "cmp/bad-cert-response" &&
+    await codeOf(pki.cmp.build(ipWith({ encryptedCert: encVal, privateKey: asn1.build.sequence([asn1.build.integer(1n), genStr]) }), SIG)) === "cmp/bad-cert-response");
+  // signingAlg [2] IMPLICIT AlgorithmIdentifier, inserted between serialNumber [1] and issuer [3], with a
+  // GeneralString as its parameters.
+  var tplKids = asn1.decode(pki.crmf.buildCertTemplate({ issuer: "CA", serialNumber: 42n })).children;
+  var tplGs = asn1.build.sequence([asn1.build.raw(tplKids[0].bytes),
+    asn1.build.contextConstructed(2, Buffer.concat([asn1.build.oid(pki.oid.byName("ecdsaWithSHA256")), genStr])),
+    asn1.build.raw(tplKids[1].bytes)]);
+  check("24g5. a pre-encoded rr certDetails carrying a GeneralString -> cmp/bad-rev-req",
+    await codeOf(pki.cmp.build({ header: HDR, body: { rr: [{ certDetails: tplGs }] } }, SIG)) === "cmp/bad-rev-req");
   // an EnvelopedData [0] encryptedCert / privateKey IS a cmp2021 feature (pvno bump); the tag check mirrors the
   // EncryptedValue case above. Driving it end-to-end needs a parser-accepted EnvelopedData; the bump condition
   // (a context [0] top tag) is the identical detection on both the privateKey and encryptedCert CHOICE members.
@@ -647,8 +760,58 @@ async function run() {
       (await codeOf(pki.cmp.build({ header: HDR, body: bc[1] }, SIG))) === bc[2]);
   }
 
+  // ---- the KEM key's kind comes from its key material ----
+  // A KEM-protected message needs the decapsulation (private) key. The kind is read from the key the
+  // CryptoKey holds, never from a `type` getter the caller's object carries: a private key answering
+  // "public" still protects the message, and a public key answering "private" is refused by name.
+  var kwc = pki.webcrypto.subtle;
+  var kemPair = await kwc.generateKey({ name: "ML-KEM-768" }, true, ["encapsulateBits", "decapsulateBits"]);
+  var kemEnc = await kwc.encapsulateBits({ name: "ML-KEM-768" }, kemPair.publicKey);
+  var kemCt = Buffer.from(kemEnc.ciphertext);
+  Object.defineProperty(kemPair.privateKey, "type", { get: function () { return "public"; } });
+  var kemOkCode = await codeOf(pki.cmp.build(irMsg, { kem: { key: kemPair.privateKey, ciphertext: kemCt, kemAlgorithm: "id-ml-kem-768" } }));
+  check("27a. a private KEM CryptoKey whose own type getter answers 'public' still protects the message (" + kemOkCode + ")",
+    kemOkCode === null || kemOkCode === "NO-THROW");
+  var kemPair2 = await kwc.generateKey({ name: "ML-KEM-768" }, true, ["encapsulateBits", "decapsulateBits"]);
+  Object.defineProperty(kemPair2.publicKey, "type", { get: function () { return "private"; } });
+  var kemPubMsg = "";
+  try { await pki.cmp.build(irMsg, { kem: { key: kemPair2.publicKey, ciphertext: kemCt, kemAlgorithm: "id-ml-kem-768" } }); }
+  catch (e) { kemPubMsg = e.code + ": " + e.message; }
+  check("27b. a public KEM CryptoKey whose own type getter answers 'private' is refused as public (" + kemPubMsg + ")",
+    kemPubMsg.indexOf("cmp/bad-input") === 0 && kemPubMsg.indexOf("\"public\"") > 0);
+
   // ---- orchestrator dispatch ----
   check("22. pki.schema.parse detect-routes the built DER to cmp", pki.schema.parse(irDer).body.arm === "ir");
+
+  // ---- every caller list is counted before it is walked ----
+  // A `map` or `forEach` over a sparse array of length 2^32-1 visits four billion indices; each list a
+  // message body, header or option carries is refused on its count with cmp/bad-input, by the copy
+  // `pki.cmp.build` takes of its arguments before any entry is read.
+  var H = helpers.hugeSparseList;
+  function buildBody(body) { return function () { return pki.cmp.build({ header: HDR, body: body }, SIG); }; }
+  var listCases = [
+    ["certConf", buildBody({ certConf: H() }), "cmp/bad-cert-status"],
+    ["pollReq", buildBody({ pollReq: H() }), "cmp/bad-poll-req"],
+    ["genm", buildBody({ genm: H() }), "cmp/bad-info-type-and-value"],
+    ["rr", buildBody({ rr: H() }), "cmp/bad-rev-req"],
+    ["rp.status", buildBody({ rp: { status: H() } }), "cmp/bad-rev-rep"],
+    ["rp.revCerts", buildBody({ rp: { status: [{ status: 0 }], revCerts: H() } }), "cmp/bad-rev-rep"],
+    ["rp.crls", buildBody({ rp: { status: [{ status: 0 }], crls: H() } }), "cmp/bad-rev-rep"],
+    ["pollRep", buildBody({ pollRep: H() }), "cmp/bad-poll-rep"],
+    ["ip.response", buildBody({ ip: { response: H() } }), "cmp/bad-cert-rep"],
+    ["ip.caPubs", buildBody({ ip: { caPubs: H(), response: [] } }), "cmp/bad-cert-rep"],
+    ["krp.caCerts", buildBody({ krp: { status: { status: 0 }, caCerts: H() } }), "cmp/bad-key-rec-rep"],
+    ["krp.keyPairHist", buildBody({ krp: { status: { status: 0 }, keyPairHist: H() } }), "cmp/bad-key-rec-rep"],
+    ["error statusInfo failInfo", buildBody({ error: { pKIStatusInfo: { status: 2, failInfo: H() } } }), "cmp/bad-error"],
+    ["error errorDetails", buildBody({ error: { pKIStatusInfo: { status: 2 }, errorDetails: H() } }), "cmp/bad-error"],
+    ["header.freeText", function () { return pki.cmp.build({ header: Object.assign({}, HDR, { freeText: H() }), body: { pkiconf: null } }, SIG); }, "cmp/bad-freetext"],
+    ["header.generalInfo", function () { return pki.cmp.build({ header: Object.assign({}, HDR, { generalInfo: H() }), body: { pkiconf: null } }, SIG); }, "cmp/bad-general-info"],
+    ["opts.extraCerts", function () { return pki.cmp.build({ header: HDR, body: { pkiconf: null } }, { key: s.key, cert: s.cert, extraCerts: H() }); }, "cmp/bad-extra-certs"],
+    ["a crlUpdate dpn fullName", function () { return cmpBuild.buildCrlStatusList({ issuer: [{ commonName: "CA" }], dpn: { fullName: H() } }); }, "cmp/bad-input"],
+  ];
+  for (var lci = 0; lci < listCases.length; lci++) {
+    await helpers.checkRefusedOnCount("LC" + (lci + 1) + ". pki.cmp.build " + listCases[lci][0], listCases[lci][1], "cmp/bad-input");
+  }
 
   console.log("CHECKS " + helpers.getChecks());
 }

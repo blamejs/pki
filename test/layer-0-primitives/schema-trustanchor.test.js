@@ -729,9 +729,88 @@ function testTheFormatIsDetected() {
     pki.schema.detectFormat(der) === "trustanchor" && pki.schema.parse(der).anchors.length === 1);
   check("43. the format is enumerated among the others",
     pki.schema.all().indexOf("trustanchor") !== -1);
+  // A list of untagged certificates alone is named by no detector, whatever the version of each: no
+  // other format's detector may take it for its own.
+  function certOf(version) {
+    return b.sequence([
+      b.sequence((version === 1 ? [] : [b.explicit(0, b.integer(2n))]).concat([b.integer(7n), algId(), nameDer("Root"),
+        b.sequence([b.utcTime(NB), b.utcTime(NA)]), nameDer("Root"), b.raw(SPKI)])),
+      algId(), b.bitString(Buffer.alloc(64), 0)]);
+  }
+  var taken = [];
+  [[1], [3], [1, 1], [1, 3], [3, 1], [3, 3], [1, 1, 1], [3, 3, 3]].forEach(function (versions) {
+    var bare = list(versions.map(certOf));
+    if (pki.schema.trustanchor.parse(bare).anchors.length !== versions.length) taken.push(versions.join("+") + " unread");
+    var named = pki.schema.detectFormat(bare);
+    if (named !== null) taken.push("v" + versions.join("+v") + " as " + named);
+  });
+  check("44. a list of untagged certificates alone is detected as no other format (" + taken.join(", ") + ")", taken.length === 0);
+}
+
+// Every list the builder takes is counted before it is walked: a `map` over a sparse array of length
+// 2^32-1 visits four billion indices.
+async function testTheBuilderCountsEveryListFirst() {
+  var H = helpers.hugeSparseList;
+  var BAD = "trustanchor/bad-input";
+  await helpers.checkRefusedOnCount("LC1. pki.trustanchor.build anchors",
+    function () { return pki.trustanchor.build({ anchors: H() }); }, BAD);
+  await helpers.checkRefusedOnCount("LC2. pki.trustanchor.build taInfo.exts",
+    function () { return pki.trustanchor.build({ anchors: [{ taInfo: { pubKey: SPKI, keyId: KEYID, exts: H() } }] }); }, BAD);
+  await helpers.checkRefusedOnCount("LC3. pki.trustanchor.build certPath.policySet",
+    function () {
+      return pki.trustanchor.build({ anchors: [{ taInfo: { pubKey: SPKI, keyId: KEYID,
+        certPath: { taName: "Example Root", policySet: H() } } }] });
+    }, BAD);
+}
+
+// CVE-2009-2408: a control character in the certPath taName or in a name-constraint directoryName is
+// refused by the builder.
+function testTheBuilderRefusesAControlCharacterInAName() {
+  var NUL = String.fromCharCode(0), C1 = String.fromCharCode(0x85);
+  function buildCode(certPath) {
+    return codeOf(function () { return pki.trustanchor.build({ anchors: [{ taInfo: { pubKey: SPKI, keyId: KEYID, certPath: certPath } }] }); });
+  }
+  var taName = buildCode({ taName: [{ commonName: "Root" + NUL }] });
+  check("NC1. trustanchor.build refuses a certPath taName holding NUL trustanchor/bad-name (got " + taName + ")", taName === "trustanchor/bad-name");
+  var c1 = buildCode({ taName: [{ commonName: "Root" + C1 }] });
+  check("NC2. trustanchor.build refuses a certPath taName holding U+0085 trustanchor/bad-name (got " + c1 + ")", c1 === "trustanchor/bad-name");
+  // A pre-encoded nameConstr is read as NameConstraints, and each subtree base is held to the rule a
+  // certificate's nameConstraints is.
+  var F = require("../helpers/name-control-fixtures");
+  var ncDir = buildCode({ taName: "R", nameConstr: F.permittedSubtree(F.gn.dirNul) });
+  check("NC4. trustanchor.build refuses a nameConstr directoryName base holding NUL trustanchor/bad-input (got " + ncDir + ")", ncDir === "trustanchor/bad-input");
+  var ncOther = buildCode({ taName: "R", nameConstr: F.permittedSubtree(F.gn.otherNameNul) });
+  check("NC4. trustanchor.build refuses a nameConstr otherName base holding NUL trustanchor/bad-input (got " + ncOther + ")", ncOther === "trustanchor/bad-input");
+  check("NC4. CONTROL a nameConstr directoryName base of plain text builds", buildCode({ taName: "R", nameConstr: F.permittedSubtree(F.gn.dirOk) }) === "NO-THROW");
+  check("NC3. CONTROL a plain taName builds", buildCode({ taName: [{ commonName: "Root" }] }) === "NO-THROW");
+
+  // A pre-encoded taInfo extension is read by the syntax its OID registers, as nameConstr is; a
+  // TBSCertificate anchor is unsigned, so its Names and extensions are held to the certificate writer's
+  // rule.
+  function anchorCode(anchor) { return codeOf(function () { return pki.trustanchor.build({ anchors: [anchor] }); }); }
+  function extsCode(gn) { return anchorCode({ taInfo: { pubKey: SPKI, keyId: KEYID, exts: [F.ext("subjectAltName", b.sequence([gn]))] } }); }
+  var extNul = extsCode(F.gn.dnsNul);
+  check("NC5. trustanchor.build refuses a taInfo.exts subjectAltName dNSName holding NUL trustanchor/bad-input (got " + extNul + ")", extNul === "trustanchor/bad-input");
+  check("NC5. CONTROL the same extension of plain text builds", extsCode(F.gn.dnsOk) === "NO-THROW");
+  var signing = require("../helpers/signing");
+  var tbsIssuer = nodeCrypto.generateKeyPairSync("ed25519");
+  function tbsOf(o) {
+    return pki.asn1.decode(signing.rawSignedCert(Object.assign({ subject: "anchor", spki: SPKI, issuerKey: tbsIssuer.privateKey }, o))).children[0].bytes;
+  }
+  var nulName = F.nameOf(b.utf8("a" + NUL + "b"));
+  var tbsSubject = anchorCode({ tbsCert: tbsOf({ subject: nulName, issuerName: F.nameOf(b.utf8("ok")) }) });
+  check("NC6. trustanchor.build refuses a tbsCert subject holding NUL trustanchor/bad-name (got " + tbsSubject + ")", tbsSubject === "trustanchor/bad-name");
+  var tbsIss = anchorCode({ tbsCert: tbsOf({ issuerName: nulName }) });
+  check("NC6. trustanchor.build refuses a tbsCert issuer holding NUL trustanchor/bad-name (got " + tbsIss + ")", tbsIss === "trustanchor/bad-name");
+  var tbsSan = anchorCode({ tbsCert: tbsOf({ exts: [F.ext("subjectAltName", b.sequence([F.gn.dnsNul]))] }) });
+  check("NC6. trustanchor.build refuses a tbsCert subjectAltName dNSName holding NUL trustanchor/bad-input (got " + tbsSan + ")", tbsSan === "trustanchor/bad-input");
+  check("NC6. CONTROL a tbsCert of plain text builds",
+    anchorCode({ tbsCert: tbsOf({ exts: [F.ext("subjectAltName", b.sequence([F.gn.dnsOk]))] }) }) === "NO-THROW");
 }
 
 async function run() {
+  testTheBuilderRefusesAControlCharacterInAName();
+  await testTheBuilderCountsEveryListFirst();
   testTheThreeArmsAreToldApartByTheirTags();
   testTheTrustAnchorInfoFieldsAndTheirTags();
   testTheNormativeRules();

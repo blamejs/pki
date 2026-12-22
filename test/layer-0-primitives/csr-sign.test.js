@@ -539,7 +539,259 @@ async function testProducerCheckUnderIndexAccessor() {
     run.swallowed === 0);
 }
 
+// ---- NumericString attributes: x121Address and internationalISDNNumber ------
+// X.520 gives both attributes NumericString syntax. A name the builder writes from text carries a
+// NumericString, a value outside the digits and space is refused, and a NumericString in a request
+// reaches the issued certificate byte-exact, through the raw subject and through its string form.
+function _atvValueTags(nameDer) {
+  var out = [];
+  asn1.decode(nameDer).children.forEach(function (rdn) {
+    rdn.children.forEach(function (atv) { out.push(atv.children[1].tagNumber); });
+  });
+  return out;
+}
+async function testNumericStringAttributes() {
+  var s = makeSigner("ec-p256");
+  var NUM = asn1.TAGS.NUMERIC_STRING;
+  var der = await pki.csr.sign({ subject: [{ commonName: "n" }, { x121Address: "12345" }, { internationalISDNNumber: "49 30 1" }],
+    subjectPublicKey: s.spki }, { key: s.key });
+  var req = pki.schema.csr.parse(der);
+  var tags = _atvValueTags(req.subject.bytes);
+  check("a built x121Address and internationalISDNNumber are NumericString (got " + tags.join(",") + ")",
+    tags[1] === NUM && tags[2] === NUM);
+  check("and the request reads them as their text", req.subject.dn === "CN=n, x121Address=12345, internationalISDNNumber=49 30 1");
+  check("a non-numeric x121Address is refused csr/bad-name",
+    (await codeOf(pki.csr.sign({ subject: [{ x121Address: "12a" }], subjectPublicKey: s.spki }, { key: s.key }))) === "csr/bad-name");
+  check("a #hex x121Address that is not a NumericString is refused csr/bad-name",
+    (await codeOf(pki.csr.sign({ subject: [{ x121Address: "#0c03313233" }], subjectPublicKey: s.spki }, { key: s.key }))) === "csr/bad-name");
+  check("a #hex x121Address NumericString is written as given",
+    _atvValueTags(pki.schema.csr.parse(await pki.csr.sign({ subject: [{ x121Address: "#1203313233" }], subjectPublicKey: s.spki },
+      { key: s.key })).subject.bytes)[0] === NUM);
+  // X.520 UpperBounds: X121Address is NumericString (SIZE (1..15)), InternationalISDNNumber is
+  // NumericString (SIZE (1..16)). Both the text and the #hex routes hold the bound.
+  async function nameCode(rdn) { return codeOf(pki.csr.sign({ subject: [rdn], subjectPublicKey: s.spki }, { key: s.key })); }
+  check("NS1. a 15-digit x121Address builds", (await nameCode({ x121Address: "123456789012345" })) === null);
+  check("NS2. a 16-digit x121Address is refused csr/bad-name", (await nameCode({ x121Address: "1234567890123456" })) === "csr/bad-name");
+  check("NS3. a 16-digit internationalISDNNumber builds", (await nameCode({ internationalISDNNumber: "1234567890123456" })) === null);
+  check("NS4. a 17-digit internationalISDNNumber is refused csr/bad-name",
+    (await nameCode({ internationalISDNNumber: "12345678901234567" })) === "csr/bad-name");
+  check("NS5. an empty #hex x121Address NumericString is refused csr/bad-name", (await nameCode({ x121Address: "#1200" })) === "csr/bad-name");
+  check("NS6. a 16-digit #hex x121Address is refused csr/bad-name",
+    (await nameCode({ x121Address: "#1210" + Buffer.from("1234567890123456").toString("hex") })) === "csr/bad-name");
+  check("NS7. a #hex x121Address NumericString holding a letter is refused csr/bad-name",
+    (await nameCode({ x121Address: "#1203313241" })) === "csr/bad-name");
+  var ca = makeSigner("ec-p256");
+  var notBefore = new Date("2026-01-01T00:00:00Z"), notAfter = new Date("2027-01-01T00:00:00Z");
+  var issued = pki.schema.x509.parse(await pki.x509.sign({ subject: req.subject.bytes, subjectPublicKey: req.subjectPublicKeyInfo.bytes,
+    notBefore: notBefore, notAfter: notAfter }, { name: "Example CA", publicKey: ca.spki, key: ca.key }));
+  check("the issued subject is the requested Name byte-exact", Buffer.compare(issued.subject.bytes, req.subject.bytes) === 0);
+  var viaText = pki.x509.parseDn(req.subject.dn);
+  check("the request's string form re-encodes to the same Name byte-exact",
+    Buffer.compare(viaText.bytes, req.subject.bytes) === 0);
+  var issuedText = pki.schema.x509.parse(await pki.x509.sign({ subject: viaText.bytes, subjectPublicKey: req.subjectPublicKeyInfo.bytes,
+    notBefore: notBefore, notAfter: notAfter }, { name: "Example CA", publicKey: ca.spki, key: ca.key }));
+  check("and a certificate issued from it carries the requested Name byte-exact",
+    Buffer.compare(issuedText.subject.bytes, req.subject.bytes) === 0);
+
+  // A NumericString value of a private attribute type. The builder writes that type's text as
+  // UTF8String, so the request gives the value as #hex and its string form re-encodes byte-exact.
+  var PRIVATE = "1.3.6.1.4.1.99999.4520";
+  pki.oid.register(PRIVATE, "acmeCsrNumericAttribute");
+  var priv = pki.schema.csr.parse(await pki.csr.sign({ subject: [{ commonName: "n" }, { acmeCsrNumericAttribute: "#1203313233" }],
+    subjectPublicKey: s.spki }, { key: s.key }));
+  check("a private attribute's NumericString value is given as #hex (got " + priv.subject.dn + ")",
+    priv.subject.dn === "CN=n, acmeCsrNumericAttribute=#1203313233");
+  check("and the request's string form re-encodes to the same Name byte-exact",
+    Buffer.compare(pki.x509.parseDn(priv.subject.dn).bytes, priv.subject.bytes) === 0);
+}
+
+// A requested otherName value is written as given only when its content is checked: a universal
+// type with no content rule (here an empty DATE, and a DATE inside a SEQUENCE) is refused.
+async function testOpenValueWriter() {
+  var s = makeSigner("ed25519");
+  function req(h) {
+    return { subject: "ov.example", subjectPublicKey: s.spki,
+      extensionRequest: { subjectAltName: [{ otherName: { typeId: "1.3.6.1.4.1.99999.7", value: Buffer.from(h, "hex") } }] } };
+  }
+  var date = await codeOf(pki.csr.sign(req("1f1f00"), { key: s.key }));
+  check("csr.sign refuses an otherName value of an empty DATE csr/bad-input (got " + date + ")", date === "csr/bad-input");
+  var nested = await codeOf(pki.csr.sign(req("30031f1f00"), { key: s.key }));
+  check("csr.sign refuses an otherName value nesting a DATE csr/bad-input (got " + nested + ")", nested === "csr/bad-input");
+  check("CONTROL: csr.sign writes an otherName value of a UTF8String",
+    (await codeOf(pki.csr.sign(req("0c03616263"), { key: s.key }))) === null);
+  var bb = pki.asn1.build;
+  function attrReq(h) {
+    return { subject: "ov.example", subjectPublicKey: s.spki,
+      attributes: [bb.sequence([bb.oid("1.3.6.1.4.1.99999.5"), bb.set([bb.raw(Buffer.from(h, "hex"))])])] };
+  }
+  var cases = [["DATE", "1f1f00"], ["GeneralString holding an escape", "1b011b"],
+    ["ObjectDescriptor holding DELETE", "07017f"], ["VideotexString", "150161"],
+    ["DATE nested in a SEQUENCE", "30031f1f00"]];
+  for (var i = 0; i < cases.length; i++) {
+    var got = await codeOf(pki.csr.sign(attrReq(cases[i][1]), { key: s.key }));
+    check("csr.sign refuses a pre-encoded attribute value of " + cases[i][0] + " csr/bad-input (got " + got + ")",
+      got === "csr/bad-input");
+  }
+  check("CONTROL: csr.sign writes a pre-encoded attribute value of a UTF8String",
+    (await codeOf(pki.csr.sign(attrReq("0c03616263"), { key: s.key }))) === null);
+  // The value the writer refuses is the value the reader refuses: an ASCII GeneralString is written and
+  // read back, and the same request with the content swapped for an escape sequence of equal length is
+  // refused by pki.schema.csr.parse.
+  function code(fn) { try { fn(); return "NO-THROW"; } catch (e) { return e.code; } }
+  var gsDer = await pki.csr.sign(attrReq("1b03616263"), { key: s.key });
+  check("CONTROL: csr.sign writes a pre-encoded attribute value of an ASCII GeneralString, and schema.csr.parse reads it",
+    Buffer.isBuffer(gsDer) && code(function () { pki.schema.csr.parse(gsDer); }) === "NO-THROW");
+  var at = gsDer.indexOf(Buffer.from("1b03616263", "hex"));
+  var escDer = Buffer.from(gsDer);
+  Buffer.from("1b031b2842", "hex").copy(escDer, at);
+  var escRead = code(function () { pki.schema.csr.parse(escDer); });
+  check("schema.csr.parse refuses an attribute value that is a GeneralString holding an escape (got " + escRead + ")",
+    at > 0 && escRead === "csr/bad-attribute-values");
+  // The nesting cap is counted from the value on write as on read: a pre-encoded attribute whose value
+  // nests 48 levels is written and read back, and one nesting 49 is refused by the writer, as the
+  // reader refuses an attribute value nesting 49.
+  function nestedHex(levels) {
+    var v = Buffer.from("0c0161", "hex");
+    for (var k = 0; k < levels; k++) v = bb.sequence([bb.raw(v)]);
+    return v.toString("hex");
+  }
+  var deepOk = null, deepOkCode = null;
+  try { deepOk = await pki.csr.sign(attrReq(nestedHex(48)), { key: s.key }); } catch (e) { deepOkCode = e.code; }
+  check("csr.sign writes a pre-encoded attribute whose value nests 48 levels, and schema.csr.parse reads it (got " +
+    deepOkCode + ")", deepOk !== null && code(function () { pki.schema.csr.parse(deepOk); }) === "NO-THROW");
+  var deepWrite = await codeOf(pki.csr.sign(attrReq(nestedHex(49)), { key: s.key }));
+  check("csr.sign refuses a pre-encoded attribute whose value nests 49 levels csr/bad-input (got " + deepWrite + ")",
+    deepWrite === "csr/bad-input");
+  /* The written request with its attributes replaced by one whose value nests 49 levels. */
+  var deepRead = code(function () {
+    var outer = pki.asn1.decode(deepOk);
+    var kids = outer.children[0].children.map(function (c) { return Buffer.from(c.bytes); });
+    kids[3] = bb.contextConstructed(0, bb.sequence([bb.oid("1.3.6.1.4.1.99999.5"),
+      bb.set([bb.raw(Buffer.from(nestedHex(49), "hex"))])]));
+    pki.schema.csr.parse(bb.sequence([bb.sequence(kids), bb.raw(outer.children[1].bytes), bb.raw(outer.children[2].bytes)]));
+  });
+  check("schema.csr.parse refuses an attribute value nesting 49 levels csr/bad-attribute-values (got " + deepRead + ")",
+    deepRead === "csr/bad-attribute-values");
+}
+
+// Every list the signer walks is counted first: a walk over a sparse array of length 2^32-1 visits
+// four billion indices.
+async function testCallerListsCappedBeforeWalk() {
+  var s = makeSigner("ec-p256");
+  var H = helpers.hugeSparseList;
+  var held = pki.schema.x509.parse(makeSigner("ec-p256", { serial: 42 }).cert);
+  var certID = { issuer: held.issuer.bytes, serialNumber: held.serialNumber };
+  var cases = [
+    ["spec.attributes", { attributes: H() }],
+    ["relatedCertRequest locationInfo", { relatedCertRequest: { certID: certID, requestTime: 1800000000,
+      signature: Buffer.alloc(8, 1), locationInfo: H() } }],
+  ];
+  for (var i = 0; i < cases.length; i++) {
+    var sp = Object.assign({ subject: "req.example", subjectPublicKey: s.spki }, cases[i][1]);
+    await helpers.checkRefusedOnCount("LC" + (i + 1) + ". pki.csr.sign " + cases[i][0],
+      function () { return pki.csr.sign(sp, { key: s.key }); }, "csr/bad-input");
+  }
+}
+
+// CVE-2009-2408: a control character in the subject or in a requested directoryName is refused.
+async function testNameControlCharactersRefused() {
+  var s = makeSigner("ec-p256");
+  var b = asn1.build;
+  var NUL = String.fromCharCode(0), DEL = String.fromCharCode(0x7f), CSI = String.fromCharCode(0x9b);
+  var utf8Nul = b.sequence([b.set([b.sequence([b.oid(pki.oid.byName("commonName")), Buffer.from("0c03610062", "hex")])])]);
+  function req(over) { return codeOf(pki.csr.sign(Object.assign({ subject: "nc", subjectPublicKey: s.spki }, over), { key: s.key }, { profile: "none" })); }
+  var rows = [["a subject commonName holding NUL", { subject: [{ commonName: "a" + NUL + "b" }] }, "csr/bad-name"],
+    ["a subject commonName holding DELETE", { subject: [{ commonName: "a" + DEL }] }, "csr/bad-name"],
+    ["a subject commonName holding U+009B", { subject: [{ commonName: "a" + CSI }] }, "csr/bad-name"],
+    ["subject DER whose UTF8String holds NUL", { subject: utf8Nul }, "csr/bad-name"],
+    ["a requested subjectAltName directoryName holding NUL", { extensionRequest: { subjectAltName: [{ directoryName: [{ commonName: "a" + NUL }] }] } }, "csr/bad-name"],
+    ["a pre-encoded requested subjectAltName whose directoryName holds NUL", { extensionRequest: [
+      b.sequence([b.oid(pki.oid.byName("subjectAltName")), b.octetString(b.sequence([b.explicit(4, utf8Nul)]))])] }, "csr/bad-input"],
+    ["a subject commonName whose [0] IMPLICIT value holds NUL", { subject: b.sequence([b.set([b.sequence([
+      b.oid(pki.oid.byName("commonName")), Buffer.from("8003610062", "hex")])])]) }, "csr/bad-name"],
+    ["a requested subjectAltName dNSName holding NUL", { extensionRequest: { subjectAltName: [{ dNSName: "www.bank.example" + NUL + ".evil.org" }] } }, "csr/bad-input"],
+    ["a pre-encoded requested cRLDistributionPoints nameRelativeToCRLIssuer holding NUL", { extensionRequest: [
+      b.sequence([b.oid(pki.oid.byName("cRLDistributionPoints")), b.octetString(b.sequence([b.sequence([
+        b.contextConstructed(0, b.contextConstructed(1, b.sequence([b.oid(pki.oid.byName("commonName")), Buffer.from("0c03610062", "hex")])))])]))])] }, "csr/bad-input"]];
+  for (var i = 0; i < rows.length; i++) {
+    var got = await req(rows[i][1]);
+    check("NC1. csr.sign refuses " + rows[i][0] + " " + rows[i][2] + " (got " + got + ")", got === rows[i][2]);
+  }
+  check("NC2. CONTROL csr.sign writes a subject commonName holding TAB", (await req({ subject: [{ commonName: "a\tb" }] })) === null);
+}
+
+// CVE-2009-2408: a pre-encoded requested extension is read by its registered syntax, so an otherName,
+// a nameRelativeToCRLIssuer or a URI inside it is held to the object form's rule under every profile,
+// and an unregistered extension is written as given.
+async function testPreEncodedNameFieldsRefused() {
+  var F = require("../helpers/name-control-fixtures");
+  var s = makeSigner("ec-p256");
+  var b = asn1.build, gn = F.gn, ext = F.ext, NUL = F.NUL;
+  function req(exts, profile) {
+    return codeOf(pki.csr.sign({ subject: "pre", subjectPublicKey: s.spki, extensionRequest: exts }, { key: s.key },
+      profile === "none" ? { profile: "none" } : undefined));
+  }
+  var rows = [["subjectAltName otherName holding NUL", ext("subjectAltName", b.sequence([gn.otherNameNul]))],
+    ["cRLDistributionPoints fullName otherName holding NUL", ext("cRLDistributionPoints", F.distributionPoints(F.fullName(gn.otherNameNul)))],
+    ["authorityInfoAccess accessLocation directoryName holding NUL", ext("authorityInfoAccess", F.accessDescriptions(F.O("caIssuers"), gn.dirNul))],
+    ["certificatePolicies explicitText holding NUL", ext("certificatePolicies", F.policyNotice("n" + NUL))]];
+  var profiles = ["none", "default"];
+  for (var i = 0; i < rows.length; i++) {
+    for (var p = 0; p < profiles.length; p++) {
+      var got = await req([rows[i][1]], profiles[p]);
+      check("PN1. csr.sign (profile " + profiles[p] + ") refuses a pre-encoded requested " + rows[i][0] + " csr/bad-input (got " + got + ")", got === "csr/bad-input");
+    }
+  }
+  check("PN2. CONTROL csr.sign writes an unregistered requested extension holding [4] wrapping a Name-shaped SEQUENCE with NUL",
+    (await req([ext("1.3.6.1.4.1.99999.79", b.sequence([gn.dirNul]))], "none")) === null);
+  check("PN2. CONTROL csr.sign writes a pre-encoded requested subjectAltName of plain text",
+    (await req([ext("subjectAltName", b.sequence([gn.dnsOk, gn.otherNameOk, gn.dirOk]))], "default")) === null);
+}
+
+/** CVE-2009-2408: a pre-encoded attribute value, a relatedCertRequest certID issuer and a possession
+ *  statement's signer issuer are held to the rule the object form applies to the names in them. */
+async function testPreEncodedAttributeNamesRefused() {
+  var F = require("../helpers/name-control-fixtures"), b = asn1.build, nc = require("node:crypto");
+  var s = makeSigner("ec-p256");
+  var nulName = F.nameOf(b.utf8("a" + F.NUL + "b"));
+  function sign(extra) { return codeOf(pki.csr.sign(Object.assign({ subject: "x", subjectPublicKey: s.spki }, extra), s.key)); }
+  var rows = [
+    ["an unregistered attribute whose value is a Name holding NUL", { attributes: [F.attribute("1.3.6.1.4.1.99999.9.1", nulName)] }],
+    ["a role attribute whose roleName dNSName holds NUL", { attributes: [F.attribute("role", F.roleSyntax(null, F.gn.dnsNul))] }],
+    ["a relatedCertRequest whose certID issuer holds NUL", { relatedCertRequest: { certID: { issuer: nulName, serialNumber: 1 },
+      requestTime: new Date("2027-01-01T00:00:00Z"), locationInfo: ["http://x.example/c"], signature: Buffer.alloc(64, 1) } }],
+  ];
+  for (var i = 0; i < rows.length; i++) {
+    var got = await sign(rows[i][1]);
+    check("NC7." + (i + 1) + " csr.sign refuses " + rows[i][0] + " csr/bad-input (got " + got + ")", got === "csr/bad-input");
+  }
+  check("NC7.4 CONTROL the same attributes holding plain text sign",
+    (await sign({ attributes: [F.attribute("1.3.6.1.4.1.99999.9.1", F.nameOf(b.utf8("ok"))), F.attribute("role", F.roleSyntax(null, F.gn.dnsOk))] })) === null);
+  // The possession statement was refused already, as a signer that does not name the certificate; it is
+  // now refused as the Name it is, before that comparison runs.
+  var issuerKp = nc.generateKeyPairSync("ed25519");
+  var leafKp = nc.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  var nulIssuerCert = signing.rawSignedCert({ subject: "leaf", issuerName: nulName,
+    spki: leafKp.publicKey.export({ format: "der", type: "spki" }), issuerKey: issuerKp.privateKey,
+    exts: [signing.keyUsageExt("digitalSignature")] });
+  var reqSpki = nc.generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey.export({ format: "der", type: "spki" });
+  var err = null;
+  try {
+    await pki.csr.sign({ subject: "x", subjectPublicKey: reqSpki,
+      privateKeyPossessionStatement: { signer: { issuer: nulName, serialNumber: 1 }, certificate: nulIssuerCert } },
+      leafKp.privateKey.export({ format: "der", type: "pkcs8" }));
+  } catch (e) { err = e; }
+  check("NC7.5 csr.sign refuses a possession statement signer.issuer holding NUL as a control character (got " +
+    (err && err.code) + ": " + (err && err.message) + ")", err !== null && err.code === "csr/bad-input" && err.message.indexOf("control") >= 0);
+}
+
 async function main() {
+  await testNameControlCharactersRefused();
+  await testPreEncodedNameFieldsRefused();
+  await testPreEncodedAttributeNamesRefused();
+  await testCallerListsCappedBeforeWalk();
+  await testOpenValueWriter();
+  await testNumericStringAttributes();
   await testRoundTrip();
   await testPemOutput();
   await testVersionBareInteger();
