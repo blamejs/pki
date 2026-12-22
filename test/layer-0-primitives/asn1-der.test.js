@@ -1452,6 +1452,7 @@ function run() {
   testImplicitRetag();
   testLengthGetterReplaced();
   testEncodingsAreOwnAllocations();
+  testSequenceTlvContentViews();
 }
 
 // Every byte string the codec assembles is an allocation of its own. Buffer.concat places a short
@@ -1707,6 +1708,21 @@ function testNamedBitString() {
   }
   check("and the encoder stored at no array index while it built them (" + encStores + " stores)",
     encStores === 0);
+}
+
+// A SEQUENCE's content may be any byte view: its bytes are copied whatever the view's element type, so
+// a DataView or a Uint16Array over `05 00` writes `30 02 05 00`, never a length with zeros behind it.
+function testSequenceTlvContentViews() {
+  var bytes = Uint8Array.from([0x05, 0x00]);
+  var dv = new DataView(bytes.buffer.slice(0));
+  var u16 = new Uint16Array(bytes.buffer.slice(0));
+  var withOffset = new DataView(Uint8Array.from([0xff, 0x05, 0x00, 0xff]).buffer, 1, 2);
+  [["a DataView", dv], ["a Uint16Array", u16], ["a DataView at an offset", withOffset]].forEach(function (row) {
+    var out = null, err = null;
+    try { out = pki.asn1.sequenceTlv({ content: row[1] }); } catch (e) { err = e; }
+    check("sequenceTlv copies the bytes of " + row[0] + " content (" + (out ? out.toString("hex") : err && err.message) + ")",
+      out !== null && out.toString("hex") === "30020500");
+  });
 }
 
 module.exports = { run: run };

@@ -605,8 +605,10 @@ async function testTspCoverage() {
   var frac5Tst = b.sequence([b.integer(1n), b.oid("1.2.3.4.1"), goodImprint, b.integer(55n), gt5]);
   var frac5Tok = await pki.cms.sign(frac5Tst, { cert: tsa.cert, key: tsa.key }, { eContentType: "tSTInfo", additionalSignedAttributes: [{ type: "signingCertificateV2", values: [scv2] }] });
   check("millisecond-representable genTime fraction (.5) -> no ceil, verifies", (await pki.tsp.verify(frac5Tok, DATA, { trustAnchors: tsa.anchor })).valid === true);
-  // response: failInfo on a non-rejection status, and an unknown PKIFailureInfo name, fail closed.
-  rejectsSync("response failInfo on status!=2 -> tsp/unexpected-failinfo", function () { return pki.tsp.response(null, { status: 3, failInfo: ["badAlg"] }); }, "tsp/unexpected-failinfo");
+  // response: failInfo goes with any status that carries no token, and an unknown PKIFailureInfo name fails closed.
+  check("response failInfo on a tokenless status round-trips",
+    [2, 3, 4, 5].every(function (st) { return pki.tsp.parseResponse(pki.tsp.response(null, { status: st, failInfo: ["badAlg"] })).failInfo.bits[0] === "badAlg"; }));
+  rejectsSync("response failInfo on a granted status -> tsp/unexpected-failinfo", function () { return pki.tsp.response(Buffer.from([0x30, 0x00]), { status: 0, failInfo: ["badAlg"] }); }, "tsp/unexpected-failinfo");
   rejectsSync("response unknown failInfo name -> tsp/bad-input", function () { return pki.tsp.response(null, { status: 2, failInfo: ["notARealBit"] }); }, "tsp/bad-input");
   // verify accepts raw data as a Uint8Array (hashed under the imprint algorithm).
   check("verify hashes Uint8Array data", (await pki.tsp.verify(token, new Uint8Array(DATA), {})).valid !== undefined);

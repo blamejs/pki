@@ -152,6 +152,12 @@
             "MAX_DECODE_DEPTH_CEILING": {
               "kind": "number"
             },
+            "MCP_CALL_TIMEOUT_MS": {
+              "kind": "number"
+            },
+            "MCP_CALL_TIMEOUT_MS_MAX": {
+              "kind": "number"
+            },
             "MCP_CANCEL_GRACE_MS": {
               "kind": "number"
             },
@@ -1783,6 +1789,12 @@
               "kind": "number"
             },
             "MAX_DECODE_DEPTH_CEILING": {
+              "kind": "number"
+            },
+            "MCP_CALL_TIMEOUT_MS": {
+              "kind": "number"
+            },
+            "MCP_CALL_TIMEOUT_MS_MAX": {
               "kind": "number"
             },
             "MCP_CANCEL_GRACE_MS": {
@@ -4173,11 +4185,19 @@
         "pem": {
           "kind": "object",
           "members": {
+            "checkLabel": {
+              "kind": "function",
+              "arity": 2
+            },
             "decodeBundle": {
               "kind": "function",
               "arity": 2
             },
             "encodeBundle": {
+              "kind": "function",
+              "arity": 1
+            },
+            "namesFormat": {
               "kind": "function",
               "arity": 1
             }
@@ -4959,6 +4979,8 @@
     "pki.schema.parse": "0.1.7",
     "pki.schema.detectFormat": "0.3.8",
     "pki.schema.pem.decodeBundle": "0.8.8",
+    "pki.schema.pem.namesFormat": "0.9.14",
+    "pki.schema.pem.checkLabel": "0.9.14",
     "pki.schema.pem.encodeBundle": "0.8.8",
     "pki.schema.attrcert.parse": "0.1.14",
     "pki.schema.attrcert.pemDecode": "0.1.14",
@@ -5691,6 +5713,7 @@
     "lint/unknown-profile",
     "lint/unparseable",
     "mcp/bad-arguments",
+    "mcp/bad-input",
     "mcp/bad-json",
     "mcp/bad-option",
     "mcp/busy",
@@ -5704,6 +5727,7 @@
     "mcp/port-refused",
     "mcp/private-key-refused",
     "mcp/rate-limited",
+    "mcp/timeout",
     "mcp/too-large",
     "mcp/too-many-subscriptions",
     "mcp/unknown-oid-name",
@@ -6012,6 +6036,7 @@
     "tls/trailing-data",
     "tls/truncated",
     "tls/unsupported-algorithm",
+    "transport/bad-input",
     "transport/bad-proxy",
     "trust/bad-block",
     "trust/bad-bundle",
@@ -6145,6 +6170,7 @@
     "webcrypto/not-supported",
     "webcrypto/operation",
     "webcrypto/syntax",
+    "x509/bad-der",
     "x509/bad-dn",
     "x509/bad-extensions",
     "x509/bad-input",
@@ -6152,11 +6178,13 @@
     "x509/bad-name",
     "x509/bad-signature-algorithm",
     "x509/bad-tbs",
+    "x509/bad-trust-settings",
     "x509/bad-validity",
     "x509/bad-version",
     "x509/compromised-key",
     "x509/not-a-certificate",
-    "x509/profile-violation"
+    "x509/profile-violation",
+    "x509/too-large"
   ],
   "errorCodeDomains": [
     "acme",

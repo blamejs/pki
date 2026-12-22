@@ -91,9 +91,13 @@ function open(opts, outputOpts) {
       return s.messages().filter(function (m) { return !m.method && m.id === id; })[0];
     }, { label: label || ("response to id " + JSON.stringify(id)), timeoutMs: 20000 });
   };
+  // An error answering a request whose id could not be read: `id: null` before a session names a
+  // revision that lets it be omitted, and no `id` member after one does (E12 pins which).
   s.idless = function (label) {
     return waitUntil(function () {
-      return s.messages().filter(function (m) { return !m.method && !Object.prototype.hasOwnProperty.call(m, "id"); })[0];
+      return s.messages().filter(function (m) {
+        return !m.method && (!Object.prototype.hasOwnProperty.call(m, "id") || m.id === null);
+      })[0];
     }, { label: label || "an error with no id", timeoutMs: 20000 });
   };
   s.rpc = function (id, method, params) {
@@ -388,7 +392,8 @@ async function testEnvelope() {
   var s = open();
   s.raw("{\"jsonrpc\":\n");
   var r10 = await s.idless("R10");
-  check("R10: malformed JSON is -32700 with no id member", r10.error.code === -32700 && !("id" in r10));
+  check("R10: malformed JSON, before the session names a revision, is -32700 with id: null",
+    r10.error.code === -32700 && Object.prototype.hasOwnProperty.call(r10, "id") && r10.id === null);
   check("R10a: the -32700 error names the reader's reason as data.code mcp/bad-json",
     r10.error.data && r10.error.data.code === "mcp/bad-json");
   s.lines.length = 0;
@@ -514,7 +519,8 @@ async function testLineCap() {
   for (var sent = 0; sent <= cap; sent += chunk.length) s.raw(chunk);
   s.raw("\n" + JSON.stringify({ jsonrpc: "2.0", id: 131, method: "server/discover", params: modern() }) + "\n");
   var r13 = await s.idless("R13");
-  check("R13: a line over the cap is -32600 with no id and data.limit", r13.error.code === -32600 && !("id" in r13) && r13.error.data.limit === cap);
+  check("R13: a line over the cap, before the session names a revision, is -32600 with id: null and data.limit",
+    r13.error.code === -32600 && r13.id === null && r13.error.data.limit === cap);
   var next = await s.response(131);
   check("R13a: the request on the following line is answered", next.result.resultType === "complete");
   var exact = { jsonrpc: "2.0", id: 132, method: "server/discover", params: modern() };
@@ -585,6 +591,16 @@ async function testToolsList() {
 
   var dir = fs.mkdtempSync(path.join(os.tmpdir(), "pki-mcp-list-"));
   try {
+    // The root option is opened once and its type read from that descriptor: a file and a missing
+    // path are refused with mcp/bad-option, and a directory is accepted.
+    var rootFile = path.join(dir, "not-a-dir.txt");
+    fs.writeFileSync(rootFile, "x");
+    function rootCode(r) { try { pki.mcp.tools({ allowNetwork: true, root: r }); return "NO-THROW"; } catch (e) { return e.code; } }
+    check("RT1: a file as the root is refused with mcp/bad-option (" + rootCode(rootFile) + ")", rootCode(rootFile) === "mcp/bad-option");
+    check("RT1: a missing root is refused with mcp/bad-option (" + rootCode(path.join(dir, "absent")) + ")",
+      rootCode(path.join(dir, "absent")) === "mcp/bad-option");
+    check("RT1: a directory as the root is accepted", rootCode(dir) === "NO-THROW");
+    fs.unlinkSync(rootFile);
     var s2 = open({ allowNetwork: true, root: dir });
     var rn = await s2.rpc(1, "tools/list", modern());
     var nn = rn.result.tools.map(function (t) { return t.name; });
@@ -1308,6 +1324,61 @@ async function testLintAndRules() {
   check("R29a: a CRL lints through the CRL verb", good.result.structuredContent.format === "crl" && outputConforms("lint", good) === null);
   var ctx = await s.tool(3, "lint", { der: b64(f.ed.leaf), profile: "cabf-tls" });
   check("R29b: findings with context conform to the output schema", outputConforms("lint", ctx) === null);
+  // An RFC 3161 TimeStampToken is a CMS SignedData over id-ct-TSTInfo, and a TimeStampResp carries one:
+  // both lint through the timestamp verb, so its rows run and its profile is accepted.
+  var tsaPair = await pki.key.generate("Ed25519");
+  var tsaPub = await pki.key.export(tsaPair.publicKey), tsaKey = await pki.key.export(tsaPair.privateKey);
+  var tsaCert = await pki.x509.sign({ subject: "MCP TSA", subjectPublicKey: tsaPub, notBefore: new Date("2024-01-01"),
+    notAfter: new Date("2034-01-01"), extensions: { subjectKeyIdentifier: true, keyUsage: ["digitalSignature"],
+      extendedKeyUsage: ["timeStamping"], extendedKeyUsageCritical: true } }, { key: tsaKey });
+  var tsToken = await pki.tsp.sign({ hashAlgorithm: "sha256", hashedMessage: Buffer.alloc(32, 7) }, { cert: tsaCert, key: tsaKey },
+    { policy: "1.2.3", serialNumber: 1 });
+  var tsResp = await pki.tsp.response(tsToken, {});
+  var lintToken = await s.tool(51, "lint", { der: b64(tsToken), profile: "rfc3161" });
+  var lintResp = await s.tool(52, "lint", { der: b64(tsResp) });
+  function ranAccuracy(r) {
+    return r.result && r.result.structuredContent && r.result.structuredContent.findings.some(function (x) { return x.id === "lint/rfc3161/accuracy-absent"; });
+  }
+  check("R29t: a TimeStampToken and a TimeStampResp lint through the RFC 3161 rows, and the rfc3161 profile is accepted (" +
+    textOf(lintToken).slice(0, 80) + " | " + textOf(lintResp).slice(0, 80) + ")",
+    ranAccuracy(lintToken) && ranAccuracy(lintResp) && outputConforms("lint", lintToken) === null);
+  // RFC 3161 sec. 2.4.2: a token is present exactly when the status is granted or grantedWithMods. A
+  // response breaking that is refused with the response parser's code rather than linted as clean.
+  var bb = pki.asn1.build;
+  var rejectedWithToken = bb.sequence([bb.sequence([bb.integer(2n)]), Buffer.from(tsToken)]);
+  var grantedNoToken = bb.sequence([bb.sequence([bb.integer(0n)])]);
+  var lintRej = await s.tool(53, "lint", { der: b64(rejectedWithToken) });
+  var lintNoTok = await s.tool(54, "lint", { der: b64(grantedNoToken) });
+  check("R29u: a TimeStampResp whose status and token disagree is refused with the response parser's code (" +
+    textOf(lintRej).slice(0, 60) + " | " + textOf(lintNoTok).slice(0, 60) + ")",
+    isToolError(lintRej, "tsp/unexpected-token") && isToolError(lintNoTok, "tsp/missing-token"));
+  // A granted response is linted by its token, so a fault in the token is a finding in a report, as it
+  // is for the token passed alone, rather than a tool error.
+  var badTok = Buffer.from(tsToken);
+  var vAt = badTok.indexOf(Buffer.from([0x02, 0x01, 0x01, 0x06]));
+  badTok[vAt + 2] = 0x02;
+  var grantedBadTok = bb.sequence([bb.sequence([bb.integer(0n)]), badTok]);
+  var lintBadAlone = await s.tool(55, "lint", { der: b64(badTok) });
+  var lintBadResp = await s.tool(56, "lint", { der: b64(grantedBadTok) });
+  check("R29v: a granted response whose token is faulty lints to a report, as the token alone does (" +
+    textOf(lintBadAlone).slice(0, 50) + " | " + textOf(lintBadResp).slice(0, 50) + ")",
+    vAt !== -1 && lintBadAlone.result.isError !== true && lintBadResp.result.isError !== true &&
+    JSON.parse(textOf(lintBadResp)).worst === JSON.parse(textOf(lintBadAlone)).worst);
+  // A TimeStampToken is a SignedData: another CMS type over id-ct-TSTInfo lints as the CMS message it is.
+  var digested = await pki.cms.digest(Buffer.from("3003020101", "hex"), { contentType: "tSTInfo" });
+  var lintDigested = await s.tool(90, "lint", { der: b64(digested) });
+  check("R29x: a DigestedData over id-ct-TSTInfo runs the CMS lint, not the timestamp lint (" + textOf(lintDigested).slice(0, 120) + ")",
+    JSON.parse(textOf(lintDigested)).worst === pki.lint.cms(digested).worst);
+  // A profile only the CMS verb runs lints a token as the SignedData it is.
+  var lintCmsProfile = await s.tool(57, "lint", { der: b64(tsToken), profile: "rfc5652" });
+  var lintCms8933 = await s.tool(58, "lint", { der: b64(tsToken), profile: "rfc8933" });
+  var lintRespCms = await s.tool(59, "lint", { der: b64(tsResp), profile: "rfc5652" });
+  check("R29w: a timestamp token linted under rfc5652 or rfc8933 runs the CMS lint, alone and inside its response (" +
+    textOf(lintCmsProfile).slice(0, 50) + " | " + textOf(lintCms8933).slice(0, 50) + " | " + textOf(lintRespCms).slice(0, 50) + ")",
+    lintCmsProfile.result.isError !== true && JSON.parse(textOf(lintCmsProfile)).format === "cms" &&
+    lintCms8933.result.isError !== true && JSON.parse(textOf(lintCms8933)).format === "cms" &&
+    lintRespCms.result.isError !== true &&
+    JSON.parse(textOf(lintRespCms)).ran.some(function (id) { return id.indexOf("lint/rfc5652/") === 0; }));
   var unknown = await s.tool(4, "lint", { der: b64(f.ed.leaf), profile: "nope" });
   check("R29c: an unknown profile is the lint library's code", unknown.result.isError === true && codeOf(unknown).indexOf("lint/") === 0);
   var noVerb = await s.tool(5, "lint", { der: b64(f.ocspRequest) });
@@ -1559,6 +1630,50 @@ async function testConvert() {
   check("R31b: a CRL gets the X509 CRL label", crlPem.result.structuredContent.label === "X509 CRL");
   var keep = await s.tool(4, "convert", { pem: pki.schema.x509.pemEncode(f.ed.leaf, "TRUSTED CERTIFICATE"), to: "pem" });
   check("R31c: a PEM input keeps its label", keep.result.structuredContent.label === "TRUSTED CERTIFICATE");
+  var tb = pki.asn1.build;
+  var withTrust = pki.schema.pem.encodeBundle([{ label: "TRUSTED CERTIFICATE",
+    der: Buffer.concat([f.ed.leaf, tb.sequence([tb.sequence([tb.oid("1.3.6.1.5.5.7.3.1")])])]) }]);
+  var trustPem = await s.tool(91, "convert", { pem: withTrust, to: "pem" });
+  var trustDer = await s.tool(92, "convert", { pem: withTrust, to: "der" });
+  check("R31c2: a certificate followed by OpenSSL trust settings is two DER values and is refused (" + textOf(trustPem).slice(0, 90) + ")",
+    trustPem.result.isError === true && trustDer.result.isError === true && /trailing/.test(textOf(trustPem)));
+  // A tool that takes a certificate takes PEM under a certificate label, as pki.schema.x509.parse does.
+  var ls = open({ allowNetwork: true });
+  var leafUnder = function (l) { return { pem: pki.schema.x509.pemEncode(f.ed.leaf, l) }; };
+  var goodCert = { der: b64(f.ed.leaf) }, wrong = [], li = 1;
+  var badLabels = ["X509 CRL", "NOTES"];
+  for (var bl = 0; bl < badLabels.length; bl++) {
+    var bad = leafUnder(badLabels[bl]);
+    wrong.push(await ls.tool(li++, "parse_certificate", bad));
+    wrong.push(await ls.tool(li++, "verify_path", { certificates: [bad], anchor: { der: b64(f.ed.root) }, time: AT }));
+    wrong.push(await ls.tool(li++, "verify_path", { certificates: [goodCert], anchor: bad, time: AT }));
+    wrong.push(await ls.tool(li++, "fetch_chain", { url: "https://127.0.0.1/", anchor: bad }));
+  }
+  var certLabels = ["CERTIFICATE", "X509 CERTIFICATE", "TRUSTED CERTIFICATE"], taken = [];
+  for (var cl = 0; cl < certLabels.length; cl++) taken.push(await ls.tool(li++, "parse_certificate", leafUnder(certLabels[cl])));
+  await ls.end();
+  check("R31c4: a certificate under a label naming no certificate is refused by each tool that takes one (" + wrong.map(function (r) { return textOf(r).slice(0, 24); }).join(" | ") + ")",
+    wrong.every(function (r) { return isToolError(r, "pem/label-mismatch"); }) && taken.every(function (r) { return r.result.isError !== true; }));
+  // A small DER value whose content is a whole PEM block has two readings as a bare byte buffer. A
+  // caller that passes it as `der`, or in a PEM block of its own, has said which one is meant.
+  var both = b.utf8("\n-----BEGIN A-----\nQUFB\n-----END A-----\n");
+  var bothArgs = [{ der: b64(both) }, { pem: pki.schema.pem.encodeBundle([{ label: "X", der: both }]) }];
+  var bs = open();   // a session of its own, so these calls do not count toward the other's rate limit
+  for (var bi = 0; bi < bothArgs.length; bi++) {
+    var asDer = await bs.tool(100 + bi * 10, "convert", Object.assign({ to: "der" }, bothArgs[bi]));
+    var asPem = await bs.tool(101 + bi * 10, "convert", Object.assign({ to: "pem", label: "EXTENSIONS" }, bothArgs[bi]));
+    var dump = await bs.tool(102 + bi * 10, "inspect", Object.assign({ asn1: true }, bothArgs[bi]));
+    var named0 = await bs.tool(103 + bi * 10, "inspect", bothArgs[bi]);
+    var linted = await bs.tool(104 + bi * 10, "lint", bothArgs[bi]);
+    check("R31c3: DER holding a PEM block is read as the DER it was given as, form " + bi + " (" +
+      [asDer, asPem, dump, named0, linted].map(function (r) { return textOf(r).slice(0, 60); }).join(" | ") + ")",
+      asDer.result.isError !== true && asDer.result.structuredContent.der === b64(both) &&
+      asPem.result.isError !== true && pki.schema.pem.decodeBundle(asPem.result.structuredContent.pem)[0].der.equals(both) &&
+      dump.result.isError !== true && dump.result.structuredContent.format === null &&
+      isToolError(named0, "inspect/bad-input") && /does not match any registered/.test(textOf(named0)) &&
+      linted.result.isError !== true && linted.result.structuredContent.worst === "fatal");
+  }
+  await bs.end();
   var named = await s.tool(5, "convert", { der: b64(f.ed.leaf), to: "pem", label: "X509 CERTIFICATE" });
   check("R31d: a given label is used", named.result.structuredContent.pem.indexOf("-----BEGIN X509 CERTIFICATE-----") === 0);
   var lower = await s.tool(6, "convert", { der: b64(f.ed.leaf), to: "pem", label: "certificate" });
@@ -1570,8 +1685,26 @@ async function testConvert() {
   var noTo = await s.tool(9, "convert", { der: b64(f.ed.leaf) });
   var badTo = await s.tool(10, "convert", { der: b64(f.ed.leaf), to: "txt" });
   check("R31g: a missing or unknown to is mcp/bad-arguments", isToolError(noTo, "mcp/bad-arguments") && isToolError(badTo, "mcp/bad-arguments"));
-  var ocsp = await s.tool(11, "convert", { der: b64(f.ocspResponse), to: "pem" });
-  check("R31h: a structure RFC 7468 gives no label needs one", isToolError(ocsp, "mcp/bad-arguments"));
+  var crmfMsg = await s.tool(11, "convert", { der: b64(fs.readFileSync(path.join(__dirname, "..", "..", "fuzz", "schema-all-parse_seed_corpus", "crmf.der"))), to: "pem" });
+  var seedPath = path.join(__dirname, "..", "..", "fuzz");
+  var cmpLabel = await s.tool(120, "convert", { der: b64(fs.readFileSync(path.join(seedPath, "cmp-parse_seed_corpus", "ir.der"))), to: "pem" });
+  var taLabel = await s.tool(121, "convert", { der: b64(fs.readFileSync(path.join(seedPath, "trustanchor-parse_seed_corpus", "full.der"))), to: "pem" });
+  check("R31h2: a CMP message and a trust anchor list get the labels their writers use (" + textOf(cmpLabel).slice(0, 60) + ", " + textOf(taLabel).slice(0, 60) + ")",
+    cmpLabel.result.isError !== true && cmpLabel.result.structuredContent.label === "CMP" &&
+    taLabel.result.isError !== true && taLabel.result.structuredContent.label === "TRUST ANCHOR LIST");
+  var oneCertList = b.sequence([b.raw(f.ed.leaf)]);
+  var listPem = await s.tool(122, "convert", { der: b64(oneCertList), to: "pem", label: "TRUST ANCHOR LIST" });
+  var listDer = await s.tool(123, "convert", { pem: pki.schema.trustanchor.pemEncode(oneCertList), to: "der" });
+  var listBare = await s.tool(124, "convert", { der: b64(oneCertList), to: "der" });
+  check("R31h4: the same list with no label converts to its own DER (" + textOf(listBare).slice(0, 70) + ")",
+    listBare.result.isError !== true && listBare.result.structuredContent.der === b64(oneCertList));
+  check("R31h3: a labeled trust anchor list of one certificate converts both ways (" + textOf(listPem).slice(0, 70) + ", " + textOf(listDer).slice(0, 70) + ")",
+    listPem.result.isError !== true && listPem.result.structuredContent.label === "TRUST ANCHOR LIST" &&
+    listDer.result.isError !== true && listDer.result.structuredContent.der === b64(oneCertList));
+  var attrsMsg = await s.tool(125, "convert", { der: b64(fs.readFileSync(path.join(seedPath, "csrattrs-parse_seed_corpus", "rsa-attr.der"))), to: "pem" });
+  check("R31h: a recognized structure with no default label needs one, and a CRMF message has one (" + textOf(attrsMsg) + ", " + textOf(crmfMsg).slice(0, 80) + ")",
+    isToolError(attrsMsg, "mcp/bad-arguments") && /csrattrs structure/.test(textOf(attrsMsg)) &&
+    crmfMsg.result.isError !== true && crmfMsg.result.structuredContent.label === "CERT REQUEST MESSAGES");
   var emptyIssuer = emptyIssuerCert(f.ed.leaf);
   var refusedDer = await s.tool(12, "convert", { der: b64(emptyIssuer), to: "der" });
   var refusedPem = await s.tool(13, "convert", { der: b64(emptyIssuer), to: "pem" });
@@ -1591,7 +1724,7 @@ async function testConvert() {
     isToolError(btDerLabeled, "x509/bad-time") && btPemToPem.result.structuredContent === undefined);
   var btDerUnlabeled = await s.tool(18, "convert", { der: b64(badTime), to: "der" });
   var btDerOtherLabel = await s.tool(19, "convert", { der: b64(badTime), to: "pem", label: "BLOB" });
-  var rsaPublic = b.sequence([b.integer(0xc5n), b.integer(65537n)]);
+  var rsaPublic = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ type: "pkcs1", format: "der" });
   var rsaPublicPem = await s.tool(27, "convert", { der: b64(rsaPublic), to: "pem", label: "RSA PUBLIC KEY" });
   check("R31k: the same bytes with no label, or with a label naming no parser, are converted unchanged, and so is " +
     "a label naming a structure convert writes no label for",
@@ -1609,12 +1742,53 @@ async function testConvert() {
     isToolError(crlAsCert, "pem/label-structure-mismatch") && isToolError(crlAsCertDer, "pem/label-structure-mismatch") &&
     isToolError(crlLabeledCert, "pem/label-structure-mismatch") && isToolError(certLabeledCrl, "pem/label-structure-mismatch") &&
     isToolError(crlRelabeled, "pem/label-structure-mismatch"));
+  // A standalone Extensions SEQUENCE is shaped like an OCSP request and is not one: under a label the
+  // caller names it converts as generic DER, and with no label the guess must still parse.
+  var extDer = b.sequence([b.sequence([b.oid("2.5.29.19"), b.octetString(b.sequence([]))])]);
+  var extPem = await s.tool(29, "convert", { der: b64(extDer), to: "pem", label: "EXTENSIONS" });
+  var extBare = await s.tool(30, "convert", { der: b64(extDer), to: "pem" });
+  check("R31l3: DER a detector guesses wrong converts under a label the caller names, and is refused with no label (" +
+    textOf(extPem).slice(0, 60) + " | " + textOf(extBare).slice(0, 60) + ")",
+    extPem.result.structuredContent && extPem.result.structuredContent.label === "EXTENSIONS" && extBare.result.isError === true);
+  // A label naming a structure the toolkit reads is a claim: a certificate its parser refuses stays
+  // refused under X509 CERTIFICATE, and as the label of a TRUSTED CERTIFICATE input.
+  var badVer = Buffer.from(f.ed.leaf);
+  badVer[badVer.indexOf(Buffer.from([0xa0, 0x03, 0x02, 0x01, 0x02])) + 4] = 0x05;
+  var knownLabel = await s.tool(31, "convert", { der: b64(badVer), to: "pem", label: "X509 CERTIFICATE" });
+  var trustedPem = "-----BEGIN TRUSTED CERTIFICATE-----\n" + b64(badVer).replace(/(.{64})/g, "$1\n") + "\n-----END TRUSTED CERTIFICATE-----\n";
+  var knownInput = await s.tool(32, "convert", { pem: trustedPem, to: "der" });
+  check("R31l4: a certificate its parser refuses is refused under X509 CERTIFICATE and as a TRUSTED CERTIFICATE input (" +
+    textOf(knownLabel).slice(0, 60) + " | " + textOf(knownInput).slice(0, 60) + ")",
+    knownLabel.result.isError === true && knownInput.result.isError === true);
   var certLabeledCrlToDer = await s.tool(28, "convert", { der: b64(f.ed.leaf), to: "der", label: "X509 CRL" });
   check("R31l2: a label given for der output is held to the structure too (" + textOf(certLabeledCrlToDer) + ")",
     isToolError(certLabeledCrlToDer, "pem/label-structure-mismatch"));
+  // Every label naming a structure the toolkit reads is held to the bytes, on the input and on the output.
+  var otherLabels = ["OCSP REQUEST", "OCSP RESPONSE", "PKCS7", "TIMESTAMP QUERY", "TIMESTAMP RESPONSE", "PUBLIC KEY", "RSA PUBLIC KEY"];
+  var mislabeled = [];
+  for (var ol = 0; ol < otherLabels.length; ol++) {
+    var asLabel = await s.tool(40 + ol * 2, "convert", { der: b64(f.ed.leaf), to: "pem", label: otherLabels[ol] });
+    var asInput = await s.tool(41 + ol * 2, "convert", { pem: pki.schema.pem.encodeBundle([{ label: otherLabels[ol], der: f.ed.leaf }]), to: "der" });
+    if (!isToolError(asLabel, "pem/label-structure-mismatch")) mislabeled.push(otherLabels[ol] + " label");
+    if (!isToolError(asInput, "pem/label-structure-mismatch")) mislabeled.push(otherLabels[ol] + " input");
+  }
+  check("R31l5: a certificate under a label naming another structure is pem/label-structure-mismatch (" + mislabeled.join(", ") + ")",
+    mislabeled.length === 0);
+  // Every format a label names has that label when the call gives none.
+  var corpus = path.join(__dirname, "..", "..", "fuzz");
+  var defaults = [["ocsp-parse_seed_corpus/ocsp-request.der", "OCSP REQUEST"], ["ocsp-parse_seed_corpus/ocsp-response.der", "OCSP RESPONSE"],
+    ["tsp-parse_seed_corpus/resp.der", "TIMESTAMP RESPONSE"], ["tsp-parse_seed_corpus/token.der", "CMS"]];
+  var gotLabels = [];
+  for (var dl = 0; dl < defaults.length; dl++) {
+    var dr = await s.tool(93 + dl, "convert", { der: b64(fs.readFileSync(path.join(corpus, defaults[dl][0]))), to: "pem" });
+    gotLabels.push(dr.result.isError ? textOf(dr) : dr.result.structuredContent.label);
+  }
+  check("R31l6: a structure given no label is written under its own (" + gotLabels.join(" | ") + ")",
+    gotLabels.join() === defaults.map(function (d) { return d[1]; }).join());
   var crlRight = await s.tool(25, "convert", { der: b64(f.crl), to: "pem", label: "X509 CRL" });
   var csrNew = await s.tool(26, "convert", { der: b64(f.csr), to: "pem", label: "NEW CERTIFICATE REQUEST" });
-  check("R31m: a label naming the structure the bytes carry is used",
+  check("R31m: a label naming the structure the bytes carry is used (" + textOf(crlRight).slice(0, 90) + " | " + textOf(csrNew).slice(0, 90) + ")",
+    crlRight.result.isError !== true && csrNew.result.isError !== true &&
     crlRight.result.structuredContent.label === "X509 CRL" &&
     csrNew.result.structuredContent.label === "NEW CERTIFICATE REQUEST");
   await s.end();
@@ -2570,7 +2744,7 @@ async function testOptions() {
     code(function () { pki.mcp.tools({ extraTools: [{ name: "r", description: "x", inputSchema: { type: "object", $dynamicRef: 7 }, handler: function () { return ""; } }] }); }) === "mcp/bad-option");
   check("OPT26: CONTROL the same keywords with values of their own types are accepted",
     code(function () { pki.mcp.tools({ extraTools: [{ name: "ok", description: "x", inputSchema: { type: "object", $vocabulary: { "https://x": true },
-      dependencies: { a: ["b"], c: { required: ["d"] } }, contentSchema: { type: "string" }, contentMediaType: "application/json", $dynamicRef: "#meta" }, handler: function () { return ""; } }] }); }) === "NO-THROW");
+      dependencies: { a: ["b"], c: { required: ["d"] } }, contentSchema: { type: "string" }, contentMediaType: "application/json", $dynamicRef: "#meta", $dynamicAnchor: "meta" }, handler: function () { return ""; } }] }); }) === "NO-THROW");
   // The keyword checks are JSON Schema 2020-12's, the dialect MCP assumes when none is declared, so a
   // schema declaring another dialect is refused rather than checked under the wrong rules.
   function dialect(d, where) {
@@ -2618,9 +2792,117 @@ async function testOptions() {
         pki.mcp.tools({ extraTools: [{ name: "kw", description: "x", handler: function () { return ""; },
           inputSchema: { type: "object", properties: { a: (function () { var o = {}; o[kw] = "#/$defs/has space"; return o; })() } } }] });
       }) === "mcp/bad-option");
-    check("OPT28b: CONTROL a " + kw + " to a JSON Pointer fragment or a relative URI is accepted",
-      withKw(kw, "#/$defs/a%20b") === "NO-THROW" && withKw(kw, "other.json#meta") === "NO-THROW" && withKw(kw, "#") === "NO-THROW");
+    if (kw === "$recursiveRef") {
+      check("OPT28b: CONTROL a $recursiveRef, which JSON Schema 2020-12 does not define, is held only to the URI-reference grammar",
+        withKw(kw, "other.json#meta") === "NO-THROW" && withKw(kw, "#") === "NO-THROW");
+    }
   });
+  // A $ref or $dynamicRef must resolve inside the schema the tool publishes, so a client that compiles
+  // it finds every target: a JSON Pointer (RFC 6901) fragment names a schema of the resource the
+  // reference sits in, a plain-name fragment names an $anchor or $dynamicAnchor declared there, and a
+  // reference to another document is refused.
+  function refSchema(kw, ref, extra) {
+    var s = { type: "object", properties: { p: {} } };
+    s.properties.p[kw] = ref;
+    var ks = Object.keys(extra || {});
+    for (var x = 0; x < ks.length; x++) s[ks[x]] = extra[ks[x]];
+    return code(function () { pki.mcp.tools({ extraTools: [{ name: "rf", description: "x", inputSchema: s, handler: function () { return ""; } }] }); });
+  }
+  ["$ref", "$dynamicRef"].forEach(function (kw) {
+    check("OPT28c: a " + kw + " to a $defs entry that is absent is mcp/bad-option",
+      refSchema(kw, "#/$defs/missing") === "mcp/bad-option" &&
+      refSchema(kw, "#/$defs/missing", { $defs: { other: { type: "string" } } }) === "mcp/bad-option");
+    check("OPT28c: a " + kw + " to an anchor no subschema declares is mcp/bad-option", refSchema(kw, "#nope") === "mcp/bad-option");
+    check("OPT28c: a " + kw + " to another document is mcp/bad-option",
+      refSchema(kw, "other.json#meta") === "mcp/bad-option" && refSchema(kw, "https://example.com/s.json") === "mcp/bad-option");
+    check("OPT28c: a " + kw + " whose pointer lands on a value that is not a schema is mcp/bad-option",
+      refSchema(kw, "#/required/0", { required: ["p"] }) === "mcp/bad-option" &&
+      refSchema(kw, "#/$defs/a~2b", { $defs: { "a~b": {} } }) === "mcp/bad-option");
+    check("OPT28c: a " + kw + " whose pointer lands on an object or boolean inside an annotation, which is not a schema position, is mcp/bad-option",
+      refSchema(kw, "#/default", { default: { type: 5 } }) === "mcp/bad-option" &&
+      refSchema(kw, "#/examples/0", { examples: [true] }) === "mcp/bad-option" &&
+      refSchema(kw, "#/x-extension", { "x-extension": { type: "string" } }) === "mcp/bad-option" &&
+      refSchema(kw, "#/properties", {}) === "mcp/bad-option");
+    check("OPT28c: CONTROL a " + kw + " to a boolean schema in a schema position resolves",
+      refSchema(kw, "#/$defs/t", { $defs: { t: true } }) === "NO-THROW" &&
+      refSchema(kw, "#/$defs/u/anyOf/1", { $defs: { u: { anyOf: [{ type: "object" }, false] } } }) === "NO-THROW");
+    check("OPT28c: CONTROL a " + kw + " to the root, to a $defs entry, through percent-encoding and ~0 ~1 escapes, or to a declared anchor resolves",
+      refSchema(kw, "#") === "NO-THROW" && refSchema(kw, "") === "NO-THROW" &&
+      refSchema(kw, "#/$defs/s", { $defs: { s: { type: "string" } } }) === "NO-THROW" &&
+      refSchema(kw, "#/$defs/a%20b", { $defs: { "a b": { type: "string" } } }) === "NO-THROW" &&
+      refSchema(kw, "#/$defs/a~1b~0c", { $defs: { "a/b~c": true } }) === "NO-THROW" &&
+      refSchema(kw, "#/properties/p", {}) === "NO-THROW" &&
+      refSchema(kw, "#meta", { $defs: { m: { $anchor: "meta" } } }) === "NO-THROW" &&
+      refSchema(kw, "#meta", { $defs: { m: { $dynamicAnchor: "meta" } } }) === "NO-THROW");
+  });
+  // An embedded resource ($id below the root) is the base of the fragments under it.
+  function nested(ref) {
+    return code(function () {
+      pki.mcp.tools({ extraTools: [{ name: "nr", description: "x", handler: function () { return ""; }, inputSchema: {
+        type: "object", $defs: { top: { type: "string" } },
+        properties: { p: { $id: "https://example.com/inner", $defs: { q: { type: "string" } }, $anchor: "in",
+          properties: { r: { $ref: ref } } } } } }] });
+    });
+  }
+  // Two subschemas whose $id resolve to the same URI (RFC 3986 sec. 5.2) are two schemas under one
+  // identifier, which a compiling client refuses.
+  function idsSchema(defs, rootId) {
+    var s = { type: "object", $defs: defs };
+    if (rootId !== undefined) s.$id = rootId;
+    return code(function () { pki.mcp.tools({ extraTools: [{ name: "ids", description: "x", inputSchema: s, handler: function () { return ""; } }] }); });
+  }
+  check("OPT28f: two subschemas whose $id resolve to one URI are mcp/bad-option",
+    idsSchema({ a: { $id: "https://example.test/value" }, b: { $id: "https://example.test/value" } }) === "mcp/bad-option" &&
+    idsSchema({ a: { $id: "value" }, b: { $id: "./value" } }, "https://example.test/root") === "mcp/bad-option" &&
+    idsSchema({ a: { $id: "value" }, b: { $id: "https://example.test/value#" } }, "https://example.test/root") === "mcp/bad-option" &&
+    idsSchema({ a: { $id: "sub/../value" }, b: { $id: "value" } }) === "mcp/bad-option" &&
+    idsSchema({ a: { $id: "https://example.test/root" } }, "https://example.test/root") === "mcp/bad-option");
+  // RFC 3986 sec. 6.2.2 and 6.2.3: URIs differing only in scheme or host case, percent-encoding hex
+  // case, a percent-encoded unreserved character, a default port or an empty http path are one URI.
+  check("OPT28f: subschemas whose $id are equivalent URIs written differently are mcp/bad-option",
+    idsSchema({ a: { $id: "https://EXAMPLE.com/value" }, b: { $id: "https://example.com/value" } }) === "mcp/bad-option" &&
+    idsSchema({ a: { $id: "HTTPS://example.com/value" }, b: { $id: "https://example.com/value" } }) === "mcp/bad-option" &&
+    idsSchema({ a: { $id: "https://example.com/a%2fb" }, b: { $id: "https://example.com/a%2Fb" } }) === "mcp/bad-option" &&
+    idsSchema({ a: { $id: "https://example.com/%7Euser" }, b: { $id: "https://example.com/~user" } }) === "mcp/bad-option" &&
+    idsSchema({ a: { $id: "https://example.com:443/v" }, b: { $id: "https://example.com/v" } }) === "mcp/bad-option" &&
+    idsSchema({ a: { $id: "https://example.com:0443/v" }, b: { $id: "https://example.com/v" } }) === "mcp/bad-option" &&
+    idsSchema({ a: { $id: "http://example.com" }, b: { $id: "http://example.com/" } }) === "mcp/bad-option" &&
+    idsSchema({ a: { $id: "https://example.com/a/%2e%2e/b" }, b: { $id: "https://example.com/b" } }) === "mcp/bad-option" &&
+    idsSchema({ a: { $id: "https://example.com/a/%2E/b" }, b: { $id: "https://example.com/a/b" } }) === "mcp/bad-option");
+  check("OPT28f: CONTROL URIs that differ in path case, a reserved percent-encoding or a non-default port are distinct",
+    idsSchema({ a: { $id: "https://example.com/Value" }, b: { $id: "https://example.com/value" } }) === "NO-THROW" &&
+    idsSchema({ a: { $id: "https://example.com/a%2Fb" }, b: { $id: "https://example.com/a/b" } }) === "NO-THROW" &&
+    idsSchema({ a: { $id: "https://example.com:8443/v" }, b: { $id: "https://example.com/v" } }) === "NO-THROW");
+  check("OPT28f: CONTROL a subschema $id under a root with no $id is accepted whatever its value, since the root has none to collide with",
+    idsSchema({ a: { $id: "inputSchema" } }) === "NO-THROW" && idsSchema({ a: { $id: "" } }) === "NO-THROW");
+  check("OPT28f: CONTROL subschemas whose $id resolve to different URIs are accepted",
+    idsSchema({ a: { $id: "value" }, b: { $id: "other" } }, "https://example.test/root") === "NO-THROW" &&
+    idsSchema({ a: { $id: "https://example.test/a" }, b: { $id: "https://example.test/b" } }) === "NO-THROW" &&
+    idsSchema({ a: { $id: "value?x=1" }, b: { $id: "value?x=2" } }) === "NO-THROW");
+  // A call whose arguments carry __proto__, constructor or prototype at any depth is refused, so a
+  // schema that requires or describes such a member advertises a tool no call can satisfy.
+  function forbidden(schema) {
+    return code(function () { pki.mcp.tools({ extraTools: [{ name: "fb", description: "x", inputSchema: schema, handler: function () { return ""; } }] }); });
+  }
+  check("OPT28g: an extra tool schema requiring or describing constructor, prototype or __proto__ is mcp/bad-option",
+    forbidden({ type: "object", required: ["constructor"] }) === "mcp/bad-option" &&
+    forbidden({ type: "object", properties: { prototype: { type: "string" } } }) === "mcp/bad-option" &&
+    forbidden(JSON.parse('{"type":"object","properties":{"a":{"type":"object","required":["__proto__"]}}}')) === "mcp/bad-option" &&
+    forbidden({ type: "object", dependentRequired: { a: ["constructor"] } }) === "mcp/bad-option" &&
+    forbidden({ type: "object", dependencies: { a: ["prototype"] } }) === "mcp/bad-option");
+  check("OPT28g: CONTROL a schema naming ordinary members is accepted",
+    forbidden({ type: "object", required: ["ctor"], properties: { ctor: { type: "string" }, proto: { type: "string" } } }) === "NO-THROW");
+  check("OPT28e: two subschemas of one resource declaring the same anchor name are mcp/bad-option",
+    refSchema("$ref", "#dup", { $defs: { a: { $anchor: "dup" }, b: { $anchor: "dup" } } }) === "mcp/bad-option" &&
+    refSchema("$ref", "#dup", { $defs: { a: { $anchor: "dup" }, b: { $dynamicAnchor: "dup" } } }) === "mcp/bad-option" &&
+    refSchema("$ref", "#", { $defs: { a: { $anchor: "dup" }, b: { $anchor: "dup" } } }) === "mcp/bad-option");
+  check("OPT28e: CONTROL one subschema declaring a name as both $anchor and $dynamicAnchor, or the same name in two resources, is accepted",
+    refSchema("$ref", "#both", { $defs: { a: { $anchor: "both", $dynamicAnchor: "both" } } }) === "NO-THROW" &&
+    refSchema("$ref", "#n", { $defs: { a: { $anchor: "n" }, b: { $id: "https://example.com/b", $anchor: "n" } } }) === "NO-THROW");
+  check("OPT28d: inside an embedded resource a fragment resolves against that resource",
+    nested("#/$defs/q") === "NO-THROW" && nested("#in") === "NO-THROW" && nested("#") === "NO-THROW");
+  check("OPT28d: inside an embedded resource a fragment naming only the enclosing document's $defs is mcp/bad-option",
+    nested("#/$defs/top") === "mcp/bad-option");
   check("OPT28a: CONTROL an $id that is an absolute URI or a relative reference is accepted (" +
     goodIds.filter(function (v) { return withKw("$id", v) !== "NO-THROW"; }).map(function (v) { return JSON.stringify(v); }).join(", ") + ")",
     goodIds.every(function (v) { return withKw("$id", v) === "NO-THROW"; }));
@@ -2708,6 +2990,31 @@ async function testRoot() {
     var unknown = await s.tool(id++, "inspect", { path: "unknown.der", asn1: true });
     check("R41h: a DER file no detector recognizes is mcp/path-format-refused, even for asn1",
       isToolError(unknown, "mcp/path-format-refused"));
+    // A detector reads a structure's outer shape, so a file shaped like a certificate is admitted only
+    // once the certificate parser accepts it.
+    check("R41h2: the detector reads the empty-issuer file as a certificate, which the X.509 parser refuses",
+      pki.schema.detectFormat(fs.readFileSync(path.join(root, "empty-issuer.der"))) === "x509" &&
+      (function () { try { pki.schema.x509.parse(fs.readFileSync(path.join(root, "empty-issuer.der"))); return false; } catch (e) { return e.code === "x509/bad-issuer"; } })());
+    // A second session for these calls, so the one above stays within MCP_RATE_BURST.
+    // A recognized label on a PEM file names the structure its bytes are held to, as it does inline: a
+    // trust anchor list of one certificate is named by no detector. The label admits only a
+    // structure a path may name, and only once that structure's parser accepts the bytes.
+    var oneList = b.sequence([b.raw(f.ed.leaf)]);
+    fs.writeFileSync(path.join(root, "one-list.pem"), pki.schema.trustanchor.pemEncode(oneList));
+    fs.writeFileSync(path.join(root, "false-list.pem"), pki.schema.trustanchor.pemEncode(b.sequence([b.integer(1n)])));
+    fs.writeFileSync(path.join(root, "other.pem"), pki.schema.pem.encodeBundle([{ label: "NOTES", der: oneList }]));
+    var labeledSession = open({ root: root });
+    var listGot = await labeledSession.tool(1, "convert", { path: "one-list.pem", to: "der" });
+    var falseGot = await labeledSession.tool(2, "convert", { path: "false-list.pem", to: "der" });
+    var otherGot = await labeledSession.tool(3, "convert", { path: "other.pem", to: "der" });
+    await labeledSession.end();
+    check("R41h3: a PEM file is admitted by the parser its label names (" + [listGot, falseGot, otherGot].map(function (r) { return textOf(r).slice(0, 60); }).join(" | ") + ")",
+      listGot.result.isError !== true && listGot.result.structuredContent.der === b64(oneList) &&
+      isToolError(falseGot, "mcp/path-format-refused") && isToolError(otherGot, "mcp/path-format-refused"));
+    var shapedSession = open({ root: root });
+    var shaped = await shapedSession.tool(1, "inspect", { path: "empty-issuer.der", asn1: true });
+    check("R41h2: a file shaped like a certificate that the certificate parser refuses is mcp/path-format-refused, even for asn1 (" +
+      textOf(shaped).slice(0, 100) + ")", isToolError(shaped, "mcp/path-format-refused"));
     var notes = await s.tool(id++, "inspect", { path: "notes.txt", asn1: true });
     check("R41i: a text file holding no PEM block is refused and its content is not echoed",
       notes.result.isError === true && JSON.stringify(notes).indexOf("AWS_SECRET") === -1);
@@ -2719,11 +3026,17 @@ async function testRoot() {
     var badCertPem = await s.tool(id++, "convert", { path: "empty-issuer.der", to: "pem" });
     var goodCert = await s.tool(id++, "convert", { path: "cert.der", to: "der" });
     var badLint = await s.tool(id++, "lint", { path: "empty-issuer.der" });
-    check("R41af: convert by path of a certificate the X.509 parser refuses is x509/bad-issuer in either output form, " +
-      "a valid certificate still converts, and lint still reports on it (" + textOf(badCertDer) + ")",
-      isToolError(badCertDer, "x509/bad-issuer") && isToolError(badCertPem, "x509/bad-issuer") &&
+    var emptyIssuerBytes = fs.readFileSync(path.join(root, "empty-issuer.der"));
+    var badCertByDer = await shapedSession.tool(2, "convert", { der: b64(emptyIssuerBytes), to: "der" });
+    var badLintByDer = await shapedSession.tool(3, "lint", { der: b64(emptyIssuerBytes) });
+    await shapedSession.end();
+    check("R41af: a file shaped like a certificate that the X.509 parser refuses is mcp/path-format-refused by path for convert " +
+      "and lint, a valid certificate still converts by path, and given as der the same bytes are x509/bad-issuer for convert " +
+      "while lint reports on them (" + textOf(badCertDer).slice(0, 80) + ")",
+      isToolError(badCertDer, "mcp/path-format-refused") && isToolError(badCertPem, "mcp/path-format-refused") &&
+      isToolError(badLint, "mcp/path-format-refused") &&
       goodCert.result.isError === undefined && goodCert.result.structuredContent.der === b64(f.ed.leaf) &&
-      badLint.result.isError !== true);
+      isToolError(badCertByDer, "x509/bad-issuer") && badLintByDer.result.isError !== true);
     var both =await s.tool(id++, "inspect", { path: "cert.pem", der: b64(f.ed.leaf) });
     var empty = await s.tool(id++, "inspect", { path: "" });
     var num = await s.tool(id++, "inspect", { path: 5 });
@@ -2943,7 +3256,7 @@ async function testRoot() {
       check("R41ad: a directory above the root replaced by a link is mcp/path-outside-root (" + textOf(ancestorSwapped) + ")",
         isToolError(ancestorSwapped, "mcp/path-outside-root") && textOf(ancestorSwapped).indexOf("root directory was replaced") !== -1);
       var afterRootSwap = await s.tool(id++, "parse_certificate", { path: "cert.pem" });
-      check("R41ae: CONTROL the restored root is read again", afterRootSwap.result.isError === undefined);
+      check("R41ae: CONTROL the restored root is read again (" + textOf(afterRootSwap).slice(0, 200) + ")", afterRootSwap.result.isError === undefined);
     } else {
       helpers.skip("R41ac: this platform did not let the test create a directory link");
     }
@@ -3081,6 +3394,17 @@ async function testEdges() {
   var dupListen = await s.response("L");
   check("E7: a second subscriptions/listen with an open id is -32600", dupListen.error.code === -32600);
   check("E8: an unsolicited response with no id is logged", s.logs.some(function (l) { return l === "ignored a response the server did not ask for"; }));
+  // JSON-RPC 2.0 answers requests alone. A response is ignored whatever its id is, null included, which
+  // is the id this server writes when it cannot read a request's: two servers joined would otherwise
+  // answer each other's errors without end.
+  var r8 = open();
+  [null, 1.5, true, {}, "x".repeat(5000)].forEach(function (rid) {
+    r8.send({ jsonrpc: "2.0", id: rid, error: { code: 1, message: "x" } });
+    r8.send({ jsonrpc: "2.0", id: rid, result: {} });
+  });
+  await r8.end();
+  check("E8b: a response whose id is null or not a request id is ignored and logged (" + r8.lines.length + " replies, " + r8.logs.length + " logs)",
+    r8.lines.length === 0 && r8.logs.filter(function (l) { return l === "ignored a response the server did not ask for"; }).length === 10);
   await s.end();
 
   var quiet = open({ log: null });
@@ -3103,6 +3427,106 @@ async function testEdges() {
   text.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover", params: modern() }) + "\n");
   await ts.closed;
   check("E11: an input stream delivering text is read", JSON.parse(got.split("\n")[0]).result.resultType === "complete");
+
+  // A stream decoding its input as UTF-8 replaces each invalid byte with U+FFFD, so a text chunk cannot
+  // show whether a U+FFFD was sent or stood in for bytes that were not UTF-8. A line carrying one, or a
+  // lone surrogate, read from text is refused as not strict JSON, as the invalid bytes are.
+  async function textLine(bytes) {
+    var tin = new stream.PassThrough();
+    tin.setEncoding("utf8");
+    var tout = new stream.PassThrough(), tgot = "";
+    tout.on("data", function (c) { tgot += c.toString("utf8"); });
+    var tsess = pki.mcp.serve({ input: tin, output: tout });
+    tin.end(bytes);
+    await tsess.closed;
+    return JSON.parse(tgot.split("\n")[0]);
+  }
+  var discoverWith = function (idText) {
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + idText + ",\"method\":\"server/discover\",\"params\":" + JSON.stringify(modern()) + "}";
+  };
+  var invalidUtf8 = Buffer.concat([Buffer.from("{\"jsonrpc\":\"2.0\",\"id\":\"a"), Buffer.from([0xff]),
+    Buffer.from("\",\"method\":\"server/discover\",\"params\":" + JSON.stringify(modern()) + "}\n")]);
+  var viaText = await textLine(invalidUtf8);
+  check("E11b: a line holding a byte that is not UTF-8, read through a text-decoding stream, is -32700 (" +
+    JSON.stringify(viaText).slice(0, 120) + ")", viaText.error && viaText.error.code === -32700);
+  var sentReplacement = await textLine(Buffer.from(discoverWith("\"a" + String.fromCharCode(0xfffd) + "\"") + "\n", "utf8"));
+  check("E11b: a U+FFFD read from text is refused the same way", sentReplacement.error && sentReplacement.error.code === -32700);
+  // A supplementary character split across two text chunks, its high surrogate ending one and its low
+  // surrogate starting the next, is one character.
+  var splitIn = new stream.PassThrough({ objectMode: true }), splitOut = new stream.PassThrough(), splitGot = "";
+  splitOut.on("data", function (c) { splitGot += c.toString("utf8"); });
+  var splitSession = pki.mcp.serve({ input: splitIn, output: splitOut });
+  var smiley = String.fromCharCode(0xd83d, 0xde00);
+  var splitLine = discoverWith(JSON.stringify("x" + smiley)) + "\n";
+  var cut = splitLine.indexOf(smiley) + 1;
+  splitIn.write(splitLine.slice(0, cut));
+  splitIn.write(splitLine.slice(cut));
+  splitIn.end();
+  await splitSession.closed;
+  var splitReply = JSON.parse(splitGot.split("\n")[0]);
+  check("E11d: a surrogate pair split across two text chunks is read as one character (" + JSON.stringify(splitReply).slice(0, 100) + ")",
+    splitReply.result !== undefined && splitReply.id === "x" + smiley);
+  var plainText = await textLine(Buffer.from(discoverWith("\"a\"") + "\n", "utf8"));
+  check("E11b: CONTROL the same line with an ordinary id read from text is answered", plainText.result && plainText.id === "a");
+  // A text chunk of two million U+FFFD and a newline is one line of 2,000,000 bytes once each is read
+  // as 0xFF: within the line limit, and refused as not strict JSON.
+  var bulk = new Array(2000001).join(String.fromCharCode(0xfffd)) + "\n";
+  var bulkIn = new stream.PassThrough(), bulkOut = new stream.PassThrough(), bulkGot = "";
+  bulkIn.setEncoding("utf8");
+  bulkOut.on("data", function (c) { bulkGot += c.toString("utf8"); });
+  var bulkSession = pki.mcp.serve({ input: bulkIn, output: bulkOut });
+  bulkIn.end(bulk);
+  await bulkSession.closed;
+  var bulkReply = JSON.parse(bulkGot.split("\n")[0]);
+  check("E11c: a text line of two million U+FFFD is refused with -32700 (" + JSON.stringify(bulkReply).slice(0, 100) + ")",
+    bulkReply.error && bulkReply.error.code === -32700);
+
+  // MCP 2025-06-18 requires an id on every error response, and JSON-RPC 2.0 gives a request whose id
+  // cannot be read `id: null`; a 2025-11-25 session omits it.
+  async function idlessAfter(version) {
+    var ls = open();
+    await ls.rpc(0, "initialize", { protocolVersion: version, capabilities: {}, clientInfo: { name: "t", version: "1" } });
+    ls.input.write("{not json\n");
+    var m = await waitUntil(function () {
+      return ls.messages().filter(function (x) { return x.error && x.error.code === -32700; })[0];
+    }, { label: "the parse error", timeoutMs: 10000 });
+    await ls.end();
+    return m;
+  }
+  var err0618 = await idlessAfter("2025-06-18");
+  check("E12: after initialize at 2025-06-18 a parse error carries id: null (" + JSON.stringify(err0618) + ")",
+    Object.prototype.hasOwnProperty.call(err0618, "id") && err0618.id === null);
+  var err1125 = await idlessAfter("2025-11-25");
+  check("E12: after initialize at 2025-11-25 a parse error carries no id", !Object.prototype.hasOwnProperty.call(err1125, "id"));
+  // Before a session names its revision the client may be a 2025-06-18 one, so the id is written.
+  var fresh = open();
+  fresh.input.write("{not json\n");
+  var errFresh = await waitUntil(function () {
+    return fresh.messages().filter(function (x) { return x.error && x.error.code === -32700; })[0];
+  }, { label: "the first parse error", timeoutMs: 10000 });
+  await fresh.end();
+  check("E12: a parse error before any revision is named carries id: null (" + JSON.stringify(errFresh).slice(0, 80) + ")",
+    Object.prototype.hasOwnProperty.call(errFresh, "id") && errFresh.id === null);
+  var afterModern = open();
+  await afterModern.rpc(1, "server/discover", modern());
+  afterModern.input.write("{not json\n");
+  var errModern = await waitUntil(function () {
+    return afterModern.messages().filter(function (x) { return x.error && x.error.code === -32700; })[0];
+  }, { label: "the parse error after a 2026-07-28 request", timeoutMs: 10000 });
+  await afterModern.end();
+  check("E12: after a 2026-07-28 request a parse error carries no id", !Object.prototype.hasOwnProperty.call(errModern, "id"));
+  // A session initialized at 2025-06-18 keeps that revision's error shape after it also serves a
+  // 2026-07-28 request.
+  var mixed = open();
+  await mixed.rpc(0, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+  await mixed.rpc(1, "server/discover", modern());
+  mixed.input.write("{not json\n");
+  var errMixed = await waitUntil(function () {
+    return mixed.messages().filter(function (x) { return x.error && x.error.code === -32700; })[0];
+  }, { label: "the parse error in a mixed session", timeoutMs: 10000 });
+  await mixed.end();
+  check("E12: a session initialized at 2025-06-18 still writes id: null after a 2026-07-28 request (" + JSON.stringify(errMixed).slice(0, 60) + ")",
+    Object.prototype.hasOwnProperty.call(errMixed, "id") && errMixed.id === null);
 
   var objIn = new stream.PassThrough({ objectMode: true });
   var objOut = new stream.PassThrough();
@@ -3781,15 +4205,28 @@ function startOutputStallProbes() {
       });
     });
   }
+  /** Ends a probe's stdin once `ready` observes the child at the point the probe needs, polling, and
+   *  with a watchdog so a probe that never gets there still ends; `holder.at` records the end. */
+  function endWhen(child, holder, ready) {
+    waitUntil(ready, { timeoutMs: 10000, label: "the probe's child to be ready" }).then(end, end);
+    function end() { holder.at = Math.round(monotonicNow()); child.stdin.end(); }
+  }
   // The shipped binary: a client sends requests, never reads stdout, and closes stdin. This runs on
   // every platform, including Windows, where Node's own process.stdout writes to a pipe synchronously.
+  // stdin is closed once the child has stopped reading it: its output is full and input is held, so
+  // the bytes written stay in this side's buffer.
   var binEnded = { at: null };
   var bin = childProcess.spawn(process.execPath, [BIN, "mcp"], { stdio: ["pipe", "pipe", "pipe"] });
   var text = JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: LEGACY_INIT }) + "\n";
   for (var i = 1; i <= 2000; i++) text += JSON.stringify({ jsonrpc: "2.0", id: i, method: "tools/list" }) + "\n";
   bin.stdin.on("error", function () {});
   bin.stdin.write(text);
-  setTimeout(function () { binEnded.at = Math.round(monotonicNow()); bin.stdin.end(); }, 1500);
+  var binHeldSince = null;
+  endWhen(bin, binEnded, function () {
+    if (bin.stdin.writableLength === 0) { binHeldSince = null; return false; }
+    if (binHeldSince === null) binHeldSince = monotonicNow();
+    return monotonicNow() - binHeldSince >= 500;
+  });
   var binDone = collect(bin, false);
   // The shipped binary: a client reads stdout and never reads stderr, sends responses the server did
   // not ask for (each one logged on stderr) until far more than a pipe holds, and closes stdin. The
@@ -3799,8 +4236,12 @@ function startOutputStallProbes() {
   var quietText = JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: LEGACY_INIT }) + "\n";
   for (var qi = 1; qi <= 20000; qi++) quietText += JSON.stringify({ jsonrpc: "2.0", id: "r" + qi, result: {} }) + "\n";
   quiet.stdin.on("error", function () {});
-  quiet.stdin.write(quietText);
-  setTimeout(function () { quietEnded.at = Math.round(monotonicNow()); quiet.stdin.end(); }, 1500);
+  // A ping follows the responses, and stdin is closed once its answer reaches stdout: the server handles
+  // the lines in order, so every one of the 20000 has been logged by then.
+  quiet.stdin.write(quietText + JSON.stringify({ jsonrpc: "2.0", id: "quiet-sentinel", method: "ping" }) + "\n");
+  var quietSeen = "";
+  quiet.stdout.on("data", function (c) { if (quietSeen.indexOf("quiet-sentinel") === -1) quietSeen += c.toString("utf8"); });
+  endWhen(quiet, quietEnded, function () { return quietSeen.indexOf("\"id\":\"quiet-sentinel\"") !== -1; });
   var quietDone = collect(quiet, true, true);
   // The shipped binary: a client sends the same 20000 unsolicited responses, does not read stderr
   // while they are logged, and then reads stderr with stdin still open. The binary writes the count of
@@ -3927,14 +4368,12 @@ async function checkOutputStallProbes(p) {
   /** The binary drops a log line logged while 64 KiB of earlier lines wait to be written, and reports
    *  the count. The note names that condition and not the client, because a burst logged in one turn
    *  of the event loop reaches the cap whether or not the client reads stderr. stderr is read only
-   *  after the exit here. On Windows restore() turns blocking back on and the count reaches the pipe
-   *  before the exit; on POSIX the lines still held in memory at process.exit are not written, so SD8
-   *  checks the count on every platform with stderr read while the session is open. */
+   *  after the exit here, and lines still held in memory at process.exit are not written, so this
+   *  checks the exit alone. SD8 checks the count, with stderr read while the session is open. */
   check("SD7: the binary whose client never reads stderr while 20000 lines are logged, then closes stdin, exits 0 (" +
     quietAfter + " ms after stdin closed, exit " + quiet.code + ", " + quiet.stderr.length + " stderr bytes, tail " +
     JSON.stringify(quiet.stderr.slice(-160)) + ")",
-    quiet.code === 0 && quietAfter <= late &&
-    (process.platform !== "win32" || quiet.stderr.indexOf(DROP_NOTE) !== -1));
+    quiet.code === 0 && quietAfter <= late);
   var reader = await p.reader;
   var cap = pki.C.BYTES.kib(64);
   /** 20000 logged lines are about 1.4 MB. A writer that queues every line the pipe has not taken writes
@@ -4542,7 +4981,276 @@ var GROUPS = [testHandshake, testModernEra, testEnvelope, testLineCap, testTools
   testResourceAndSafety, testCancelReleasesSlot, testWallClockSteps, testBackpressureAndClose, testPrematureStreamClose, testReusedOutput, testOptions, testRoot, testSpawned, testEdges, testShutdownAndBookkeeping, testSubscriptionLimits,
   testShutdownAbandonsHeldWrites, testRequestIdReuse, testVersionAdvertisement, testInexactIds, testEraValidation,
   testFilterAndCancellation, testUnterminatedTail, testPreEndedStreams, testOneByteChunks, testOutputFinishWithoutClose, testLargeChunkBacklog, testReadFailure, testFetchChainKeyScan, testPausedInput, testInputThatDoesNotFlow,
-  testNodeBudget, testCloseReleasesInput, testDestroyedStreamsAndSharedInput, testReentrantHandlers];
+  testNodeBudget, testCloseReleasesInput, testDestroyedStreamsAndSharedInput, testReentrantHandlers, testStderrClosed,
+  testCallDeadline];
+
+// A tool call that has not settled callTimeoutMs after it started is answered with mcp/timeout, its
+// handler's signal is aborted, and it keeps its place for MCP_CANCEL_GRACE_MS before it is abandoned,
+// so handlers that never settle do not hold every place while the client stays connected.
+async function testCallDeadline() {
+  var LIM = pki.C.LIMITS;
+  var signals = [];
+  var tools = [
+    { name: "never", description: "never settles", inputSchema: { type: "object" },
+      handler: function (a, context) { signals.push(context.signal); return new Promise(function () {}); } },
+    { name: "quick", description: "answers at once", inputSchema: { type: "object" }, handler: function () { return "ok"; } },
+  ];
+  var s = open({ extraTools: tools, callTimeoutMs: 200 });
+  var ids = ["n0", "n1", "n2", "n3"];
+  var pending = ids.map(function (id) { return s.tool(id, "never", {}); });
+  var results = await Promise.all(pending);
+  check("TO1: each call that does not settle within callTimeoutMs is answered with mcp/timeout (" +
+    results.map(textOf).join(" | ").slice(0, 200) + ")", results.every(function (r) { return isToolError(r, "mcp/timeout"); }));
+  check("TO2: the timed-out calls' signals are aborted", signals.length === 4 && signals.every(function (x) { return x.aborted === true; }));
+  await waitUntil(function () {
+    return s.logs.filter(function (l) { return l.indexOf("tool never had not finished") !== -1; }).length === 4;
+  }, { timeoutMs: LIM.MCP_CANCEL_GRACE_MS + 10000, label: "the four timed-out calls to be abandoned" });
+  var after = await s.tool("q0", "quick", {});
+  check("TO3: after the grace period the timed-out calls release their places and a new call is answered (" + textOf(after) + ")",
+    after.result.isError === undefined && textOf(after) === "ok");
+  await s.end();
+
+  // A synchronous handler that runs past the deadline returns before the deadline timer can run; the
+  // call is still answered with mcp/timeout.
+  var spinSignal = null;
+  var slow = open({ callTimeoutMs: 1, extraTools: [{ name: "spin", description: "runs 30 ms", inputSchema: { type: "object" },
+    handler: function (a, context) {
+      spinSignal = context.signal;
+      var until = monotonicNow() + 30; while (monotonicNow() < until) { /* spin */ } return "late";
+    } }] });
+  var spun = await slow.tool("sp", "spin", {});
+  check("TO5: a synchronous handler that returns after callTimeoutMs is answered with mcp/timeout (" + textOf(spun) + ")",
+    isToolError(spun, "mcp/timeout"));
+  check("TO5: and its signal is aborted", spinSignal !== null && spinSignal.aborted === true);
+  await slow.end();
+
+  // A timed-out call has been answered, so its id is free at once (MCP permits reusing an id after its
+  // response); the unfinished handler still counts against MCP_MAX_IN_FLIGHT until it is abandoned.
+  var reuse = open({ callTimeoutMs: 100, extraTools: tools });
+  var timedOut = await reuse.tool("same", "never", {});
+  reuse.send({ jsonrpc: "2.0", id: "same", method: "tools/call", params: modern({ name: "quick", arguments: {} }) });
+  var sameAnswers = await waitUntil(function () {
+    var got = reuse.messages().filter(function (m) { return m.id === "same"; });
+    return got.length >= 2 ? got : null;
+  }, { timeoutMs: 10000, label: "the second response for the reused id" });
+  var again = sameAnswers[1];
+  check("TO7: after mcp/timeout the same id is accepted for a new call (" + textOf(timedOut) + " | " + JSON.stringify(again).slice(0, 160) + ")",
+    isToolError(timedOut, "mcp/timeout") && again.result && again.result.isError === undefined && textOf(again) === "ok");
+  await reuse.end();
+
+  // A client that sends its next request from inside the output's write, as soon as it reads the
+  // timeout, may already reuse the id.
+  var handlers = {};
+  var syncInput = { on: function (e, f) { handlers[e] = f; }, removeListener: function () {}, pause: function () {}, resume: function () {} };
+  var written = [];
+  var resent = false;
+  var syncOutput = { on: function () {}, once: function () {}, removeListener: function () {},
+    write: function (text, done) {
+      var msg = JSON.parse(String(text));
+      written.push(msg);
+      if (!resent && msg.id === "sync" && msg.result && msg.result.isError) {
+        resent = true;
+        handlers.data(Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: "sync", method: "tools/call",
+          params: modern({ name: "quick", arguments: {} }) }) + "\n"));
+      }
+      if (typeof done === "function") done();
+      return true;
+    } };
+  var syncSession = pki.mcp.serve({ input: syncInput, output: syncOutput, callTimeoutMs: 100, extraTools: tools });
+  handlers.data(Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: "sync", method: "tools/call", params: modern({ name: "never", arguments: {} }) }) + "\n"));
+  var syncAnswers = await waitUntil(function () {
+    var got = written.filter(function (m) { return m.id === "sync"; });
+    return got.length >= 2 ? got : null;
+  }, { timeoutMs: 10000, label: "both responses for the id reused from the write" });
+  check("TO8: an id reused from inside the write of its timeout response is accepted (" + JSON.stringify(syncAnswers[1]).slice(0, 160) + ")",
+    isToolError(syncAnswers[0], "mcp/timeout") && syncAnswers[1].result && syncAnswers[1].result.isError === undefined &&
+    textOf(syncAnswers[1]) === "ok");
+  handlers.end();
+  await syncSession.closed;
+
+  // A handler's abort listener that sends the next request under the same id, at the moment the
+  // signal aborts, sees that request answered after the timeout response, never before it.
+  var h2 = {};
+  var in2 = { on: function (e, f) { h2[e] = f; }, removeListener: function () {}, pause: function () {}, resume: function () {} };
+  var out2 = [];
+  var o2 = { on: function () {}, once: function () {}, removeListener: function () {},
+    write: function (text, done) { out2.push(JSON.parse(String(text))); if (typeof done === "function") done(); return true; } };
+  var resubmitted = false;
+  var abortTools = [
+    { name: "never2", description: "never settles; resubmits on abort", inputSchema: { type: "object" },
+      handler: function (a, context) {
+        context.signal.addEventListener("abort", function () {
+          if (resubmitted) return;
+          resubmitted = true;
+          h2.data(Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: "abort", method: "tools/call",
+            params: modern({ name: "quick", arguments: {} }) }) + "\n"));
+        });
+        return new Promise(function () {});
+      } },
+    tools[1],
+  ];
+  var s2s = pki.mcp.serve({ input: in2, output: o2, callTimeoutMs: 100, extraTools: abortTools });
+  h2.data(Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: "abort", method: "tools/call", params: modern({ name: "never2", arguments: {} }) }) + "\n"));
+  var abortAnswers = await waitUntil(function () {
+    var got = out2.filter(function (m) { return m.id === "abort"; });
+    return got.length >= 2 ? got : null;
+  }, { timeoutMs: 10000, label: "both responses for the id reused from the abort listener" });
+  check("TO9: the timeout response precedes the answer to the request an abort listener sent under the same id (" +
+    JSON.stringify(abortAnswers.map(function (m) { return isToolError(m, "mcp/timeout") ? "timeout" : textOf(m); })) + ")",
+    isToolError(abortAnswers[0], "mcp/timeout") && textOf(abortAnswers[1]) === "ok");
+  h2.end();
+  await s2s.closed;
+
+  // A call canceled by the client and abandoned after the grace period leaves no deadline timer behind:
+  // once the session has closed, the process exits without waiting for callTimeoutMs.
+  var script = [
+    "var pki = require(" + JSON.stringify(path.join(__dirname, "..", "..", "index.js")) + ");",
+    "var stream = require('node:stream');",
+    "var input = new stream.PassThrough(), output = new stream.PassThrough();",
+    "output.resume();",
+    "function send(o) { input.write(JSON.stringify(o) + '\\n'); }",
+    // The input ends only once the server logs that the canceled call was abandoned.
+    "function onLog(line) {",
+    "  if (line.indexOf('its place is released') === -1) return;",
+    "  process.stdout.write('abandoned\\n');",
+    "  setImmediate(function () { input.end(); s.closed.then(function () { process.stdout.write('closed\\n'); }); });",
+    "}",
+    "var s = pki.mcp.serve({ input: input, output: output, log: onLog, callTimeoutMs: 600000, extraTools: [{ name: 'never',",
+    "  description: 'x', inputSchema: { type: 'object' }, handler: function () {",
+    "    setImmediate(send, { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } });",
+    "    return new Promise(function () {});",
+    "  } }] });",
+    "send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: " + JSON.stringify(LEGACY_INIT) + " });",
+    "send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'never', arguments: {} } });",
+  ].join("\n");
+  var child = childProcess.spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+  var childOut = "", childExit = { code: null, at: null }, closedAt = null;
+  child.stdout.on("data", function (c) {
+    childOut += c.toString("utf8");
+    if (closedAt === null && childOut.indexOf("closed") !== -1) closedAt = monotonicNow();
+  });
+  child.on("exit", function (c) { childExit.code = c; childExit.at = monotonicNow(); });
+  var exitedSoon = true;
+  try {
+    await waitUntil(function () { return childExit.code !== null; }, { timeoutMs: LIM.MCP_CANCEL_GRACE_MS + 15000, label: "the process to exit" });
+  } catch (_e) { exitedSoon = false; child.kill(); }
+  check("TO6: after a canceled call is abandoned and the session closes, the process exits without waiting for callTimeoutMs (" +
+    (closedAt !== null && childExit.at !== null ? Math.round(childExit.at - closedAt) + " ms" : "did not exit") + ")",
+    exitedSoon && childOut.indexOf("abandoned") !== -1 && closedAt !== null && childExit.code === 0);
+
+  function code(fn) { try { fn(); return "NO-THROW"; } catch (e) { return e.code; } }
+  check("TO4: callTimeoutMs that is not a positive integer of at most an hour is mcp/bad-option",
+    [0, -1, 1.5, "100", LIM.MCP_CALL_TIMEOUT_MS_MAX + 1].every(function (v) {
+      return code(function () { pki.mcp.serve({ input: new stream.PassThrough(), output: new stream.PassThrough(), callTimeoutMs: v }); }) === "mcp/bad-option";
+    }));
+}
+
+// The shipped binary: a client closes its end of stderr and keeps stdin and stdout open. A log line
+// written after that (an unsolicited response is logged) stops the logging and leaves the session
+// answering on stdout.
+async function testStderrClosed() {
+  var child = childProcess.spawn(process.execPath, [BIN, "mcp"], { stdio: ["pipe", "pipe", "pipe"] });
+  child.stdin.on("error", function () {});
+  var out = "", exited = { code: null };
+  child.stdout.on("data", function (c) { out += c.toString("utf8"); });
+  child.on("exit", function (code) { exited.code = code; });
+  child.stderr.destroy();
+  function send(o) { child.stdin.write(JSON.stringify(o) + "\n"); }
+  send({ jsonrpc: "2.0", id: 0, method: "initialize", params: LEGACY_INIT });
+  await helpers.waitUntil(function () { return out.indexOf("\"id\":0") !== -1; }, { timeoutMs: 20000, label: "initialize answered" });
+  for (var i = 0; i < 50; i++) send({ jsonrpc: "2.0", id: "unasked-" + i, result: {} });
+  await helpers.passiveObserve(500, "log writes to the closed stderr fail");
+  send({ jsonrpc: "2.0", id: "after", method: "ping" });
+  var answered;
+  try {
+    await helpers.waitUntil(function () { return out.indexOf("\"id\":\"after\"") !== -1 || exited.code !== null; },
+      { timeoutMs: 20000, label: "ping after stderr closed" });
+    answered = out.indexOf("\"id\":\"after\"") !== -1;
+  } finally {
+    child.stdin.end();
+  }
+  check("SE1: with stderr closed, a logged line does not end the session, and a later ping is answered (exit " +
+    exited.code + ")", answered === true);
+  await helpers.waitUntil(function () { return exited.code !== null; }, { timeoutMs: 20000, label: "exit after stdin closed" });
+  check("SE1: the session then ends with status 0 when stdin closes (" + exited.code + ")", exited.code === 0);
+
+  // A client that never reads stderr fills it with logged lines, then closes stdout and keeps stdin
+  // open. The stdout failure ends the process with status 1; reporting it does not wait on the full
+  // stderr pipe.
+  var full = childProcess.spawn(process.execPath, [BIN, "mcp"], { stdio: ["pipe", "pipe", "pipe"] });
+  full.stdin.on("error", function () {});
+  full.stderr.pause();
+  var fullOut = "", fullExit = { code: null };
+  full.stdout.on("data", function (c) { fullOut += c.toString("utf8"); });
+  full.on("exit", function (c) { fullExit.code = c; });
+  var lines = JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: LEGACY_INIT }) + "\n";
+  for (var q = 1; q <= 20000; q++) lines += JSON.stringify({ jsonrpc: "2.0", id: "r" + q, result: {} }) + "\n";
+  full.stdin.write(lines + JSON.stringify({ jsonrpc: "2.0", id: "sentinel", method: "ping" }) + "\n");
+  await helpers.waitUntil(function () { return fullOut.indexOf("\"id\":\"sentinel\"") !== -1; }, { timeoutMs: 60000, label: "the ping after the logged lines" });
+  full.stdout.destroy();
+  for (var p = 0; p < 50; p++) full.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: "p" + p, method: "ping" }) + "\n");
+  var exitedInTime = true;
+  try { await helpers.waitUntil(function () { return fullExit.code !== null; }, { timeoutMs: 20000, label: "exit after stdout failed" }); }
+  catch (_e) { exitedInTime = false; }
+  if (!exitedInTime) full.kill();
+  full.stdin.end();
+  check("SE2: with stderr full and unread, a stdout failure ends the process with status 1 (" + fullExit.code + ")",
+    exitedInTime && fullExit.code === 1);
+
+  // A stdin that cannot be read, here a descriptor opened for writing only, is a failure and not the
+  // end of the input: the binary logs it and exits with status 1.
+  var woPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pki-mcp-stdin-")), "write-only");
+  var woFd = fs.openSync(woPath, "w");
+  var unread;
+  try { unread = childProcess.spawnSync(process.execPath, [BIN, "mcp"], { stdio: [woFd, "pipe", "pipe"], timeout: 30000 }); }
+  finally { fs.closeSync(woFd); fs.rmSync(path.dirname(woPath), { recursive: true, force: true }); }
+  check("SI1: a stdin that fails to read ends the process with status 1 and one logged reason (" + unread.status + ", " +
+    String(unread.stderr).slice(0, 160) + ")", unread.status === 1 && /the input stream failed/.test(String(unread.stderr)));
+
+  // `closed` tells a failed input from one that ended.
+  async function closedWith(drive) {
+    var inp = new stream.PassThrough(), outp = new stream.PassThrough();
+    outp.resume();
+    var sess = pki.mcp.serve({ input: inp, output: outp });
+    drive(inp, sess);
+    return sess.closed;
+  }
+  var ended = await closedWith(function (i) { i.end(); });
+  var asked = await closedWith(function (i, sess) { sess.close(); });
+  var failed = await closedWith(function (i) { i.destroy(new Error("read failed")); });
+  check("SI2: closed resolves inputFailed false for an ended input and for close(), and true for an input that failed (" +
+    JSON.stringify([ended, asked, failed]) + ")",
+    ended.inputFailed === false && asked.inputFailed === false && failed.inputFailed === true);
+  // A byte chunk whose memory is shared or detached cannot be read. The session ends as a failed input,
+  // and nothing is thrown to the code that emitted the chunk.
+  var gone = [new Uint8Array(new ArrayBuffer(8)), Buffer.from(new ArrayBuffer(8))];
+  gone.forEach(function (g) { structuredClone(g.buffer, { transfer: [g.buffer] }); });
+  var unreadable = gone.concat([new Uint8Array(new SharedArrayBuffer(8)), Buffer.from(new SharedArrayBuffer(8))]);
+  var outcomes = [];
+  for (var un = 0; un < unreadable.length; un++) {
+    var src = new (require("node:events"))();
+    src.pause = src.resume = function () { return src; };
+    var unOut = new stream.PassThrough(), unLogs = [], threw = null;
+    unOut.resume();
+    var unSess = pki.mcp.serve({ input: src, output: unOut, log: function (l) { unLogs.push(l); } });
+    try { src.emit("data", unreadable[un]); } catch (e) { threw = e; }
+    src.emit("end");
+    var unEnd = await unSess.closed;
+    outcomes.push(threw === null && unEnd.inputFailed === true && src.listenerCount("data") === 0 &&
+      unLogs.length === 1 && unLogs[0].indexOf("mcp/bad-input") !== -1);
+  }
+  check("SI4: a detached or shared-memory chunk ends the session with inputFailed and throws nothing (" + outcomes.join(", ") + ")",
+    outcomes.every(function (o) { return o === true; }));
+  var early = new stream.PassThrough();
+  early.on("error", function () {});
+  early.destroy(new Error("failed before serve"));
+  await new Promise(function (resolve) { setImmediate(resolve); });
+  var earlyOut = new stream.PassThrough();
+  earlyOut.resume();
+  var earlyEnd = await pki.mcp.serve({ input: early, output: earlyOut }).closed;
+  check("SI3: an input that had failed before serve attached to it is a failed input (" + JSON.stringify(earlyEnd) + ")",
+    earlyEnd.inputFailed === true);
+}
 
 async function run() {
   var stallProbes = startOutputStallProbes();

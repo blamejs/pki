@@ -83,6 +83,42 @@ async function testConfigGates() {
   check("3d nor when the transport was built with no tls defaults (" + pollutedDefaults + ")",
     pollutedDefaults === "transport/no-trust-anchors");
   check("4 a sub-floor minVersion is refused", (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [gateAnchor], minVersion: "TLSv1.1" } }))) === "transport/bad-input");
+  // OpenSSL reads a trust-store PEM block as a certificate followed by optional X509_CERT_AUX trust
+  // settings, drops a block whose trailing data it cannot read, and restricts a certificate to the
+  // purposes its settings name. An anchor carrying any bytes after its certificate is refused, as
+  // pki.trust refuses one, so the session is never verified without it or under settings unread here.
+  function trusted(der) {
+    return "-----BEGIN TRUSTED CERTIFICATE-----\n" + Buffer.from(der).toString("base64").replace(/(.{64})/g, "$1\n") +
+      "\n-----END TRUSTED CERTIFICATE-----\n";
+  }
+  var serverAuth = pki.asn1.build.sequence([pki.asn1.build.sequence([pki.asn1.build.oid("1.3.6.1.5.5.7.3.1")])]);
+  var badAux = [
+    ["an INTEGER where the trust list goes", pki.asn1.build.sequence([pki.asn1.build.integer(5n)])],
+    ["bytes that are not DER", Buffer.from([0xff, 0xff])],
+    ["a second SEQUENCE after the trust settings", Buffer.concat([serverAuth, serverAuth])],
+    ["readable trust settings naming serverAuth", serverAuth],
+  ];
+  for (var ba = 0; ba < badAux.length; ba++) {
+    var withBad = trusted(Buffer.concat([Buffer.from(gateAnchor), badAux[ba][1]]));
+    check("4b a TRUSTED CERTIFICATE anchor whose trust data is " + badAux[ba][0] + " is refused",
+      (await codeOf(t({ method: "GET", url: "https://127.0.0.1:1/x", tls: { anchors: [withBad] }, timeout: 2000 }))) === "transport/bad-input");
+  }
+  var withGood = trusted(Buffer.from(gateAnchor));
+  var goodCode = await codeOf(t({ method: "GET", url: "https://127.0.0.1:1/x", tls: { anchors: [withGood] }, timeout: 2000 }));
+  check("4b CONTROL a TRUSTED CERTIFICATE anchor with no trust settings after the certificate is accepted (" + goodCode + ")",
+    goodCode !== "transport/bad-input");
+  // The size of an anchor given as bytes is refused before it is copied, and DER is refused before it is
+  // encoded when its PEM text would be over the PEM cap.
+  var bigDer = Buffer.alloc(pki.C.LIMITS.DER_MAX_BYTES + 1, 0x30);
+  var bigText = Buffer.alloc(pki.C.LIMITS.PEM_MAX_BYTES + 1, 0x20);
+  var wideDer = Buffer.alloc(Math.floor(pki.C.LIMITS.PEM_MAX_BYTES * 3 / 4), 0x30);
+  var bigAnchors = [bigDer, bigText, wideDer], bigGot = [];
+  for (var bg = 0; bg < bigAnchors.length; bg++) {
+    try { await t({ method: "GET", url: "https://127.0.0.1:1/x", tls: { anchors: [bigAnchors[bg]] }, timeout: 2000 }); bigGot.push("NO-THROW"); }
+    catch (e) { bigGot.push(e.code + " " + (/-byte cap/.test(e.message) ? "size" : e.message.slice(0, 80))); }
+  }
+  check("4c an anchor over the size cap is refused on its size (" + bigGot.join(" | ") + ")",
+    bigGot.every(function (g) { return g === "transport/bad-input size"; }));
   check("5 a negative maxResponseBytes is refused", (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [gateAnchor] }, maxResponseBytes: -5 }))) === "transport/bad-input");
   check("6 a maxResponseBytes above the ceiling is refused (tighten-only)", (await codeOf(t({ method: "GET", url: "https://ca.example/x", tls: { anchors: [gateAnchor] }, maxResponseBytes: pki.C.LIMITS.HTTP_MAX_RESPONSE_BYTES + 1 }))) === "transport/bad-input");
   // The name a TLS handshake is opened under is read again twice after it is accepted: by the TLS
@@ -1209,6 +1245,7 @@ function startConnectProxy(opts) {
       for (var i = 1; i < lines.length; i++) { var c = lines[i].indexOf(":"); if (c !== -1) headers[lines[i].slice(0, c).trim().toLowerCase()] = lines[i].slice(c + 1).trim(); }
       seen.push({ requestLine: reqLine, headers: headers, sni: client.servername || null });
       var pa = headers["proxy-authorization"] || "";
+      if (typeof opts.onConnect === "function") opts.onConnect(reqLine);
       if (opts.rejectStatus) { client.write("HTTP/1.1 " + opts.rejectStatus + " Blocked\r\nContent-Length: 0\r\n\r\n"); client.end(); return; }
       if (opts.requireAuth === "basic" && pa !== ("Basic " + Buffer.from(opts.username + ":" + opts.password).toString("base64"))) {
         client.write('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="proxy"\r\nContent-Length: 0\r\n\r\n');
@@ -1436,6 +1473,16 @@ async function testDistrust() {
       (await t({ method: "GET", url: url, tls: { anchors: [commented] } })).status === 200);
     check("D6a2 ...and is a configured anchor for the distrust check, so an unrelated list leaves the server reachable",
       (await t({ method: "GET", url: url, tls: { anchors: [commented], distrustedKeys: [unrelated] } })).status === 200);
+    // A UTF-8 byte order mark ahead of the armor reaches TLS as the octets the file held, so the first
+    // certificate of the file is still an anchor.
+    var bom = Buffer.from([0xef, 0xbb, 0xbf]);
+    var unrelatedPem = pki.schema.x509.pemEncode((await selfSigned("other.example")).certDer, "CERTIFICATE");
+    var bomCases = [["alone", caPem], ["leading a bundle", caPem + "\n" + unrelatedPem]];
+    for (var bc = 0; bc < bomCases.length; bc++) {
+      var bomRes = await t({ method: "GET", url: url, tls: { anchors: [Buffer.concat([bom, Buffer.from(bomCases[bc][1], "latin1")])] } })
+        .then(function (r) { return r.status; }, function (e) { return e.code; });
+      check("D6a3 a PEM Buffer anchor behind a UTF-8 byte order mark, " + bomCases[bc][0] + ", is an anchor (" + bomRes + ")", bomRes === 200);
+    }
     check("D6b CONTROL peerChain returns the chain with no list",
       (await pki.transport.peerChain({ url: url }, { tls: { anchors: [caPem] } })).peerChain.length === 2);
 
@@ -1444,6 +1491,17 @@ async function testDistrust() {
       (await t({ method: "GET", url: url, tls: { anchors: [caPem] }, proxy: viaHttpProxy })).status === 200);
     check("D7b the origin inside the tunnel is refused when its chain carries a distrusted key",
       (await codeOf(t({ method: "GET", url: url, tls: { anchors: [caPem], distrustedKeys: [caKey] }, proxy: viaHttpProxy }))) === "transport/server-key-distrusted");
+    // A PEM Buffer anchor is checked before the tunnel opens and handed to TLS after it does. The
+    // transport works from its own copy, so the caller overwriting the buffer when the proxy sees
+    // CONNECT changes neither the anchor checked nor the one TLS verifies under.
+    var anchorBuf = Buffer.from(caPem, "latin1");
+    var pxMutate = await startConnectProxy({ onConnect: function () { anchorBuf.fill(0x41); } });
+    try {
+      var mutated = await t({ method: "GET", url: url, tls: { anchors: [anchorBuf] }, proxy: { url: "http://127.0.0.1:" + pxMutate.port } })
+        .then(function (r) { return r.status; }, function (e) { return e.code; });
+      check("D7c a PEM Buffer anchor overwritten by the caller once CONNECT is sent still verifies the origin (" + mutated + ")",
+        mutated === 200 && anchorBuf[0] === 0x41);
+    } finally { pxMutate.srv.close(); }
 
     var pTrust = { anchors: [proxyTls.certPem], servername: "localhost" };
     var viaHttpsProxy = { url: "https://127.0.0.1:" + spx.port, tls: pTrust };

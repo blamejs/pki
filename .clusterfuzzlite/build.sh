@@ -12,6 +12,10 @@
 #   docker build -f .clusterfuzzlite/Dockerfile -t pkijs-cflite .
 #   docker run --rm -it pkijs-cflite bash -c 'bash $SRC/build.sh'
 
+# The shebang's flags do not apply when the script is run as `bash build.sh`, so they are set here:
+# the build stops at the first failing command.
+set -eu
+
 cd "$SRC/pkijs"
 
 # The Dockerfile puts the pinned Node release at /opt/node, first on PATH.

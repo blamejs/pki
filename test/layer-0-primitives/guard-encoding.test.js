@@ -87,6 +87,22 @@ function run() {
   testAuthoringBounds();
   testDecodedIsOwnAllocation();
   testPercentEncode();
+  testUnreservedByte();
+}
+
+// RFC 3986 sec. 2.3: unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"; every other byte is not.
+function testUnreservedByte() {
+  var expected = [];
+  for (var c = 0; c < 256; c++) {
+    var alpha = (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a), digit = c >= 0x30 && c <= 0x39;
+    if (alpha || digit || c === 0x2d || c === 0x2e || c === 0x5f || c === 0x7e) expected.push(c);
+  }
+  var got = [];
+  for (var b = 0; b < 256; b++) if (encoding.isUnreservedByte(b) === true) got.push(b);
+  check("isUnreservedByte is true for exactly the 66 unreserved bytes of RFC 3986 sec. 2.3 (" + got.length + ")",
+    got.length === 66 && JSON.stringify(got) === JSON.stringify(expected));
+  check("isUnreservedByte is false for the reserved and percent characters", [0x25, 0x2f, 0x3a, 0x3f, 0x23, 0x40, 0x21, 0x20]
+    .every(function (x) { return encoding.isUnreservedByte(x) === false; }));
 }
 
 // RFC 3986 sec. 2.1 writes a percent-encoding as `%` and two hexadecimal digits, and sec. 2.3

@@ -355,7 +355,7 @@ function testRefusals() {
     ["a truncated hex escape", "CN=a\\4"],
     ["a non-hex escape pair", "CN=a\\zz"],
     ["an escape of a character with no defined meaning", "CN=a\\qb"],
-    ["an unregistered attribute OID", "1.3.6.1.4.1.99999.7=x"],
+    ["an attribute OID that is not canonical", "1.3.6.1.4.1.099999.7=x"],
     ["the same attribute twice in one RDN", "CN=a+CN=b"],
   ];
   bad.forEach(function (row) {
@@ -364,7 +364,7 @@ function testRefusals() {
   // The docstring promises exactly two codes, so no input may produce a third. A dotted type
   // that looks numeric but is not a canonical OID is the case that escaped: the registry's own
   // refusal carries an oid/ code, and a caller handling x509/bad-dn would miss it.
-  var leaky = ["2.05.4.3=x", "2.5.04.3=x", "0.0=x", "3.1.1=x", "1.2.3.=x", ".1.2=x", "2.5.4.3.=x",
+  var leaky = ["2.05.4.3=x", "2.5.04.3=x", "3.1.1=x", "1.2.3.=x", ".1.2=x", "2.5.4.3.=x",
     "99999999999999999999.1=x", "1.=x", "1=x"];
   leaky.forEach(function (s) {
     check("a malformed dotted attribute type reports x509/bad-dn, not another domain: " + s,
@@ -372,6 +372,8 @@ function testRefusals() {
   });
   check("CONTROL: a canonical dotted attribute type still resolves",
     pki.x509.parseDn("2.5.4.3=x").rdns[0][0].name === "commonName");
+  check("CONTROL: a canonical dotted attribute type the registry does not name parses as itself",
+    pki.x509.parseDn("0.0=x").rdns[0][0].type === "0.0");
 
   // A #hex value can be well-formed DER on its own and still push the assembled Name past the
   // decoder's nesting cap. That decode happens after every attribute has been accepted, so it
@@ -403,9 +405,12 @@ function testDottedOidType() {
     pki.x509.parseDn("COMMONNAME=a").dn === "CN=a");
   check("CONTROL: a descriptor that is not an attribute at all is still refused",
     code(function () { pki.x509.parseDn("NOTANATTRIBUTE=a"); }) === "x509/bad-dn");
+  // An attribute OID the registry does not name is read as itself, as pki.x509.sign writes it, so the
+  // dn string a parsed Name carries for one reads back; once registered it reads under its name.
   var DOTTED = "1.3.6.1.4.1.99999.4514";
-  check("CONTROL: an unregistered attribute OID is refused before registering it",
-    code(function () { pki.x509.parseDn(DOTTED + "=x"); }) === "x509/bad-dn");
+  var unnamed = pki.x509.parseDn(DOTTED + "=x");
+  check("an unregistered canonical attribute OID parses as itself before registering it",
+    unnamed.rdns[0][0].type === DOTTED && unnamed.dn === DOTTED + "=x");
   pki.oid.register(DOTTED, "acmeDnTestAttribute");
   check("registering the OID makes the same string parse",
     pki.x509.parseDn(DOTTED + "=x").rdns[0][0].name === "acmeDnTestAttribute");

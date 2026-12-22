@@ -2483,7 +2483,8 @@ can steer that choice, so the server treats every argument as hostile.
   so choose a root under a profile directory or set its ACL. A file over
   `C.LIMITS.MCP_MAX_LINE_BYTES`, a file holding no structure the toolkit
   recognizes, and a file holding anything other than a certificate, CRL, request,
-  OCSP, timestamp, CMS or other public structure are refused.
+  OCSP, timestamp, CMS or other public structure that the parser for that
+  structure accepts are refused.
 - **Resource use (CWE-400).** A line longer than `C.LIMITS.MCP_MAX_LINE_BYTES` is
   refused before it is parsed, and the bytes up to the next newline are
   discarded. The bytes of a line not yet ended are held in one buffer, however
@@ -2510,7 +2511,8 @@ can steer that choice, so the server treats every argument as hostile.
   with `mcp/rate-limited`. The server reads no further input while its output
   stream is full, and when the full output accepts no line for
   `C.LIMITS.MCP_OUTPUT_STALL_MS` the session ends and the lines it holds are
-  abandoned. `pki mcp` then exits. On Windows, `pki mcp` writes to a stdout
+  abandoned. `pki mcp` then exits. It exits with status 1 when reading stdin
+  fails, so a launcher can tell that from the end of the input. On Windows, `pki mcp` writes to a stdout
   pipe asynchronously, so a client that stops reading stdout does not hold the
   process in a write, and the stall time applies there too.
 - **Message parsing (CWE-1321).** Each line is parsed as strict UTF-8 JSON with

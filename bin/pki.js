@@ -85,7 +85,19 @@ function fail(msg) {
 // on disk rather than on stdout; for every other verb stdout IS the product and a failure to write it
 // is the command failing.
 var wroteToDisk = false;
+// Set by the MCP server while it runs: stderr carries only its log lines then, and a stderr that fails
+// (a client that closed its end) stops the logging instead of ending a session still served on stdin
+// and stdout.
+var _onMcpStderrLost = null;
+// Set by the MCP server while it runs: a stdout failure is reported through its bounded log writer,
+// which does not wait on a stderr pipe the client is not reading, and the process then exits.
+var _mcpLogLine = null;
 function _onOutputError(stream, e) {
+  if (stream === "stderr" && _onMcpStderrLost !== null) { _onMcpStderrLost(e); return; }
+  if (stream !== "stderr" && _mcpLogLine !== null) {
+    _mcpLogLine(stream + " could not be written (" + e.message + ")");
+    process.exit(1);
+  }
   if (stream !== "stderr") {
     try {
       process.stderr.write("pki: " + stream + " could not be written (" + e.message + ")" +
@@ -205,8 +217,8 @@ function readForLib(file) {
   // DER reading's parse failure would send the reader after a fault in the wrong structure.
   if (PEM_BLOCK_RE.test(bytes.toString("latin1"))) {
     return fail(file + " reads as both one complete DER value and a PEM block, so which was meant " +
-      "cannot be read from the bytes: run `pki convert " + file + " --to pem` to settle it as the " +
-      "DER value, or delete the bytes before its -----BEGIN line to settle it as the PEM block");
+      "cannot be read from the bytes: run `pki convert " + file + " --to pem --label LABEL` to settle it as " +
+      "the DER value, with the label of the structure it is, or delete the bytes before its -----BEGIN line to settle it as the PEM block");
   }
   return bytes;
 }
@@ -386,7 +398,7 @@ var createdFiles = [];
 // size and timestamp carry the comparison alone, which cannot distinguish a replacement that matches
 // both.
 function _claimCreated(file, fd) {
-  var rec = { path: file, size: null, mtimeMs: null, ino: null, dev: null, nlink: null };
+  var rec = { path: file, size: null, mtimeNs: null, ino: null, dev: null, nlink: null };
   _identify(rec, fd);
   createdFiles.push(rec);
   return rec;
@@ -396,17 +408,21 @@ function _claimCreated(file, fd) {
 // replaced the file in between had its replacement's size and timestamp adopted as this run's own, and
 // cleanup then deleted that replacement: the comparison meant to prevent exactly that was reading the
 // wrong file.
+// The inode and device are read with `bigint: true`: a 64-bit NTFS file ID can exceed 2^53, and two
+// such IDs read as numbers can round to the same value, which would let a replacement pass as this
+// run's file.
+var STAT_BIGINT = { bigint: true };
 function _identify(rec, fd) {
   try {
-    var st = fs.fstatSync(fd);
-    rec.ino = st.ino; rec.dev = st.dev; rec.nlink = st.nlink;
+    var st = fs.fstatSync(fd, STAT_BIGINT);
+    rec.ino = st.ino; rec.dev = st.dev; rec.nlink = Number(st.nlink);
   } catch (_e) { /* allow:swallow-unverified unstattable; the record carries no identity and is kept */ }
 }
 function _sealCreated(rec, fd) {
   try {
-    var st = fs.fstatSync(fd);
-    rec.size = st.size; rec.mtimeMs = st.mtimeMs;
-    rec.ino = st.ino; rec.dev = st.dev; rec.nlink = st.nlink;
+    var st = fs.fstatSync(fd, STAT_BIGINT);
+    rec.size = st.size; rec.mtimeNs = st.mtimeNs;
+    rec.ino = st.ino; rec.dev = st.dev; rec.nlink = Number(st.nlink);
   } catch (_e) { /* allow:swallow-unverified unstattable; the claim-time identity stands */ }
 }
 // One line about one file, on the stream that reports them. A stream that cannot be written carries no
@@ -425,8 +441,10 @@ process.on("exit", function (code) {
   if (code === 0 || wroteToDisk) return;
   for (var i = 0; i < createdFiles.length; i++) {
     var rec = createdFiles[i];
+    // One stat call, so the identity and the size, timestamp and link count compared below are all of
+    // the one file at the path at that moment.
     var now = null, statErr = null;
-    try { now = fs.statSync(rec.path); }
+    try { now = fs.statSync(rec.path, STAT_BIGINT); }
     catch (e0) { statErr = e0; }
     if (statErr !== null) {
       // Anything but ENOENT means the path could not be looked at, which is not the same as the file
@@ -445,11 +463,11 @@ process.on("exit", function (code) {
     }
     // A different inode under the same name is a different file, whatever its size and timestamp say,
     // so that comparison runs first where the platform reports one.
-    var known = rec.ino !== null && rec.ino !== 0 && now.ino !== 0;
+    var known = rec.ino !== null && rec.ino !== 0n && now.ino !== 0n;
     var leave = null;
     if (known && (now.ino !== rec.ino || now.dev !== rec.dev)) {
       leave = " was replaced since this run created it and was left in place";
-    } else if (now.nlink > 1) {
+    } else if (now.nlink > 1n) {
       // An exclusive create gives a file ONE name, so a second one was added by somebody else, and
       // unlinking this name would remove the name and leave the content. Asked of what is on disk NOW
       // rather than against the count this run recorded: recorded, a link added before the record was
@@ -457,7 +475,7 @@ process.on("exit", function (code) {
       // the unlink through while another name still held the bytes.
       leave = " has more than one link, so removing this name would leave the content, and it was " +
         "left in place";
-    } else if (rec.size !== null && (now.size !== rec.size || now.mtimeMs !== rec.mtimeMs)) {
+    } else if (rec.size !== null && (now.size !== rec.size || now.mtimeNs !== rec.mtimeNs)) {
       leave = " changed since this run created it and was left in place";
     } else if (!known && rec.size === null) {
       // No identity from the platform and no completed write: the file at this path cannot be told
@@ -900,12 +918,10 @@ function cmdFetch(args) {
 // pki convert <file> --to der|pem -- transcode between DER and PEM. The input encoding is
 // auto-detected; the bytes must be well-formed DER (we never wrap/emit garbage).
 var CONVERT_USAGE = "usage: pki convert <file> --to der|pem [--label LABEL]";
-// The structure each checked PEM label names, and the label --to pem writes for a structure when
-// none is given.
-var CONVERT_LABEL_FORMAT = { "CERTIFICATE": "x509", "X509 CRL": "crl", "CERTIFICATE REQUEST": "csr",
-  "NEW CERTIFICATE REQUEST": "csr", "CMS": "cms", "ATTRIBUTE CERTIFICATE": "attrcert" };
+// The label --to pem writes for a structure when none is given.
 var CONVERT_DEFAULT_LABEL = { x509: "CERTIFICATE", crl: "X509 CRL", csr: "CERTIFICATE REQUEST", cms: "CMS",
   attrcert: "ATTRIBUTE CERTIFICATE", "ocsp-request": "OCSP REQUEST", "ocsp-response": "OCSP RESPONSE",
+  tsp: "TIMESTAMP RESPONSE", cmp: "CMP", crmf: "CERT REQUEST MESSAGES", trustanchor: "TRUST ANCHOR LIST",
   pkcs8: "PRIVATE KEY", pkcs12: "PKCS12" };
 function cmdConvert(args) {
   var file = args._[0], to = args.to;
@@ -913,23 +929,25 @@ function cmdConvert(args) {
   if (to !== "der" && to !== "pem") fail("convert: --to must be 'der' or 'pem'");
   var input = readDer(file);
   try { pki.asn1.decode(input.der); } catch (e) { return fail("input is not well-formed DER: " + (e.code || e.message)); }
-  // A structure the toolkit recognizes is converted only once its own parser accepts it.
-  var format = pki.schema.detectFormat(input.der);
-  if (format !== null) {
-    try { pki.schema.parse(input.der); }
-    catch (e) { return fail((e.code || "convert/bad-input") + ": the " + format + " structure does not parse: " + e.message); }
-  }
-  // A label naming a certificate, CRL, request, CMS or attribute certificate structure must name
-  // the structure the bytes carry, on the input PEM and on --label.
-  var checkLabel = function (label) {
-    var claimed = Object.prototype.hasOwnProperty.call(CONVERT_LABEL_FORMAT, label) ? CONVERT_LABEL_FORMAT[label] : null;
-    if (claimed === null || claimed === format) return;
-    if (format === null) {
-      try { pki.schema[claimed].parse(input.der); }
-      catch (e) { return fail((e.code || "convert/bad-input") + ": the label " + label + " names a " + claimed + " structure, and the bytes do not parse as one: " + e.message); }
-      return;
+  // readDer settled the bytes as DER. DER that is all text up to a PEM block has two readings as a
+  // Buffer, so it goes to the library as PEM text, which has one.
+  var settled = /^[\s!-~\xef\xbb\xbf]*?-----BEGIN/.test(input.der.toString("latin1"))
+    ? pki.schema.pem.encodeBundle([{ label: "DER", der: input.der }]) : input.der;
+  // The label, on the input PEM or on --label, says what the bytes are. One naming a structure the
+  // toolkit reads is held to that structure's parser, and under any other the bytes convert as
+  // generic DER. With no label the structure is detected, and must parse as the one detected.
+  var format = null;
+  if (!input.label && !args.label) {
+    try {
+      format = pki.schema.detectFormat(settled);
+      if (format !== null) pki.schema.parse(settled);
+    } catch (e) {
+      return fail((e.code || "convert/bad-input") + ": " + (format === null ? "" : "the " + format + " structure does not parse: ") + e.message);
     }
-    fail("pem/label-structure-mismatch: the label " + label + " names a " + claimed + " structure, and the bytes carry a " + format + " structure");
+  }
+  var checkLabel = function (label) {
+    try { pki.schema.pem.checkLabel(label, settled); }
+    catch (e) { fail((e.code || "convert/bad-input") + ": the label " + label + " does not name the structure of the input: " + e.message); }
   };
   if (input.label) checkLabel(input.label);
   if (args.label) checkLabel(args.label);
@@ -938,15 +956,17 @@ function cmdConvert(args) {
     (format !== null && Object.prototype.hasOwnProperty.call(CONVERT_DEFAULT_LABEL, format) ? CONVERT_DEFAULT_LABEL[format] : null);
   if (label === null) {
     return fail(format !== null
-      ? "convert: a " + format + " structure has no standard PEM label; pass --label"
+      ? "convert: a " + format + " structure has no default PEM label; pass --label"
       : "convert: the input is not a structure pki recognizes; pass --label");
   }
   checkLabel(label);
   // The armor label must be re-readable by the library's PEM grammar (uppercase A-Z0-9 words,
   // single spaces) -- reject a lowercase/invalid label rather than emit an unparseable file.
   if (!/^[A-Z0-9]+( [A-Z0-9]+)*$/.test(label)) return fail("convert: --label must be an uppercase A-Z0-9 label with single spaces (RFC 7468)");
-  var b64 = input.der.toString("base64").replace(/(.{1,64})/g, "$1\n");
-  process.stdout.write("-----BEGIN " + label + "-----\n" + b64 + "-----END " + label + "-----\n");
+  var pemText;
+  try { pemText = pki.schema.pem.encodeBundle([{ label: label, der: input.der }]); }
+  catch (e) { return fail((e.code || "convert/bad-input") + ": " + e.message); }
+  process.stdout.write(pemText);
 }
 
 // pki verify <cert>... --anchor <cert> -- validate an ordered certification path
@@ -1080,8 +1100,15 @@ var MCP_LOG_QUEUE_BYTES = pki.C.BYTES.kib(64);
 // Where stderr is a file or a console, the writer writes through process.stderr as before and
 // restore() does nothing.
 function _mcpLog() {
+  // A write error on stderr, reported through its 'error' event or thrown by the write, stops every
+  // later log line; the session goes on over stdin and stdout.
+  var lost = false;
+  _onMcpStderrLost = function () { lost = true; };
   var plain = {
-    log: function (line) { process.stderr.write("pki mcp: " + line + "\n"); },
+    log: function (line) {
+      if (lost) return;
+      try { process.stderr.write("pki mcp: " + line + "\n"); } catch (_e) { lost = true; }
+    },
     restore: function () {},
   };
   if (process.stderr._type !== "pipe") return plain;
@@ -1101,9 +1128,9 @@ function _mcpLog() {
     if (dropped === 0) return;
     var note = Buffer.from("pki mcp: " + dropped + " log line(s) were dropped while " +
       (MCP_LOG_QUEUE_BYTES / pki.C.BYTES.kib(1)) + " KiB of earlier log output waited to be written to stderr\n", "utf8");
-    if (!room(note.length)) return;
+    if (lost || !room(note.length)) return;
     dropped = 0;
-    err.write(note, written);
+    try { err.write(note, written); } catch (_e) { lost = true; }
   }
   // Each completed write checks for a pending count. A 'drain' event cannot carry it: the cap is no
   // larger than the stream's default highWaterMark of 64 KiB, so a write seldom returns false and the
@@ -1111,10 +1138,11 @@ function _mcpLog() {
   function written(e) { if (!e) reportDropped(); }
   return {
     log: function (line) {
+      if (lost) return;
       reportDropped();
       var text = Buffer.from("pki mcp: " + line + "\n", "utf8");
       if (dropped > 0 || !room(text.length)) { dropped++; return; }
-      err.write(text, written);
+      try { err.write(text, written); } catch (_e) { lost = true; }
     },
     restore: restore,
   };
@@ -1161,7 +1189,8 @@ function cmdMcp(args) {
   var session;
   try { session = pki.mcp.serve(opts); }
   catch (e) { diagnostics.restore(); return fail((e.code || "mcp/error") + ": " + e.message); }
-  return session.closed.then(function () { process.exit(0); });
+  _mcpLogLine = diagnostics.log;
+  return session.closed.then(function (end) { process.exit(end.inputFailed ? 1 : 0); });
 }
 
 var USAGE = "usage: pki <version|oid|parse|inspect|keygen|csr|issue|fetch|lint|convert|verify|sign|mcp> [args]\n";

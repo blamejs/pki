@@ -2801,6 +2801,28 @@ async function testExtensionsArrayCappedBeforeWalk() {
   }, "x509/bad-input");
 }
 
+// A subject attribute under an OID the registry does not name is written by its canonical dotted form,
+// and the parsed certificate's `dn` string names it the same way; pki.x509.parseDn reads that string
+// back to the same Name bytes, for a UTF8String value and for a value given as #hex.
+async function testUnregisteredAttributeRoundTrip() {
+  var s = makeSigner("ec-p256");
+  var PRIV = "1.3.6.1.4.1.99999.77";
+  var rows = [["a UTF8String value", [{ commonName: "rt" }, (function () { var r = {}; r[PRIV] = "value"; return r; })()]],
+    ["a #hex PrintableString value", [{ commonName: "rt" }, (function () { var r = {}; r[PRIV] = "#130376616c"; return r; })()]]];
+  for (var i = 0; i < rows.length; i++) {
+    var der = await pki.x509.sign({ serialNumber: 77n, subject: rows[i][1], subjectPublicKey: s.spki, notBefore: NB, notAfter: NA }, { key: s.key });
+    var subject = pki.schema.x509.parse(der).subject;
+    var back = null, err = null;
+    try { back = pki.x509.parseDn(subject.dn); } catch (e) { err = e; }
+    check("UA1: pki.x509.parseDn reads back the dn of a subject with an unregistered attribute holding " + rows[i][0] +
+      " to the same Name bytes (" + subject.dn + ", " + (err ? err.code + " " + err.message : "ok") + ")",
+      back !== null && Buffer.from(back.bytes).equals(Buffer.from(subject.bytes)));
+  }
+  var noncanon;
+  try { pki.x509.parseDn("1.3.6.1.4.1.099999.77=v"); noncanon = "NO-THROW"; } catch (e) { noncanon = e.code; }
+  check("UA1: CONTROL a dotted OID that is not canonical is still refused (" + noncanon + ")", noncanon === "x509/bad-dn");
+}
+
 async function main() {
   await testExtensionsArrayCappedBeforeWalk();
   await testGeneralStringControlByteInSubjectRefused();
@@ -2847,6 +2869,7 @@ async function main() {
   await testTlsFeatureSpec();
   await testExtensionEncoder();
   await testSpecListsCappedBeforeWalk();
+  await testUnregisteredAttributeRoundTrip();
   console.log("CHECKS " + helpers.getChecks());
 }
 

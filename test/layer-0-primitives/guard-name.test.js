@@ -614,6 +614,21 @@ function run() {
   testDnsNameEqual();
   testGeneralNameEqual();
   testScannerAndCopyDoors();
+  testRdnListCap();
+}
+
+// An RDN list longer than C.LIMITS.CALLER_LIST_MAX_ENTRIES is refused on its count, before a walk over
+// its reported length: a sparse array of length 2^32-1 would otherwise be walked four billion times.
+function testRdnListCap() {
+  var cap = require("../../lib/constants").LIMITS.CALLER_LIST_MAX_ENTRIES;
+  function sparse() { var a = []; a.length = cap + 1; return a; }
+  function msgOf(fn) { try { fn(); return "NO-THROW"; } catch (e) { return (e.code || "") + " " + e.message; } }
+  var cmp = msgOf(function () { name.dnEqual(sparse(), sparse(), E, "x/bad-name", "dn"); });
+  check("dnEqual refuses an RDN list over the caller-list cap on its count (" + cmp.slice(0, 90) + ")",
+    cmp.indexOf("x/bad-name") === 0 && cmp.indexOf("a list may carry") !== -1);
+  var plain = msgOf(function () { name.copyDnRdns(sparse(), E, "x/bad-name", "rdns"); });
+  check("copyDnRdns refuses an RDN list over the caller-list cap on its count (" + plain.slice(0, 90) + ")",
+    plain.indexOf("x/bad-name") === 0 && plain.indexOf("a list may carry") !== -1);
 }
 
 // A dNSName is compared case-insensitively (RFC 4343), and only within ASCII: a value carrying a byte

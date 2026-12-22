@@ -378,6 +378,14 @@ async function run() {
   // ---- V-BUILD-10: build-only mode round-trip (the explicit GREEN oracle) ----
   var r10 = await pki.path.build(leaf, { candidates: [interA], trustAnchors: [anchorCert], time: T, validate: false });
   check("V-BUILD-10 build-only returns a path + trustAnchor without a validate result", r10.path.length === 2 && !!r10.trustAnchor && r10.result === undefined);
+  // Build-only mode validates nothing, so it does not read the verifier it would hand validation: a
+  // shared options object whose verifier's `verify` is a getter that throws still builds.
+  var lazyVerifier = {};
+  Object.defineProperty(lazyVerifier, "verify", { get: function () { throw new Error("verify was read"); } });
+  var r10v = await pki.path.build(leaf, { candidates: [interA], trustAnchors: [anchorCert], time: T, validate: false, verifier: lazyVerifier })
+    .then(function (r) { return r; }, function (e) { return e; });
+  check("V-BUILD-10c build-only mode does not read opts.verifier.verify (" + (r10v instanceof Error ? r10v.message : "built") + ")",
+    !(r10v instanceof Error) && r10v.path.length === 2);
   // A build-only result is a result a caller reads too, so it ends the prototype lookup for `then`
   // on itself. Otherwise resolving it hands an accessor the object as a receiver, which can rewrite
   // the path the caller is about to hand to validate, or answer with a different object entirely.

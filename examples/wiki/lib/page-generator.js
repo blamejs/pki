@@ -866,8 +866,9 @@ function build(opts) {
     description: SITE_DESCRIPTION,
     ldKind: "website",
     // The whole library tree, not just the README: the namespace cards below render each module's
-    // @title and @card, so editing any module's block changes what this page says.
-    source: ["README.md"].concat(Object.keys(docsByPath)),
+    // @title and @card, so editing any module's block changes what this page says. package.json gives
+    // the version and the Node floor.
+    source: ["README.md", "package.json"].concat(Object.keys(docsByPath)),
   });
 
   // ---- Overview page (rendered README) ----

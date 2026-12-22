@@ -413,7 +413,7 @@ a path.
 client starts the process and calls its tools; it is not used interactively, and
 it writes its log lines to stderr. The server exits when stdin ends, and also when
 stdout is full and accepts nothing for `C.LIMITS.MCP_OUTPUT_STALL_MS`, on
-Windows as on other platforms. To register it with Claude Code:
+Windows as on other platforms. It exits with status 1 when reading stdin fails. To register it with Claude Code:
 
 ```sh
 claude mcp add pki -- npx -y -p @blamejs/pki@0.9.14 pki mcp

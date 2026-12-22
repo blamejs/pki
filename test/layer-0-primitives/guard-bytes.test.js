@@ -513,17 +513,26 @@ async function testDeepSnapshotContract() {
   check("while real indices stay elements rather than named properties",
     Array.isArray(guardBytes.snapshotDeep(realIdx, TestError, "t/bad", "spec")) &&
     guardBytes.snapshotDeep(realIdx, TestError, "t/bad", "spec")[1] === 8);
-  // A sparse array costs what it holds. `[].length = 4e9` is one statement, and a copy that
-  // counted from zero to `length` would do four billion iterations for an array holding one
-  // element, inside a guard whose job includes bounding a caller's argument.
+  // A sparse array costs what it holds: one within the caller-list cap is copied by the indices it
+  // holds, not by its length. One whose length passes C.LIMITS.CALLER_LIST_MAX_ENTRIES is refused on
+  // that count before any index is enumerated or element read, as every caller list is.
+  var cap = pki.C.LIMITS.CALLER_LIST_MAX_ENTRIES;
   var sparse = [];
   sparse[5] = "x";
-  sparse.length = 4000000000;
+  sparse.length = cap;
   var startedAt = helpers.monotonicNow();
   var sparseCopy = guardBytes.snapshotDeep(sparse, TestError, "t/bad", "spec");
-  check("a sparse array is copied by the indices it holds, not by its length",
-    sparseCopy[5] === "x" && sparseCopy.length === 4000000000 &&
+  check("a sparse array at the caller-list cap is copied by the indices it holds, not by its length",
+    sparseCopy[5] === "x" && sparseCopy.length === cap &&
     Object.keys(sparseCopy).length === 1 && (helpers.monotonicNow() - startedAt) < 2000);
+  var huge = [], hugeReads = 0;
+  Object.defineProperty(huge, 5, { enumerable: true, configurable: true, get: function () { hugeReads++; return "x"; } });
+  huge.length = 4000000000;
+  var hugeStart = helpers.monotonicNow(), hugeCode;
+  try { guardBytes.snapshotDeep(huge, TestError, "t/bad", "spec"); hugeCode = "NO-THROW"; } catch (e) { hugeCode = e.code + " " + e.message; }
+  check("a sparse array of length 4e9 is refused on its count, before any element is read (" + hugeCode.slice(0, 80) + ", " + hugeReads + " reads)",
+    hugeCode.indexOf("t/bad") === 0 && hugeCode.indexOf("a list may carry") !== -1 && hugeReads === 0 &&
+    (helpers.monotonicNow() - hugeStart) < 1000);
   // A hole is not an element, and the copy has to measure the same either way.
   var holed = [1, 2, 3];
   delete holed[1];   // a hole, written without the sparse-literal syntax eslint refuses

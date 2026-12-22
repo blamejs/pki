@@ -785,7 +785,8 @@ async function run() {
 
   // ---- every caller list is counted before it is walked ----
   // A `map` or `forEach` over a sparse array of length 2^32-1 visits four billion indices; each list a
-  // message body, header or option carries is refused on its count with the arm's bad-input code.
+  // message body, header or option carries is refused on its count with cmp/bad-input, by the copy
+  // `pki.cmp.build` takes of its arguments before any entry is read.
   var H = helpers.hugeSparseList;
   function buildBody(body) { return function () { return pki.cmp.build({ header: HDR, body: body }, SIG); }; }
   var listCases = [
@@ -809,7 +810,7 @@ async function run() {
     ["a crlUpdate dpn fullName", function () { return cmpBuild.buildCrlStatusList({ issuer: [{ commonName: "CA" }], dpn: { fullName: H() } }); }, "cmp/bad-input"],
   ];
   for (var lci = 0; lci < listCases.length; lci++) {
-    await helpers.checkRefusedOnCount("LC" + (lci + 1) + ". pki.cmp.build " + listCases[lci][0], listCases[lci][1], listCases[lci][2]);
+    await helpers.checkRefusedOnCount("LC" + (lci + 1) + ". pki.cmp.build " + listCases[lci][0], listCases[lci][1], "cmp/bad-input");
   }
 
   console.log("CHECKS " + helpers.getChecks());

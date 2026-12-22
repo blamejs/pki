@@ -248,9 +248,11 @@ function testResp() {
   check("39c. granted + failInfo rejected", respCode(timeStampResp({ status: pkiStatusInfo({ status: 0, failInfo: b.bitString(Buffer.from([0x20]), 5) }), token: timeStampToken(tstInfo({})) })) === "tsp/unexpected-failinfo");
   // 39d. an empty PKIFreeText statusString (SIZE 1..MAX) -> reject.
   check("39d. empty statusString rejected", respCode(timeStampResp({ status: b.sequence([b.integer(2n), b.sequence([])]) })) === "tsp/bad-status-info");
-  // 39e. failInfo on a non-rejection status (waiting=3) is inconsistent -> reject;
-  //      failInfo is present only when status is rejection(2).
-  check("39e. failInfo on waiting status rejected", respCode(timeStampResp({ status: pkiStatusInfo({ status: 3, failInfo: b.bitString(Buffer.from([0x20]), 5) }) })) === "tsp/unexpected-failinfo");
+  // 39e. RFC 3161 sec. 2.4.2 gives failInfo a meaning whenever the token is absent, which is every
+  //      status from rejection(2) to revocationNotification(5).
+  [2, 3, 4, 5].forEach(function (st) {
+    check("39e. failInfo on tokenless status " + st + " is read", respCode(timeStampResp({ status: pkiStatusInfo({ status: st, failInfo: b.bitString(Buffer.from([0x20]), 5) }) })) === "NO-THROW");
+  });
 }
 
 // ---- Strict-DER (inherited asn1/*) -----------------------------------

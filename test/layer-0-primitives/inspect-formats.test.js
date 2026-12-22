@@ -639,6 +639,61 @@ async function runEveryDetectedFormat() {
     drivenCount + " driven; " + (faulted.slice(0, 4).join(", ") || "none fault") + ")",
   drivenCount > 1000 && faulted.length === 0);
 
+  // A list in a caller's parsed object is read once for its report, so the count a report prints and the
+  // members it prints come from one reading. A list the shape check reads first is read twice in all.
+  var someExts = pki.schema.x509.parse(f.x509).extensions;
+  function enriched(verb, der, changes) {
+    var o = deepCopy(PARSE_FOR[verb](der));
+    Object.keys(changes).forEach(function (at) {
+      var p = at.split("."), cur = o;
+      for (var i = 0; i < p.length - 1; i++) cur = cur[p[i]];
+      cur[p[p.length - 1]] = deepCopy(changes[at]);
+    });
+    return [verb, o];
+  }
+  PARSE_FOR.certificate = pki.schema.x509.parse; PARSE_FOR.crl = pki.schema.crl.parse;
+  PARSE_FOR.csr = pki.schema.csr.parse; PARSE_FOR.cms = pki.schema.cms.parse;
+  var anAttribute = { type: "1.2.840.113549.1.9.20", name: "friendlyName", values: [Buffer.from([0x0c, 0x01, 0x41])] };
+  var READ_CASES = [
+    enriched("certificate", f.x509, {}), enriched("crl", f.crl, {}), enriched("csr", f.csr, {}), enriched("cms", f.cms, {}),
+    enriched("pkcs8", f.pkcs8, { attributes: [anAttribute] }),
+    enriched("pkcs12", f.pkcs12, { "safeBags.0.nested": [{ type: "certBag", nested: [{ type: "keyBag" }] }],
+      encryptedSafes: [{ type: "encryptedData", content: {} }] }),
+    enriched("crmf", f.crmf, { "messages.0.certReq.certTemplate.extensions": someExts }),
+    enriched("cmp", f.cmp, {}), enriched("csrattrs", f.csrattrs, {}),
+    enriched("trustanchor", f.trustanchor, { "anchors.0.taInfo.exts": someExts, "anchors.0.taInfo.excludedExtensions": ["2.5.29.30"],
+      "anchors.0.taInfo.certPath": { policySet: [{ policyIdentifier: "1.2.3" }] } }),
+    enriched("trustanchor", b.sequence([b.raw(f.cert)]), {}),
+    enriched("ocspRequest", f["ocsp-request"], { requestExtensions: someExts, "requestList.0.singleRequestExtensions": someExts }),
+    enriched("ocspResponse", f["ocsp-response"], { "basicResponse.responseExtensions": someExts,
+      "basicResponse.responses.0.singleExtensions": someExts }),
+    enriched("tsp", f.tsp, { "timeStampToken.tstInfo.extensions": someExts, statusString: ["granted"] }),
+    enriched("attrcert", f.attrcert, { extensions: someExts }),
+  ];
+  var SHAPE_CHECKED = { messages: 1, items: 1, anchors: 1, requestList: 1, "basicResponse.responses": 1 };
+  var overRead = [], listsDriven = 0;
+  READ_CASES.forEach(function (row) {
+    var verb = row[0], parsed = row[1], plain = pki.inspect[verb](parsed);
+    memberPaths(parsed, [], [], 8).forEach(function (p) {
+      var copy = deepCopy(parsed), cur = copy, last = p[p.length - 1];
+      for (var i = 0; i < p.length - 1; i++) cur = cur[p[i]];
+      var held = cur[last];
+      if (!Array.isArray(held) || !held.length) return;
+      var most = 0, counted = [];
+      held.forEach(function (v, n) {
+        var reads = 0;
+        Object.defineProperty(counted, n, { enumerable: true, configurable: true,
+          get: function () { reads += 1; most = Math.max(most, reads); return v; } });
+      });
+      cur[last] = counted;
+      listsDriven += 1;
+      var same = pki.inspect[verb](copy) === plain;
+      if (!same || most > (SHAPE_CHECKED[p.join(".")] ? 2 : 1)) overRead.push(verb + "." + p.join(".") + " x" + most + (same ? "" : " differs"));
+    });
+  });
+  check("F6d. a report reads each member of each list once (" + listsDriven + " lists; " + (overRead.join(", ") || "none read again") + ")",
+    listsDriven > 30 && overRead.length === 0);
+
   // A timestamp TOKEN is a CMS ContentInfo, so it is detected as cms and rendered by that report. The
   // tsp report is for the RESPONSE wrapper, and the two are different artifacts.
   check("F7. a bare timestamp token renders as CMS, while the response wrapper renders as a timestamp",

@@ -699,8 +699,8 @@ async function testHmacDefaultLength() {
 
   // deriveKey inherits the same default: the defaulted derivation must equal
   // an explicit block-size derivation of the same agreement secret.
-  var a = await subtle.generateKey({ name: "ECDH", namedCurve: "P-521" }, true, ["deriveKey"]);
-  var b = await subtle.generateKey({ name: "ECDH", namedCurve: "P-521" }, true, ["deriveKey"]);
+  var a = await subtle.generateKey({ name: "ECDH", namedCurve: "P-521" }, true, ["deriveKey", "deriveBits"]);
+  var b = await subtle.generateKey({ name: "ECDH", namedCurve: "P-521" }, true, ["deriveKey", "deriveBits"]);
   var hk = await subtle.deriveKey({ name: "ECDH", public: b.publicKey }, a.privateKey, { name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
   var hkExplicit = await subtle.deriveKey({ name: "ECDH", public: b.publicKey }, a.privateKey, { name: "HMAC", hash: "SHA-256", length: 512 }, true, ["sign"]);
   var r1 = Buffer.from(await subtle.exportKey("raw", hk));
@@ -712,7 +712,12 @@ async function testHmacDefaultLength() {
   // null): the FULL agreement secret becomes the input keying material --
   // not a silently truncated 256-bit prefix of it.
   var ikm = await subtle.deriveKey({ name: "ECDH", public: b.publicKey }, a.privateKey, { name: "HKDF" }, false, ["deriveBits"]);
-  check("deriveKey to an HKDF base key carries the full agreement secret", ikm.algorithm.length === 528);
+  var fullSecret = await subtle.deriveBits({ name: "ECDH", public: b.publicKey }, a.privateKey, 528);
+  var ikmFull = await subtle.importKey("raw", fullSecret, "HKDF", false, ["deriveBits"]);
+  var hkdfParams = { name: "HKDF", hash: "SHA-256", salt: Buffer.alloc(0), info: Buffer.alloc(0) };
+  var outDerived = Buffer.from(await subtle.deriveBits(hkdfParams, ikm, 256));
+  var outFull = Buffer.from(await subtle.deriveBits(hkdfParams, ikmFull, 256));
+  check("deriveKey to an HKDF base key carries the full agreement secret", outDerived.equals(outFull));
 
   // A KDF base has no implicit output size: deriving a length-less KDF type
   // from it must fail closed with the module's typed code, never feed an
@@ -1151,16 +1156,15 @@ async function testImportKeyEdges() {
 
   var rsa = await subtle.generateKey({ name: "RSA-PSS", modulusLength: 2048, hash: "SHA-256" }, true, ["sign", "verify"]);
   var rsaSpki = await subtle.exportKey("spki", rsa.publicKey);
-  var rsaNoHash = await subtle.importKey("spki", rsaSpki, { name: "RSA-PSS" }, true, ["verify"]);
-  check("importKey spki RSA with no hash carries an undefined algorithm.hash",
-    rsaNoHash.algorithm.name === "RSA-PSS" && rsaNoHash.algorithm.hash === undefined);
+  check("importKey spki RSA with no hash is refused, hash being required in RsaHashedImportParams",
+    (await code(function () { return subtle.importKey("spki", rsaSpki, { name: "RSA-PSS" }, true, ["verify"]); })) === "webcrypto/syntax");
 
   check("importKey with an unsupported format rejects (not-supported)",
     (await code(function () { return subtle.importKey("bogus", Buffer.alloc(4), { name: "AES-GCM" }, true, ["encrypt"]); })) === "webcrypto/not-supported");
   check("importKey raw EC with a malformed point rejects (data)",
     (await code(function () { return subtle.importKey("raw", Buffer.from([1, 2, 3]), { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]); })) === "webcrypto/data");
   check("importKey raw for a public-key algorithm with no raw form rejects (not-supported)",
-    (await code(function () { return subtle.importKey("raw", Buffer.alloc(10), { name: "RSA-OAEP" }, true, ["encrypt"]); })) === "webcrypto/not-supported");
+    (await code(function () { return subtle.importKey("raw", Buffer.alloc(10), { name: "RSA-OAEP", hash: "SHA-256" }, true, ["encrypt"]); })) === "webcrypto/not-supported");
 }
 
 // exportKey edges: a secret key rejects the asymmetric 'spki' format; an
@@ -1189,8 +1193,8 @@ async function testExportKeyEdges() {
 // answers the same for every ECDH, X25519, HKDF and PBKDF2 pair below.
 async function testHkdfInfoAndDeriveKeyKdfLength() {
   var ikm = await subtle.importKey("raw", Buffer.from("input key material"), { name: "HKDF" }, false, ["deriveBits"]);
-  var out = await subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: Buffer.from("salt") }, ikm, 256);
-  check("HKDF deriveBits with no info derives 32 bytes (empty-info default)", out.byteLength === 32);
+  check("HKDF deriveBits with no info is refused, info being required in HkdfParams",
+    (await code(function () { return subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: Buffer.from("salt") }, ikm, 256); })) === "webcrypto/syntax");
 
   var hkdf = { name: "HKDF", hash: "SHA-256", salt: Buffer.alloc(0), info: Buffer.alloc(0) };
   async function expand(key) { return Buffer.from(await subtle.deriveBits(hkdf, key, 128)); }
@@ -2965,12 +2969,12 @@ async function testMldsaContext() {
   var sig0 = await subtle.sign({ name: "ML-DSA-65" }, kp.privateKey, msg);
   check("ML-DSA a no-context signature round-trips without a context",
     (await subtle.verify({ name: "ML-DSA-65" }, kp.publicKey, sig0, msg)) === true);
-  // FIPS 204 bounds the context to 0..255 bytes: a longer one is a DataError at the API
+  // FIPS 204 bounds the context to 0..255 bytes: a longer one is an OperationError at the API
   // boundary, not a raw node ERR_OUT_OF_RANGE.
-  check("ML-DSA sign rejects a 256-byte context (webcrypto/data)",
-    (await code(function () { return subtle.sign({ name: "ML-DSA-65", context: new Uint8Array(256) }, kp.privateKey, msg); })) === "webcrypto/data");
-  check("ML-DSA verify rejects a 256-byte context (webcrypto/data)",
-    (await code(function () { return subtle.verify({ name: "ML-DSA-65", context: new Uint8Array(256) }, kp.publicKey, sig, msg); })) === "webcrypto/data");
+  check("ML-DSA sign rejects a 256-byte context (webcrypto/operation)",
+    (await code(function () { return subtle.sign({ name: "ML-DSA-65", context: new Uint8Array(256) }, kp.privateKey, msg); })) === "webcrypto/operation");
+  check("ML-DSA verify rejects a 256-byte context (webcrypto/operation)",
+    (await code(function () { return subtle.verify({ name: "ML-DSA-65", context: new Uint8Array(256) }, kp.publicKey, sig, msg); })) === "webcrypto/operation");
   check("ML-DSA accepts a 255-byte context (the boundary)",
     (await code(function () { return subtle.sign({ name: "ML-DSA-65", context: new Uint8Array(255) }, kp.privateKey, msg); })) === "NO-THROW");
 }
@@ -3088,11 +3092,13 @@ async function testMlKemImport() {
   // it must neither mint a mislabeled CryptoKey nor dodge the ML-KEM pkcs8 pre-validation.
   var rsaP8 = nodeCrypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ format: "der", type: "pkcs8" });
   var rsaSpki = nodeCrypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ format: "der", type: "spki" });
+  // HMAC carries the hash its import dictionary requires, so the refusal is the format's.
+  function symAlg(n) { return n === "HMAC" ? { name: n, hash: "SHA-256" } : { name: n }; }
   for (var symName of ["AES-GCM", "HMAC", "HKDF", "PBKDF2"]) {
     check("pkcs8 import under " + symName + " -> webcrypto/not-supported",
-      (await code((function (n) { return function () { return subtle.importKey("pkcs8", rsaP8, { name: n }, true, []); }; })(symName))) === "webcrypto/not-supported");
+      (await code((function (n) { return function () { return subtle.importKey("pkcs8", rsaP8, symAlg(n), true, []); }; })(symName))) === "webcrypto/not-supported");
     check("spki import under " + symName + " -> webcrypto/not-supported",
-      (await code((function (n) { return function () { return subtle.importKey("spki", rsaSpki, { name: n }, true, []); }; })(symName))) === "webcrypto/not-supported");
+      (await code((function (n) { return function () { return subtle.importKey("spki", rsaSpki, symAlg(n), true, []); }; })(symName))) === "webcrypto/not-supported");
   }
   // the name-dodge: an ML-KEM bare-seed pkcs8 (RFC 9935 sec. 6-forbidden) cannot be smuggled
   // in under a symmetric name to bypass _preValidatePkcs8.

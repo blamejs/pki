@@ -201,6 +201,15 @@ async function testFormatFamilyMatrix() {
   }
   check("A7. any raw format with RSA is an unsupported key",
     (await codeOf(function () { return pki.key.import(seed, { format: "raw-public", algorithm: { name: "RSA-PSS", hash: "SHA-256" } }); })) === "key/unsupported-key");
+  // The algorithm has no raw form with or without its other members, so no member is asked for.
+  var noForm = [];
+  for (var a of ["RSA-PSS", "RSA-OAEP", "RSASSA-PKCS1-v1_5", "HMAC", { name: "RSA-PSS" }]) {
+    for (var f of ["raw-public", "raw-private"]) {
+      noForm.push(await codeOf((function (al, fm) { return function () { return pki.key.import(seed, { format: fm, algorithm: al }); }; })(a, f)));
+    }
+  }
+  check("A7b. a raw format with an algorithm that has none is key/unsupported-key without a hash (" + noForm.join(", ") + ")",
+    noForm.every(function (c) { return c === "key/unsupported-key"; }));
 }
 
 async function testCheckAndUseIsOneRead() {
@@ -1030,6 +1039,57 @@ async function run() {
   await testSecretJwkIsNotPublic();
   await testGenerateNeedsAPrivateUsage();
   await testKdfKeysHaveNoJwk();
+  await testAlgorithmReadOnce();
+}
+
+// opts.algorithm is read once, so the name the default usages are chosen for is the name the key is
+// imported or generated under. A getter answering ECDH first and ECDSA afterwards gives one answer.
+async function testAlgorithmReadOnce() {
+  function flipping(extra) {
+    var reads = 0, o = extra || {};
+    Object.defineProperty(o, "name", { enumerable: true, get: function () { reads++; return reads === 1 ? "ECDH" : "ECDSA"; } });
+    return o;
+  }
+  function consistent(key) {
+    var name = key.algorithm.name, u = key.usages.slice().sort().join(",");
+    if (name === "ECDH") return u === "" || u.indexOf("deriveBits") !== -1 || u.indexOf("deriveKey") !== -1;
+    if (name === "ECDSA") return u === "verify" || u === "sign";
+    return false;
+  }
+  var kp = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  var spki = kp.publicKey.export({ type: "spki", format: "der" });
+  var raw = Buffer.from(spki.subarray(spki.length - 65));
+  var routes = [
+    ["raw-public", function () { return pki.key.import(raw, { format: "raw-public", algorithm: flipping({ namedCurve: "P-256" }) }); }],
+    ["spki", function () { return pki.key.import(spki, { algorithm: flipping({ namedCurve: "P-256" }) }); }],
+  ];
+  for (var i = 0; i < routes.length; i++) {
+    var got = null, err = null;
+    try { got = await routes[i][1](); } catch (e) { err = e; }
+    check("AR1: " + routes[i][0] + " import reads opts.algorithm once, so its usages fit its algorithm (" +
+      (got ? got.algorithm.name + " [" + got.usages.join(",") + "]" : err && err.code) + ")",
+      got !== null && consistent(got));
+  }
+  // An algorithm member inherited through the prototype is read, as WebIDL reads a dictionary member,
+  // and read once into the same record: a SEC1 P-256 key imported under an algorithm whose namedCurve
+  // P-384 is inherited is refused as a curve mismatch.
+  var sec1Der = kp.privateKey.export({ type: "sec1", format: "der" });
+  var inheritsP384 = Object.create({ namedCurve: "P-384" });
+  inheritsP384.name = "ECDSA";
+  var mismatch;
+  try { await pki.key.import(sec1Der, { format: "sec1", algorithm: inheritsP384 }); mismatch = "NO-THROW"; } catch (e) { mismatch = e.code; }
+  check("AR2: a SEC1 P-256 key under an algorithm whose inherited namedCurve is P-384 is key/bad-input (" + mismatch + ")",
+    mismatch === "key/bad-input");
+  var inheritsP256 = Object.create({ name: "ECDSA", namedCurve: "P-256" });
+  var matched;
+  try { matched = await pki.key.import(sec1Der, { format: "sec1", algorithm: inheritsP256 }); } catch (e) { matched = e.code; }
+  check("AR2: CONTROL an inherited name and namedCurve that match the key import it",
+    matched !== null && typeof matched === "object" && matched.algorithm.namedCurve === "P-256");
+  var pair = null, gerr = null;
+  try { pair = await pki.key.generate(flipping({ namedCurve: "P-256" })); } catch (e) { gerr = e; }
+  check("AR1: generate reads the algorithm once, so the pair's usages fit its algorithm (" +
+    (pair ? pair.privateKey.algorithm.name + " [" + pair.privateKey.usages.join(",") + "]" : gerr && gerr.code) + ")",
+    pair !== null && consistent(pair.privateKey) && consistent(pair.publicKey));
 }
 
 module.exports = { run: run };

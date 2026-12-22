@@ -760,6 +760,359 @@ var TESTS = [
   testDeriveKeyDefaultLength, testJwkMembers,
 ];
 
+// A recipient list longer than C.LIMITS.CALLER_LIST_MAX_ENTRIES is refused before any entry is read:
+// the deep copy taken at the door counts it against the cap ahead of its first element.
+async function testRecipientCapBeforeRead() {
+  var cap = pki.C.LIMITS.CALLER_LIST_MAX_ENTRIES;
+  var routes = [
+    ["authenticate", function (list) { return pki.cms.authenticate(MSG, list, { macAlgorithm: "hmac-sha256" }); }],
+    ["encrypt", function (list) { return pki.cms.encrypt(MSG, list); }],
+  ];
+  for (var i = 0; i < routes.length; i++) {
+    var reads = 0;
+    var list = [];
+    list.length = cap + 1;
+    Object.defineProperty(list, 0, { enumerable: true, configurable: true, value: { get cert() { reads++; return null; }, get kek() { reads++; return null; } } });
+    var got = await codeOf(function () { return routes[i][1](list); });
+    check("RC1: " + routes[i][0] + " refuses " + (cap + 1) + " recipients with cms/bad-input before reading one (" + got + ", " + reads + " reads)",
+      got === "cms/bad-input" && reads === 0);
+  }
+}
+TESTS.push(testRecipientCapBeforeRead);
+
+// The KmacParams of a sign are read as WebIDL reads a dictionary, through the prototype chain: an
+// outputLength and a customization inherited from a prototype give the same tag as the same members
+// owned, and a customization is never dropped.
+async function testInheritedKmacParams() {
+  var v = KAT.filter(function (k) { return k.s; })[0];
+  var key = await subtle.importKey("raw-secret", K_SAMPLE, { name: v.alg }, false, ["sign", "verify"]);
+  var own = Buffer.from(await subtle.sign({ name: v.alg, outputLength: v.bits, customization: v.s }, key, v.x));
+  var inherited = Object.create({ outputLength: v.bits, customization: v.s });
+  inherited.name = v.alg;
+  var viaProto;
+  try { viaProto = Buffer.from(await subtle.sign(inherited, key, v.x)); } catch (e) { viaProto = e.code; }
+  check("IK1: KmacParams inherited from a prototype give the same tag as the same members owned (" +
+    (Buffer.isBuffer(viaProto) ? viaProto.toString("hex").slice(0, 16) : viaProto) + ")",
+    Buffer.isBuffer(viaProto) && viaProto.equals(own) && own.equals(H(v.out)));
+}
+TESTS.push(testInheritedKmacParams);
+
+// Only the members of the dictionary an operation selects are read: an inherited getter for a member
+// the operation does not use, here a throwing `iv`, is never called.
+async function testOnlyOperationMembersRead() {
+  function withThrowingIv(own, member) {
+    var proto = {};
+    Object.defineProperty(proto, member || "iv", { get: function () { throw new Error((member || "iv") + " was read"); } });
+    var o = Object.create(proto);
+    Object.keys(own).forEach(function (k) { o[k] = own[k]; });
+    return o;
+  }
+  var digest = await codeOf(function () { return subtle.digest(withThrowingIv({ name: "SHA-256" }), Buffer.from("x")); });
+  check("OM1: digest does not read an inherited iv getter (" + digest + ")", digest === "NO-THROW");
+  var lazyHash = {};
+  Object.defineProperty(lazyHash, "name", { get: function () { throw new Error("hash.name was read"); } });
+  var digestWithHash = await codeOf(function () { return subtle.digest({ name: "SHA-256", hash: lazyHash }, Buffer.from("x")); });
+  check("OM1: digest does not read the name of a hash member it has no use for (" + digestWithHash + ")", digestWithHash === "NO-THROW");
+  // The same holds for an OWN member the operation's dictionary lacks: its getter is not called.
+  function ownThrowing(obj, member) {
+    Object.defineProperty(obj, member, { enumerable: true, get: function () { throw new Error(member + " was read"); } });
+    return obj;
+  }
+  var edPair = await subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
+  var edSign = await codeOf(function () { return subtle.sign(ownThrowing({ name: "Ed25519" }, "iv"), edPair.privateKey, Buffer.from("x")); });
+  check("OM2: sign does not read an own iv getter Ed25519 has no use for (" + edSign + ")", edSign === "NO-THROW");
+  var aesGen = await codeOf(function () { return subtle.generateKey(ownThrowing({ name: "AES-GCM", length: 128 }, "iv"), false, ["encrypt"]); });
+  check("OM2: generateKey does not read an own iv getter (" + aesGen + ")", aesGen === "NO-THROW");
+  var xa = await subtle.generateKey({ name: "X25519" }, false, ["deriveKey", "deriveBits"]);
+  var xb = await subtle.generateKey({ name: "X25519" }, false, ["deriveKey", "deriveBits"]);
+  var kdfTarget = await codeOf(function () {
+    return subtle.deriveKey({ name: "X25519", public: xb.publicKey }, xa.privateKey, ownThrowing({ name: "HKDF" }, "length"), false, ["deriveBits"]);
+  });
+  check("OM2: deriveKey does not read an own length getter on an HKDF target, whose key length is null (" + kdfTarget + ")",
+    kdfTarget === "NO-THROW");
+  var kpOwn = require("node:crypto").generateKeyPairSync("ec", { namedCurve: "P-256" });
+  var ownImport = await codeOf(function () {
+    return pki.key.import(kpOwn.publicKey.export({ type: "spki", format: "der" }), { algorithm: ownThrowing({ name: "ECDSA", namedCurve: "P-256" }, "modulusLength") });
+  });
+  check("OM2: pki.key.import does not read an own modulusLength getter an ECDSA import has no use for (" + ownImport + ")",
+    ownImport === "NO-THROW");
+  var kp = require("node:crypto").generateKeyPairSync("ec", { namedCurve: "P-256" });
+  var spki = kp.publicKey.export({ type: "spki", format: "der" });
+  var imported = await codeOf(function () {
+    return pki.key.import(spki, { algorithm: withThrowingIv({ name: "ECDSA", namedCurve: "P-256" }, "modulusLength") });
+  });
+  check("OM1: pki.key.import of an ECDSA key does not read an inherited modulusLength getter (" + imported + ")", imported === "NO-THROW");
+  var generated = await codeOf(function () { return pki.key.generate(withThrowingIv({ name: "ECDSA", namedCurve: "P-256" }, "modulusLength")); });
+  check("OM1: pki.key.generate of an ECDSA key does not read an inherited modulusLength getter (" + generated + ")", generated === "NO-THROW");
+}
+TESTS.push(testOnlyOperationMembersRead);
+
+// Ed448 (RFC 8032 Ed448ctx) and SLH-DSA (FIPS 205) sign under the caller's context, as ML-DSA does: a
+// signature made under one context does not verify under another.
+async function testSignatureContext() {
+  var rows = [["Ed448", { name: "Ed448" }], ["SLH-DSA-SHA2-128F", { name: "SLH-DSA-SHA2-128F" }]];
+  for (var i = 0; i < rows.length; i++) {
+    var pair = await subtle.generateKey(rows[i][1], false, ["sign", "verify"]);
+    var msg = Buffer.from("context message");
+    var sigA = await subtle.sign({ name: rows[i][0], context: Buffer.from("ctx-A") }, pair.privateKey, msg);
+    var underB = await subtle.verify({ name: rows[i][0], context: Buffer.from("ctx-B") }, pair.publicKey, sigA, msg);
+    var underA = await subtle.verify({ name: rows[i][0], context: Buffer.from("ctx-A") }, pair.publicKey, sigA, msg);
+    check("SC1: a " + rows[i][0] + " signature made under one context does not verify under another, and verifies under its own (" +
+      underB + ", " + underA + ")", underB === false && underA === true);
+  }
+}
+TESTS.push(testSignatureContext);
+
+// WebIDL converts a dictionary's inherited members first, then its own in lexicographic order, so the
+// algorithm's getters run in that order (W3C WebCrypto sec. 18.4).
+async function testMemberReadOrder() {
+  function logged(obj, log) {
+    return new Proxy(obj, { get: function (t, k) { if (typeof k === "string") log.push(k); return t[k]; } });
+  }
+  var aesKey = await subtle.generateKey({ name: "AES-GCM", length: 128 }, false, ["encrypt"]);
+  var gcmLog = [];
+  await subtle.encrypt(logged({ name: "AES-GCM", iv: Buffer.alloc(12), additionalData: Buffer.alloc(1), tagLength: 128 }, gcmLog), aesKey, Buffer.from("x"));
+  var rsaLog = [];
+  await subtle.generateKey(logged({ name: "RSA-PSS", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, rsaLog), false, ["sign"]);
+  var hk = await subtle.importKey("raw", Buffer.alloc(16), "HKDF", false, ["deriveBits"]);
+  var hkdfLog = [];
+  await subtle.deriveBits(logged({ name: "HKDF", hash: "SHA-256", salt: Buffer.alloc(1), info: Buffer.alloc(1) }, hkdfLog), hk, 128);
+  var pk = await subtle.importKey("raw", Buffer.from("pw"), "PBKDF2", false, ["deriveBits"]);
+  var pbLog = [];
+  await subtle.deriveBits(logged({ name: "PBKDF2", hash: "SHA-256", salt: Buffer.alloc(8), iterations: 1 }, pbLog), pk, 128);
+  var orders = [gcmLog.join(","), rsaLog.join(","), hkdfLog.join(","), pbLog.join(",")];
+  check("MO1: algorithm members are read in WebIDL order (" + orders.join(" | ") + ")",
+    orders[0] === "name,additionalData,iv,tagLength" && orders[1] === "name,modulusLength,publicExponent,hash" &&
+    orders[2] === "name,hash,info,salt" && orders[3] === "name,hash,iterations,salt");
+}
+TESTS.push(testMemberReadOrder);
+
+// An algorithm named by a string carries only its name: a member installed on Object.prototype is not
+// read into it, so `sign("ECDSA", ...)` stays refused for want of a hash rather than signing with
+// SHA-1, and `pki.key.import` with a string algorithm gains no parameter either.
+async function testStringAlgorithmCarriesOnlyName() {
+  var kp = await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+  var hmacKey = await subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
+  var signCode, importCode;
+  Object.prototype.hash = "SHA-1";
+  try {
+    signCode = await codeOf(function () { return subtle.sign("ECDSA", kp.privateKey, Buffer.from("hello")); });
+    var raw = await subtle.exportKey("raw", hmacKey);
+    importCode = await codeOf(function () { return subtle.importKey("raw", raw, "HMAC", false, ["sign"]); });
+  } finally {
+    delete Object.prototype.hash;
+  }
+  check("SP1: a string ECDSA algorithm does not take a hash from Object.prototype, and is refused for want of one (" + signCode + ")",
+    signCode === "webcrypto/syntax");
+  check("SP1: a string HMAC import does not take a hash from Object.prototype, and is refused for want of one (" + importCode + ")",
+    importCode === "webcrypto/syntax");
+  var cleanHmac = await codeOf(function () { return subtle.importKey("raw", Buffer.alloc(32), "HMAC", false, ["sign"]); });
+  var genHmac = await codeOf(function () { return subtle.generateKey({ name: "HMAC", length: 256 }, false, ["sign"]); });
+  var xa = await subtle.generateKey({ name: "X25519" }, false, ["deriveKey"]);
+  var xb = await subtle.generateKey({ name: "X25519" }, false, ["deriveKey"]);
+  var deriveHmac = await codeOf(function () {
+    return subtle.deriveKey({ name: "X25519", public: xb.publicKey }, xa.privateKey, { name: "HMAC", length: 256 }, false, ["sign"]);
+  });
+  check("SP2: an HMAC algorithm with no hash is refused alike at importKey, generateKey and a deriveKey target, hash being " +
+    "required in HmacImportParams and HmacKeyGenParams (" + cleanHmac + ", " + genHmac + ", " + deriveHmac + ")",
+    cleanHmac === "webcrypto/syntax" && genHmac === "webcrypto/syntax" && deriveHmac === "webcrypto/syntax");
+}
+TESTS.push(testStringAlgorithmCarriesOnlyName);
+
+// A member found only on Object.prototype is not the caller's: it does not fill an AES-GCM iv, an
+// RSA-PSS saltLength or an RSA modulusLength the caller's algorithm object omits.
+async function testObjectPrototypeMembersNotRead() {
+  function planted(name, value, fn) {
+    Object.defineProperty(Object.prototype, name, { value: value, configurable: true, writable: true });
+    return Promise.resolve().then(fn).then(
+      function (r) { delete Object.prototype[name]; return r; },
+      function (e) { delete Object.prototype[name]; throw e; });
+  }
+  var aes = await subtle.generateKey({ name: "AES-GCM", length: 128 }, false, ["encrypt"]);
+  var gcm = await planted("iv", new Uint8Array(12), function () {
+    return codeOf(function () { return subtle.encrypt({ name: "AES-GCM" }, aes, Buffer.from("secret")); });
+  });
+  check("OP1: AES-GCM encrypt does not take an iv from Object.prototype (" + gcm + ")", gcm === "webcrypto/syntax");
+  var pss = await subtle.generateKey({ name: "RSA-PSS", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, false, ["sign"]);
+  var pssSigs = await planted("saltLength", 0, async function () {
+    var s1 = Buffer.from(await subtle.sign({ name: "RSA-PSS" }, pss.privateKey, Buffer.from("m")));
+    var s2 = Buffer.from(await subtle.sign({ name: "RSA-PSS" }, pss.privateKey, Buffer.from("m")));
+    return [s1, s2];
+  });
+  check("OP1: RSA-PSS sign does not take a saltLength of 0 from Object.prototype, so its salted signatures differ",
+    !pssSigs[0].equals(pssSigs[1]));
+  var modKey = await planted("modulusLength", 1024, function () {
+    return subtle.generateKey({ name: "RSA-PSS", publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, false, ["sign"]);
+  });
+  check("OP1: RSA generateKey does not take a modulusLength from Object.prototype, and makes its 2048-bit default (" +
+    modKey.publicKey.algorithm.modulusLength + ")", modKey.publicKey.algorithm.modulusLength === 2048);
+  var ecSpki = require("node:crypto").generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey.export({ type: "spki", format: "der" });
+  var plantedCurve = await planted("namedCurve", "P-384", function () {
+    return subtle.importKey("spki", ecSpki, { name: "ECDSA" }, false, ["verify"]);
+  });
+  check("OP1: importKey does not take a namedCurve from Object.prototype; the curve comes from the key (" +
+    plantedCurve.algorithm.namedCurve + ")", plantedCurve.algorithm.namedCurve === "P-256");
+  var keyDoor = await planted("namedCurve", "P-384", function () {
+    return codeOf(function () { return pki.key.import(ecSpki, { algorithm: { name: "ECDSA" } }); });
+  });
+  check("OP1: pki.key.import refuses a namedCurve installed on Object.prototype as an unknown option (" + keyDoor + ")",
+    keyDoor === "key/bad-input");
+  // A member the caller's own prototype supplies is still read.
+  var base = { iv: new Uint8Array(12) };
+  var own = Object.create(base);
+  own.name = "AES-GCM";
+  var inherited = await codeOf(function () { return subtle.encrypt(own, aes, Buffer.from("secret")); });
+  check("OP1: a member inherited from the caller's own prototype is still read (" + inherited + ")", inherited === "NO-THROW");
+}
+TESTS.push(testObjectPrototypeMembersNotRead);
+
+// A member WebIDL marks required is refused when the algorithm is normalized, with webcrypto/syntax,
+// rather than producing a key that fails later or deriving with a default.
+async function testRequiredMembers() {
+  var e = Buffer.from([1, 0, 1]);
+  var rsaGen = await codeOf(function () { return subtle.generateKey({ name: "RSA-PSS", modulusLength: 2048, publicExponent: e }, false, ["sign"]); });
+  var rsaSpki = require("node:crypto").generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ type: "spki", format: "der" });
+  var rsaImp = await codeOf(function () { return subtle.importKey("spki", rsaSpki, { name: "RSA-PSS" }, false, ["verify"]); });
+  var hk = await subtle.importKey("raw", Buffer.alloc(32, 1), "HKDF", false, ["deriveBits"]);
+  var hkdfNoInfo = await codeOf(function () { return subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: Buffer.alloc(0) }, hk, 256); });
+  var ec = await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+  var ecdsaNoHash = await codeOf(function () { return subtle.sign({ name: "ECDSA" }, ec.privateKey, Buffer.from("m")); });
+  check("RQ1: a missing required member is refused with webcrypto/syntax: RSA generate hash, RSA import hash, HKDF info, ECDSA hash (" +
+    [rsaGen, rsaImp, hkdfNoInfo, ecdsaNoHash].join(", ") + ")",
+    rsaGen === "webcrypto/syntax" && rsaImp === "webcrypto/syntax" && hkdfNoInfo === "webcrypto/syntax" && ecdsaNoHash === "webcrypto/syntax");
+  // HKDF and PBKDF2 keys report the plain KeyAlgorithm, their name alone.
+  var pb = await subtle.importKey("raw", Buffer.from("pw"), "PBKDF2", false, ["deriveBits"]);
+  check("RQ2: HKDF and PBKDF2 keys report only their name (" + JSON.stringify(hk.algorithm) + ", " + JSON.stringify(pb.algorithm) + ")",
+    JSON.stringify(hk.algorithm) === "{\"name\":\"HKDF\"}" && JSON.stringify(pb.algorithm) === "{\"name\":\"PBKDF2\"}");
+}
+TESTS.push(testRequiredMembers);
+
+// Only `undefined` leaves a dictionary member absent. A null, 0, "" or false is a value, so it is
+// refused as one of the wrong type or range rather than read as an omitted member and defaulted.
+async function testFalsyMembersAreValues() {
+  var e = new Uint8Array([1, 0, 1]);
+  var data = Buffer.from("m");
+  var rsaSpki = require("node:crypto").generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ type: "spki", format: "der" });
+  var ecSpki = require("node:crypto").generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey.export({ type: "spki", format: "der" });
+  var pss = await subtle.generateKey({ name: "RSA-PSS", modulusLength: 2048, publicExponent: e, hash: "SHA-256" }, false, ["sign", "verify"]);
+  var oaep = await subtle.generateKey({ name: "RSA-OAEP", modulusLength: 2048, publicExponent: e, hash: "SHA-256" }, false, ["encrypt", "decrypt"]);
+  var gcm = await subtle.generateKey({ name: "AES-GCM", length: 128 }, false, ["encrypt", "decrypt"]);
+  var hk = await subtle.importKey("raw", Buffer.alloc(32, 1), "HKDF", false, ["deriveBits"]);
+  var kmac = await subtle.generateKey({ name: "KMAC128" }, false, ["sign", "verify"]);
+  var ed448 = await subtle.generateKey("Ed448", false, ["sign", "verify"]);
+  var mldsa = await subtle.generateKey("ML-DSA-44", false, ["sign", "verify"]);
+  var iv = Buffer.alloc(12, 1);
+  var pssSig = await subtle.sign({ name: "RSA-PSS", saltLength: 20 }, pss.privateKey, data);
+  function withMember(base, member, value) { var a = Object.assign({}, base); a[member] = value; return a; }
+  var FALSY = [null, 0, "", false];
+  var NOT_ZERO = [null, "", false];
+  var rows = [
+    ["HMAC import hash", FALSY, function (v) { return subtle.importKey("raw", Buffer.alloc(32), { name: "HMAC", hash: v }, false, ["sign"]); }],
+    ["RSA import hash", FALSY, function (v) { return subtle.importKey("spki", rsaSpki, { name: "RSA-PSS", hash: v }, false, ["verify"]); }],
+    ["RSA generate hash", FALSY, function (v) { return subtle.generateKey({ name: "RSA-PSS", modulusLength: 2048, publicExponent: e, hash: v }, false, ["sign"]); }],
+    ["RSA generate modulusLength", FALSY, function (v) { return subtle.generateKey({ name: "RSA-PSS", modulusLength: v, publicExponent: e, hash: "SHA-256" }, false, ["sign"]); }],
+    ["RSA generate publicExponent", FALSY, function (v) { return subtle.generateKey({ name: "RSA-PSS", modulusLength: 2048, publicExponent: v, hash: "SHA-256" }, false, ["sign"]); }],
+    ["HMAC generate length", FALSY, function (v) { return subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: v }, false, ["sign"]); }],
+    ["EC import namedCurve", FALSY, function (v) { return subtle.importKey("spki", ecSpki, { name: "ECDSA", namedCurve: v }, false, ["verify"]); }],
+    ["RSA-PSS sign saltLength", NOT_ZERO.concat(["20", -1, -2, 1.5, NaN]), function (v) { return subtle.sign({ name: "RSA-PSS", saltLength: v }, pss.privateKey, data); }],
+    ["RSA-PSS verify saltLength", NOT_ZERO.concat(["20", -1, -2, 1.5, NaN]), function (v) { return subtle.verify({ name: "RSA-PSS", saltLength: v }, pss.publicKey, pssSig, data); }],
+    ["RSA-OAEP label", FALSY, function (v) { return subtle.encrypt({ name: "RSA-OAEP", label: v }, oaep.publicKey, data); }],
+    ["AES-GCM additionalData", FALSY, function (v) { return subtle.encrypt({ name: "AES-GCM", iv: iv, additionalData: v }, gcm, data); }],
+    ["AES-GCM encrypt tagLength", FALSY.concat([33, "128"]), function (v) { return subtle.encrypt({ name: "AES-GCM", iv: iv, tagLength: v }, gcm, data); }],
+    ["AES-GCM decrypt tagLength", FALSY.concat([33, "128"]), function (v) { return subtle.decrypt({ name: "AES-GCM", iv: iv, tagLength: v }, gcm, Buffer.alloc(40)); }],
+    ["HKDF info", FALSY, function (v) { return subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: Buffer.alloc(0), info: v }, hk, 256); }],
+    ["KMAC customization", FALSY, function (v) { return subtle.sign({ name: "KMAC128", outputLength: 256, customization: v }, kmac, data); }],
+    ["Ed448 context", FALSY, function (v) { return subtle.sign(withMember({ name: "Ed448" }, "context", v), ed448.privateKey, data); }],
+    ["ML-DSA context", FALSY, function (v) { return subtle.sign(withMember({ name: "ML-DSA-44" }, "context", v), mldsa.privateKey, data); }],
+  ];
+  var accepted = [];
+  for (var i = 0; i < rows.length; i++) {
+    for (var j = 0; j < rows[i][1].length; j++) {
+      var v = rows[i][1][j];
+      var got = await codeOf(rows[i][2].bind(null, v));
+      if (typeof got !== "string" || got.indexOf("webcrypto/") !== 0) accepted.push(rows[i][0] + "=" + (typeof v === "string" ? JSON.stringify(v) : String(v)) + ":" + got);
+    }
+  }
+  check("FM1: a falsy or out-of-range member is refused with a webcrypto code rather than read as absent (" + accepted.join(", ") + ")",
+    accepted.length === 0);
+  // An omitted member, and one that is `undefined`, still take their defaults.
+  var omitted = [
+    await codeOf(function () { return subtle.sign({ name: "RSA-PSS", saltLength: undefined }, pss.privateKey, data); }),
+    await codeOf(function () { return subtle.sign({ name: "RSA-PSS", saltLength: 0 }, pss.privateKey, data); }),
+    await codeOf(function () { return subtle.encrypt({ name: "RSA-OAEP", label: undefined }, oaep.publicKey, data); }),
+    await codeOf(function () { return subtle.encrypt({ name: "RSA-OAEP", label: Buffer.alloc(0) }, oaep.publicKey, data); }),
+    await codeOf(function () { return subtle.encrypt({ name: "AES-GCM", iv: iv, tagLength: undefined, additionalData: undefined }, gcm, data); }),
+    await codeOf(function () { return subtle.sign({ name: "Ed448", context: undefined }, ed448.privateKey, data); }),
+    await codeOf(function () { return subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: undefined }, false, ["sign"]); }),
+  ];
+  check("FM2: an undefined member takes its default, and a saltLength of 0 is a salt length (" + omitted.join(", ") + ")",
+    omitted.every(function (c) { return c === "NO-THROW"; }));
+  var long = [];
+  for (var pair of [["Ed448", ed448], ["ML-DSA-44", mldsa]]) {
+    long.push(await codeOf(function () { return subtle.sign({ name: pair[0], context: Buffer.alloc(256) }, pair[1].privateKey, data); }));
+  }
+  check("FM3: a signature context over 255 octets is webcrypto/operation (" + long.join(", ") + ")",
+    long.every(function (c) { return c === "webcrypto/operation"; }));
+}
+TESTS.push(testFalsyMembersAreValues);
+
+// A key's `algorithm` states what the key was made with: the registered hash name whatever letter
+// case the caller wrote, and the publicExponent generateKey used when none was given.
+async function testKeyAlgorithmReportsWhatWasUsed() {
+  var spki = require("node:crypto").generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ type: "spki", format: "der" });
+  var pss = await subtle.generateKey({ name: "RSA-PSS", hash: "sha-256" }, true, ["sign", "verify"]);
+  var hmac = await subtle.generateKey({ name: "HMAC", hash: { name: "sha-384" } }, true, ["sign"]);
+  var hmacIn = await subtle.importKey("raw", Buffer.alloc(32, 1), { name: "HMAC", hash: "Sha-512" }, true, ["sign"]);
+  var rsaIn = await subtle.importKey("spki", spki, { name: "RSA-PSS", hash: "sha3-256" }, true, ["verify"]);
+  var names = [pss.publicKey, pss.privateKey, hmac, hmacIn, rsaIn].map(function (k) { return k.algorithm.hash.name; });
+  check("KA1: a key reports its hash under the registered name (" + names.join(", ") + ")",
+    names.join() === "SHA-256,SHA-256,SHA-384,SHA-512,SHA3-256");
+  var exp = pss.publicKey.algorithm.publicExponent;
+  check("KA2: an RSA key generated with no publicExponent reports 65537 (" + (exp && Buffer.from(exp).toString("hex")) + ")",
+    exp instanceof Uint8Array && Buffer.from(exp).toString("hex") === "010001");
+  // The exponent is the key's, so writing to the array the caller passed does not change the report.
+  var three = new Uint8Array([3]);
+  var small = await subtle.generateKey({ name: "RSA-PSS", modulusLength: 1024, publicExponent: three, hash: "SHA-256" }, true, ["sign", "verify"]);
+  three[0] = 7;
+  var a = rsaIn.algorithm;
+  check("KA3: a generated or imported RSA key reports its own modulus length and exponent (" + a.modulusLength + ")",
+    Buffer.from(small.publicKey.algorithm.publicExponent).toString("hex") === "03" && small.privateKey.algorithm.modulusLength === 1024 &&
+    a.modulusLength === 2048 && a.publicExponent instanceof Uint8Array && Buffer.from(a.publicExponent).toString("hex") === "010001");
+}
+TESTS.push(testKeyAlgorithmReportsWhatWasUsed);
+
+// W3C RSA generateKey: a generation that fails is an OperationError.
+async function testRsaGenerationFailureIsTyped() {
+  var got = [];
+  for (var e of [[0], [1], [4]]) {
+    got.push(await codeOf((function (x) {
+      return function () { return subtle.generateKey({ name: "RSA-PSS", hash: "SHA-256", modulusLength: 1024, publicExponent: new Uint8Array(x) }, true, ["sign"]); };
+    })(e)));
+  }
+  check("RG1: an RSA publicExponent no key can use is webcrypto/operation (" + got.join(", ") + ")",
+    got.every(function (c) { return c === "webcrypto/operation"; }));
+}
+TESTS.push(testRsaGenerationFailureIsTyped);
+
+// A hash is a string or an object with a name, as an algorithm is: a function is neither, and its
+// name is not read.
+async function testFunctionHashIsRefused() {
+  var reads = 0;
+  function h() {}
+  Object.defineProperty(h, "name", { get: function () { return reads++ ? "SHA-512" : "SHA-1"; } });
+  var base = await subtle.importKey("raw", Buffer.alloc(16, 1), "PBKDF2", false, ["deriveKey"]);
+  var got = [
+    await codeOf(function () { return subtle.generateKey({ name: "HMAC", hash: h }, true, ["sign"]); }),
+    await codeOf(function () { return subtle.importKey("raw", Buffer.alloc(16, 1), { name: "HMAC", hash: h }, true, ["sign"]); }),
+    await codeOf(function () {
+      return subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt: Buffer.alloc(8), iterations: 1 }, base, { name: "HMAC", hash: h }, true, ["sign"]);
+    }),
+  ];
+  check("FH1: a function given as a hash is webcrypto/syntax and its name is not read (" + got.join(", ") + "; " + reads + " reads)",
+    got.every(function (c) { return c === "webcrypto/syntax"; }) && reads === 0);
+}
+TESTS.push(testFunctionHashIsRefused);
+
 async function run() {
   for (var i = 0; i < TESTS.length; i++) await TESTS[i]();
 }

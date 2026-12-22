@@ -729,6 +729,22 @@ function testTheFormatIsDetected() {
     pki.schema.detectFormat(der) === "trustanchor" && pki.schema.parse(der).anchors.length === 1);
   check("43. the format is enumerated among the others",
     pki.schema.all().indexOf("trustanchor") !== -1);
+  // A list of untagged certificates alone is named by no detector, whatever the version of each: no
+  // other format's detector may take it for its own.
+  function certOf(version) {
+    return b.sequence([
+      b.sequence((version === 1 ? [] : [b.explicit(0, b.integer(2n))]).concat([b.integer(7n), algId(), nameDer("Root"),
+        b.sequence([b.utcTime(NB), b.utcTime(NA)]), nameDer("Root"), b.raw(SPKI)])),
+      algId(), b.bitString(Buffer.alloc(64), 0)]);
+  }
+  var taken = [];
+  [[1], [3], [1, 1], [1, 3], [3, 1], [3, 3], [1, 1, 1], [3, 3, 3]].forEach(function (versions) {
+    var bare = list(versions.map(certOf));
+    if (pki.schema.trustanchor.parse(bare).anchors.length !== versions.length) taken.push(versions.join("+") + " unread");
+    var named = pki.schema.detectFormat(bare);
+    if (named !== null) taken.push("v" + versions.join("+v") + " as " + named);
+  });
+  check("44. a list of untagged certificates alone is detected as no other format (" + taken.join(", ") + ")", taken.length === 0);
 }
 
 // Every list the builder takes is counted before it is walked: a `map` over a sparse array of length
