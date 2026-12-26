@@ -222,7 +222,7 @@ jobs:
         # part of the published package and does not run during publish, so
         # its lockfile is out of scope here (the PR-time dependency-review
         # and Dependabot still track it).
-        uses: google/osv-scanner-action/osv-scanner-action@a2b667c3c1f146327c5e3ec33cc24173895ae77e  # v2.8.0
+        uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428  # v2.8.1
         with:
           scan-args: |-
             --lockfile=package-lock.json
@@ -232,7 +232,7 @@ jobs:
         # deps don't appear in `npm sbom` because they're CommonJS
         # bundles, not npm deps.
         if: steps.vendor.outputs.present == 'true'
-        uses: google/osv-scanner-action/osv-scanner-action@a2b667c3c1f146327c5e3ec33cc24173895ae77e  # v2.8.0
+        uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428  # v2.8.1
         with:
           scan-args: |-
             -r lib/vendor/
