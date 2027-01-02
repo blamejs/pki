@@ -13,7 +13,7 @@
 #
 # The base is digest-pinned (Dependabot bumps it via the docker ecosystem
 # entry for /.clusterfuzzlite).
-FROM gcr.io/oss-fuzz-base/base-builder-javascript@sha256:6a83914c5fa1b606c32c76e6f308a944fe915df32f9227a14d11e647e65e85e3
+FROM gcr.io/oss-fuzz-base/base-builder-javascript@sha256:3443aa739eabcc8e47fdd7634090a0451e73b8e2adfb45fd3b7614013e051a73
 
 # The base image ships Node 20, and the toolkit and its harnesses require
 # Node 26.15.0 or later (package.json `engines`). The pinned release is
